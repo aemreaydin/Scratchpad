@@ -98,6 +98,8 @@ pub enum HotkeyEvent {
         prev_foreground: isize,
         qpc_at_trigger: i64,
     },
+    OpenSettings,
+    QuitApp,
 }
 
 #[derive(Debug, Error)]
@@ -195,6 +197,36 @@ pub fn compute_clamped_monitor_rect(
         width: w,
         height: h,
     }
+}
+
+/// Cross-platform startup registration seam (`HKCU\...\Run` on Windows).
+pub trait StartupRegistrar: Send + Sync {
+    fn is_enabled(&self, expected_exe: &std::path::Path) -> Result<bool, PlatformError>;
+    fn set_enabled(&self, enabled: bool, exe_path: &std::path::Path) -> Result<(), PlatformError>;
+}
+
+/// Formats a quoted startup command line appending `--start-hidden`.
+pub fn format_startup_command(exe_path: &std::path::Path) -> Result<String, PlatformError> {
+    let raw = exe_path.to_str().ok_or_else(|| PlatformError::Os {
+        op: "format_startup_command",
+        detail: "executable path is not valid UTF-8".to_owned(),
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.contains('"') {
+        return Err(PlatformError::Os {
+            op: "format_startup_command",
+            detail: "executable path contains invalid characters".to_owned(),
+        });
+    }
+    Ok(format!("\"{trimmed}\" --start-hidden"))
+}
+
+/// Reconciles an existing registry Run entry against the current executable path (case-insensitive).
+pub fn startup_command_matches_exe(cmd: &str, exe_path: &std::path::Path) -> bool {
+    let Ok(expected) = format_startup_command(exe_path) else {
+        return false;
+    };
+    cmd.trim().eq_ignore_ascii_case(&expected)
 }
 
 pub fn is_allowed_external_url(url: &str) -> bool {

@@ -7,13 +7,113 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const WORKSPACE_SLOTS: usize = 5;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
+pub const DEFAULT_FONT_SIZE: f32 = 14.0;
+pub const MIN_FONT_SIZE: f32 = 11.0;
+pub const MAX_FONT_SIZE: f32 = 24.0;
+pub const DEFAULT_FONT_WEIGHT: u16 = 400;
+pub const MIN_FONT_WEIGHT: u16 = 300;
+pub const MAX_FONT_WEIGHT: u16 = 700;
+pub const DEFAULT_CONTENT_MAX_WIDTH: f32 = 540.0;
+pub const MIN_CONTENT_MAX_WIDTH: f32 = 320.0;
+pub const MAX_CONTENT_MAX_WIDTH: f32 = 1200.0;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    Dark,
+    Light,
+    Paper,
+    HighContrast,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ThemeId {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Unknown => Self::Dark,
+            other => other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.normalized() {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::Paper => "Paper",
+            Self::HighContrast => "High Contrast",
+            Self::Unknown => "Dark",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppSettings {
+    pub version: u32,
+    pub font_family: String,
+    pub font_size: f32,
+    pub font_weight: u16,
+    /// `0.0` means auto/full window width; otherwise clamped to `320.0..=1200.0`.
+    pub content_max_width: f32,
+    pub theme_id: ThemeId,
+    pub launch_at_login: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            version: SETTINGS_SCHEMA_VERSION,
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_size: DEFAULT_FONT_SIZE,
+            font_weight: DEFAULT_FONT_WEIGHT,
+            content_max_width: DEFAULT_CONTENT_MAX_WIDTH,
+            theme_id: ThemeId::Dark,
+            launch_at_login: false,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.version = SETTINGS_SCHEMA_VERSION;
+        let trimmed = self.font_family.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.len() > 128 {
+            self.font_family = DEFAULT_FONT_FAMILY.to_owned();
+        } else {
+            self.font_family = trimmed.to_owned();
+        }
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+        } else {
+            DEFAULT_FONT_SIZE
+        };
+        let clamped_w = self.font_weight.clamp(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT);
+        self.font_weight = ((clamped_w + 50) / 100) * 100;
+        self.content_max_width = if !self.content_max_width.is_finite() {
+            DEFAULT_CONTENT_MAX_WIDTH
+        } else if self.content_max_width <= 0.0 {
+            0.0
+        } else {
+            self.content_max_width
+                .clamp(MIN_CONTENT_MAX_WIDTH, MAX_CONTENT_MAX_WIDTH)
+        };
+        self.theme_id = self.theme_id.normalized();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppMetadata {
     pub active_slot: usize,
     pub pinned: bool,
     pub window_width: f32,
     pub window_height: f32,
+    pub settings: AppSettings,
 }
 
 impl Default for AppMetadata {
@@ -23,7 +123,26 @@ impl Default for AppMetadata {
             pinned: false,
             window_width: 580.0,
             window_height: 440.0,
+            settings: AppSettings::default(),
         }
+    }
+}
+
+impl AppMetadata {
+    pub fn sanitized(mut self) -> Self {
+        self.active_slot = self.active_slot.min(WORKSPACE_SLOTS - 1);
+        self.window_width = if self.window_width.is_finite() {
+            self.window_width.clamp(360.0, 1600.0)
+        } else {
+            580.0
+        };
+        self.window_height = if self.window_height.is_finite() {
+            self.window_height.clamp(240.0, 1200.0)
+        } else {
+            440.0
+        };
+        self.settings = self.settings.sanitized();
+        self
     }
 }
 
@@ -106,7 +225,9 @@ impl WorkspaceStorage {
 
         let meta_store =
             DurableDocStore::open_with_fs(fs, dir, "meta".to_owned(), slot_cfg)?;
-        let metadata = serde_json::from_str(meta_store.content()).unwrap_or_default();
+        let metadata = serde_json::from_str::<AppMetadata>(meta_store.content())
+            .unwrap_or_default()
+            .sanitized();
 
         Ok(Self {
             _lock: lock,
@@ -147,10 +268,11 @@ impl StorageBackend for WorkspaceStorage {
     }
 
     fn save_metadata(&mut self, meta: &AppMetadata) -> StorageResult<()> {
-        let json = serde_json::to_string(meta).unwrap_or_default();
+        let clean = meta.clone().sanitized();
+        let json = serde_json::to_string(&clean).unwrap_or_default();
         self.meta_store.commit(&json)?;
         let _ = self.meta_store.checkpoint();
-        self.metadata = meta.clone();
+        self.metadata = clean;
         Ok(())
     }
 }
@@ -176,4 +298,69 @@ pub fn default_storage_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Scratchpad")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_metadata_migrates_with_defaults() {
+        let legacy = r#"{"active_slot":2,"pinned":true,"window_width":620.0,"window_height":460.0}"#;
+        let meta = serde_json::from_str::<AppMetadata>(legacy)
+            .unwrap()
+            .sanitized();
+        assert_eq!(meta.active_slot, 2);
+        assert!(meta.pinned);
+        assert_eq!(meta.settings, AppSettings::default());
+    }
+
+    #[test]
+    fn settings_clamp_out_of_range_and_unknown_theme() {
+        let bad = r#"{
+            "active_slot": 99,
+            "window_width": 10.0,
+            "window_height": 99999.0,
+            "settings": {
+                "version": 99,
+                "font_family": "   ",
+                "font_size": 120.0,
+                "font_weight": 549,
+                "content_max_width": 50.0,
+                "theme_id": "neon_vaporwave",
+                "launch_at_login": true
+            }
+        }"#;
+        let meta = serde_json::from_str::<AppMetadata>(bad)
+            .unwrap()
+            .sanitized();
+        assert_eq!(meta.active_slot, WORKSPACE_SLOTS - 1);
+        assert_eq!(meta.window_width, 360.0);
+        assert_eq!(meta.window_height, 1200.0);
+        assert_eq!(meta.settings.version, SETTINGS_SCHEMA_VERSION);
+        assert_eq!(meta.settings.font_family, DEFAULT_FONT_FAMILY);
+        assert_eq!(meta.settings.font_size, MAX_FONT_SIZE);
+        assert_eq!(meta.settings.font_weight, 500);
+        assert_eq!(meta.settings.content_max_width, MIN_CONTENT_MAX_WIDTH);
+        assert_eq!(meta.settings.theme_id, ThemeId::Dark);
+        assert!(meta.settings.launch_at_login);
+    }
+
+    #[test]
+    fn corrupted_metadata_falls_back_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("meta.md"), "{broken json").unwrap();
+        let mut ws = WorkspaceStorage::open(dir.path()).unwrap();
+        let loaded = ws.load_metadata();
+        assert_eq!(loaded, AppMetadata::default());
+        let mut updated = loaded;
+        updated.settings.theme_id = ThemeId::Paper;
+        updated.settings.font_size = 16.0;
+        ws.save_metadata(&updated).unwrap();
+        drop(ws);
+
+        let reopened = WorkspaceStorage::open(dir.path()).unwrap();
+        assert_eq!(reopened.load_metadata().settings.theme_id, ThemeId::Paper);
+        assert_eq!(reopened.load_metadata().settings.font_size, 16.0);
+    }
 }

@@ -1,16 +1,18 @@
 use crate::{
     AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, PlatformError,
-    ProcessMemorySnapshot, VisibilityState, WindowController, compute_clamped_monitor_rect,
-    is_allowed_external_url,
+    ProcessMemorySnapshot, StartupRegistrar, VisibilityState, WindowController,
+    compute_clamped_monitor_rect, format_startup_command, is_allowed_external_url,
+    startup_command_matches_exe,
 };
 use async_channel::{Receiver, Sender};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_HOTKEY_ALREADY_REGISTERED, FILETIME, GetLastError,
-    HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED,
+    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -33,36 +35,56 @@ use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
-    MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+    GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
-use windows::Win32::UI::Shell::{IVirtualDesktopManager, ShellExecuteW, VirtualDesktopManager};
+use windows::Win32::UI::Shell::{
+    IVirtualDesktopManager, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW, VirtualDesktopManager,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, FindWindowExW, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_MESSAGE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE,
-    SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_DESTROY, WM_HOTKEY, WNDCLASSW,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
+    AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
+    GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LoadIconW,
+    LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 const HOTKEY_WINDOW_CLASS: PCWSTR = w!("Scratchpad.HotkeyMessageWindow.v1");
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\Scratchpad.InstantWidget.SingleInstance.v1");
 const HOTKEY_ID: i32 = 0x4A1B; // Inside safe 0x0000..=0xBFFF application range
+const TRAY_ICON_ID: u32 = 1;
 const WM_APP_SUMMON: u32 = WM_APP + 1;
 const WM_APP_REBIND: u32 = WM_APP + 2;
+const WM_APP_TRAY: u32 = WM_APP + 3;
+const WM_APP_REMOVE_TRAY: u32 = WM_APP + 4;
+const MENU_CMD_SUMMON: usize = 1001;
+const MENU_CMD_SETTINGS: usize = 1002;
+const MENU_CMD_QUIT: usize = 1003;
 const CF_UNICODETEXT_FMT: u32 = 13;
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1; // NIN_SELECT | NINF_KEY
 
 /// Must be called as the very first statement in `main()` before GPUI / COM / DirectWrite init.
 pub fn init_process_windows() {
@@ -224,7 +246,7 @@ impl SingleInstanceGuard {
 
 fn notify_existing_instance(class_name: PCWSTR) {
     unsafe {
-        if let Ok(hwnd) = FindWindowExW(Some(HWND_MESSAGE), None, class_name, None)
+        if let Ok(hwnd) = FindWindowExW(None, None, class_name, None)
             && !hwnd.0.is_null()
         {
             let mut pid = 0u32;
@@ -237,24 +259,253 @@ fn notify_existing_instance(class_name: PCWSTR) {
     }
 }
 
-/// Dedicated Win32 OS thread owning an `HWND_MESSAGE` window for global `RegisterHotKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayStatsSnapshot {
+    pub active_owned_hicons: usize,
+    pub register_calls: usize,
+    pub remove_calls: usize,
+    pub icon_registered: bool,
+}
+
+#[derive(Default)]
+struct TrayStats {
+    active_owned_hicons: AtomicUsize,
+    register_calls: AtomicUsize,
+    remove_calls: AtomicUsize,
+    icon_registered: AtomicBool,
+}
+
+impl TrayStats {
+    fn snapshot(&self) -> TrayStatsSnapshot {
+        TrayStatsSnapshot {
+            active_owned_hicons: self.active_owned_hicons.load(Ordering::Acquire),
+            register_calls: self.register_calls.load(Ordering::Acquire),
+            remove_calls: self.remove_calls.load(Ordering::Acquire),
+            icon_registered: self.icon_registered.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Dedicated Win32 OS thread owning a hidden top-level `WS_EX_TOOLWINDOW` message window
+/// for global `RegisterHotKey`, `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`) tray icon,
+/// `TaskbarCreated` broadcast recovery, `WM_DPICHANGED` icon reload, and `WM_ENDSESSION` cleanup.
+/// (`HWND_MESSAGE` cannot receive `TaskbarCreated` or `WM_ENDSESSION` broadcasts.)
 pub struct HotkeyService {
     msg_hwnd: Arc<AtomicIsize>,
     rx: Receiver<HotkeyEvent>,
+    tray_stats: Arc<TrayStats>,
     thread: Option<JoinHandle<()>>,
 }
 
 struct HotkeyWndState {
     tx: Sender<HotkeyEvent>,
     current_spec: HotkeySpec,
+    tray_enabled: bool,
+    tray_icon_active: bool,
+    tray_hicon: HICON,
+    owns_hicon: bool,
+    msg_hwnd_slot: Arc<AtomicIsize>,
+    taskbar_created_msg: u32,
+    tray_stats: Arc<TrayStats>,
+}
+
+impl HotkeyWndState {
+    fn load_dpi_icon(hwnd: HWND, dpi_override: Option<u32>) -> (HICON, bool) {
+        unsafe {
+            let dpi = dpi_override.filter(|&d| d > 0).unwrap_or_else(|| GetDpiForWindow(hwnd));
+            let cx = if dpi > 0 {
+                GetSystemMetricsForDpi(SM_CXSMICON, dpi)
+            } else {
+                GetSystemMetrics(SM_CXSMICON)
+            }
+            .max(16);
+            let cy = if dpi > 0 {
+                GetSystemMetricsForDpi(SM_CYSMICON, dpi)
+            } else {
+                GetSystemMetrics(SM_CYSMICON)
+            }
+            .max(16);
+
+            if let Ok(hinst) = GetModuleHandleW(None)
+                && let Ok(handle) = LoadImageW(
+                    Some(hinst.into()),
+                    PCWSTR(1 as _),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    Default::default(),
+                )
+                && !handle.is_invalid()
+            {
+                return (HICON(handle.0), true);
+            }
+            let fallback = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            (fallback, false)
+        }
+    }
+
+    fn destroy_icon_pair(&self, icon: HICON, owns: bool) {
+        if !icon.is_invalid() && owns {
+            unsafe {
+                let _ = DestroyIcon(icon);
+            }
+            self.tray_stats
+                .active_owned_hicons
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn destroy_current_icon(&mut self) {
+        let icon = self.tray_hicon;
+        let owns = self.owns_hicon;
+        self.tray_hicon = HICON::default();
+        self.owns_hicon = false;
+        self.destroy_icon_pair(icon, owns);
+    }
+
+    fn make_nid(&self, hwnd: HWND) -> NOTIFYICONDATAW {
+        let mut tip = [0u16; 128];
+        let label = "Scratchpad (Ctrl+Alt+Space)";
+        for (i, u) in label.encode_utf16().take(127).enumerate() {
+            tip[i] = u;
+        }
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: self.tray_hicon,
+            szTip: tip,
+            Anonymous: windows::Win32::UI::Shell::NOTIFYICONDATAW_0 {
+                uVersion: NOTIFYICON_VERSION_4,
+            },
+            ..Default::default()
+        }
+    }
+
+    fn register_or_refresh_tray(&mut self, hwnd: HWND, reload_icon: bool, dpi_override: Option<u32>) {
+        if !self.tray_enabled {
+            return;
+        }
+        let mut old_icon: Option<(HICON, bool)> = None;
+        if reload_icon || self.tray_hicon.is_invalid() {
+            let (icon, owns) = Self::load_dpi_icon(hwnd, dpi_override);
+            if owns {
+                self.tray_stats
+                    .active_owned_hicons
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+            if !self.tray_hicon.is_invalid() {
+                old_icon = Some((self.tray_hicon, self.owns_hicon));
+            }
+            self.tray_hicon = icon;
+            self.owns_hicon = owns;
+        }
+        let nid = self.make_nid(hwnd);
+        let registered = unsafe {
+            // Try modify first so repeated TaskbarCreated events never create duplicates.
+            let updated = self.tray_icon_active && Shell_NotifyIconW(NIM_MODIFY, &nid).as_bool();
+            if updated {
+                true
+            } else {
+                let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+                if added {
+                    let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+                }
+                added
+            }
+        };
+        if let Some((prev, prev_owns)) = old_icon {
+            self.destroy_icon_pair(prev, prev_owns);
+        }
+        self.tray_icon_active = registered;
+        self.tray_stats
+            .icon_registered
+            .store(registered, Ordering::Release);
+        if registered {
+            self.tray_stats
+                .register_calls
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    fn remove_tray(&mut self, hwnd: HWND) {
+        if self.tray_icon_active {
+            let nid = self.make_nid(hwnd);
+            unsafe {
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            self.tray_icon_active = false;
+            self.tray_stats.remove_calls.fetch_add(1, Ordering::AcqRel);
+            self.tray_stats
+                .icon_registered
+                .store(false, Ordering::Release);
+        }
+        self.destroy_current_icon();
+    }
+
+    fn show_tray_context_menu(&self, hwnd: HWND) {
+        unsafe {
+            // Capture prior foreground BEFORE SetForegroundWindow steals focus for TrackPopupMenuEx.
+            let prev_fg = GetForegroundWindow().0 as isize;
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_SUMMON, w!("Summon Scratchpad"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_SETTINGS, w!("Settings (Ctrl+,)"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_QUIT, w!("Quit"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenuEx(
+                menu,
+                (TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+
+            match cmd.0 as usize {
+                MENU_CMD_SUMMON => {
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = self.tx.try_send(HotkeyEvent::Toggle {
+                        prev_foreground: prev_fg,
+                        qpc_at_trigger: qpc_now(),
+                    });
+                }
+                MENU_CMD_SETTINGS => {
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = self.tx.try_send(HotkeyEvent::OpenSettings);
+                }
+                MENU_CMD_QUIT => {
+                    let _ = self.tx.try_send(HotkeyEvent::QuitApp);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl HotkeyService {
     pub fn start(spec: HotkeySpec) -> Result<Self, PlatformError> {
-        Self::start_with_class(spec, HOTKEY_WINDOW_CLASS)
+        Self::start_with_options(spec, HOTKEY_WINDOW_CLASS, true)
     }
 
     pub fn start_with_class(spec: HotkeySpec, class_name: PCWSTR) -> Result<Self, PlatformError> {
+        Self::start_with_options(spec, class_name, false)
+    }
+
+    pub fn start_with_options(
+        spec: HotkeySpec,
+        class_name: PCWSTR,
+        enable_tray: bool,
+    ) -> Result<Self, PlatformError> {
         if spec.is_reserved_windows_hotkey() {
             return Err(PlatformError::ReservedHotkey {
                 spec: spec.display_label(),
@@ -265,6 +516,8 @@ impl HotkeyService {
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<isize, PlatformError>>();
         let msg_hwnd = Arc::new(AtomicIsize::new(0));
         let hwnd_clone = msg_hwnd.clone();
+        let tray_stats = Arc::new(TrayStats::default());
+        let stats_clone = tray_stats.clone();
         // Encode class name to owned UTF-16 so it can cross thread boundary cleanly.
         let class_u16: Vec<u16> = unsafe {
             let mut len = 0;
@@ -277,7 +530,7 @@ impl HotkeyService {
         let thread = std::thread::Builder::new()
             .name("ScratchpadHotkeyThread".to_owned())
             .spawn(move || {
-                run_hotkey_thread(spec, class_u16, tx, init_tx, hwnd_clone);
+                run_hotkey_thread(spec, class_u16, enable_tray, tx, stats_clone, init_tx, hwnd_clone);
             })
             .map_err(|e| PlatformError::Os {
                 op: "spawn_hotkey_thread",
@@ -288,6 +541,7 @@ impl HotkeyService {
             Ok(Ok(_hwnd)) => Ok(Self {
                 msg_hwnd,
                 rx,
+                tray_stats,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -306,6 +560,34 @@ impl HotkeyService {
 
     pub fn receiver(&self) -> Receiver<HotkeyEvent> {
         self.rx.clone()
+    }
+
+    pub fn raw_hwnd(&self) -> isize {
+        self.msg_hwnd.load(Ordering::Acquire)
+    }
+
+    pub fn tray_stats(&self) -> TrayStatsSnapshot {
+        self.tray_stats.snapshot()
+    }
+
+    /// Synchronously removes the tray icon and destroys any owned `HICON`.
+    /// Must be called from `on_app_quit` because GPUI's `WM_ENDSESSION` calls `std::process::exit(0)`.
+    pub fn remove_tray_icon(&self) {
+        let raw = self.msg_hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let mut result: usize = 0;
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    HWND(raw as *mut _),
+                    WM_APP_REMOVE_TRAY,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    500,
+                    Some(&mut result),
+                );
+            }
+        }
     }
 
     pub fn rebind(&self, new_spec: HotkeySpec) -> Result<(), PlatformError> {
@@ -368,7 +650,9 @@ fn to_win_modifiers(spec: HotkeySpec) -> HOT_KEY_MODIFIERS {
 fn run_hotkey_thread(
     spec: HotkeySpec,
     class_u16: Vec<u16>,
+    enable_tray: bool,
     tx: Sender<HotkeyEvent>,
+    tray_stats: Arc<TrayStats>,
     init_tx: std::sync::mpsc::Sender<Result<isize, PlatformError>>,
     msg_hwnd_slot: Arc<AtomicIsize>,
 ) {
@@ -392,16 +676,18 @@ fn run_hotkey_thread(
         };
         let _ = RegisterClassW(&wc);
 
+        // Hidden top-level WS_EX_TOOLWINDOW (not HWND_MESSAGE) so we receive
+        // broadcast TaskbarCreated (Explorer restart) and WM_ENDSESSION messages.
         let hwnd = match CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             PCWSTR(class_u16.as_ptr()),
-            PCWSTR::null(),
-            WINDOW_STYLE(0),
+            w!("Scratchpad Message Host"),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(hinst.into()),
             None,
@@ -409,7 +695,7 @@ fn run_hotkey_thread(
             Ok(h) => h,
             Err(e) => {
                 let _ = init_tx.send(Err(PlatformError::Os {
-                    op: "CreateWindowExW(HWND_MESSAGE)",
+                    op: "CreateWindowExW(hidden host)",
                     detail: e.to_string(),
                 }));
                 return;
@@ -432,10 +718,19 @@ fn run_hotkey_thread(
             return;
         }
 
-        let state = Box::new(HotkeyWndState {
+        let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let mut state = Box::new(HotkeyWndState {
             tx,
             current_spec: spec,
+            tray_enabled: enable_tray,
+            tray_icon_active: false,
+            tray_hicon: HICON::default(),
+            owns_hicon: false,
+            msg_hwnd_slot: msg_hwnd_slot.clone(),
+            taskbar_created_msg,
+            tray_stats,
         });
+        state.register_or_refresh_tray(hwnd, true, None);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         msg_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
         let _ = init_tx.send(Ok(hwnd.0 as isize));
@@ -446,10 +741,13 @@ fn run_hotkey_thread(
             DispatchMessageW(&msg);
         }
 
+        msg_hwnd_slot.store(0, Ordering::Release);
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyWndState;
         if !ptr.is_null() {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            let mut st = Box::from_raw(ptr);
+            st.remove_tray(hwnd);
+            drop(st);
         }
     }
 }
@@ -460,13 +758,21 @@ unsafe extern "system" fn hotkey_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyWndState };
+    if !ptr.is_null() {
+        let tb_msg = unsafe { (*ptr).taskbar_created_msg };
+        if tb_msg != 0 && msg == tb_msg {
+            unsafe { (*ptr).register_or_refresh_tray(hwnd, true, None) };
+            return LRESULT(0);
+        }
+    }
+
     match msg {
         WM_HOTKEY if wparam.0 as i32 == HOTKEY_ID => {
             let qpc = qpc_now();
             unsafe {
                 let prev_fg = GetForegroundWindow().0 as isize;
                 let _ = AllowSetForegroundWindow(std::process::id());
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HotkeyWndState;
                 if !ptr.is_null() {
                     let _ = (*ptr).tx.try_send(HotkeyEvent::Toggle {
                         prev_foreground: prev_fg,
@@ -480,7 +786,6 @@ unsafe extern "system" fn hotkey_wnd_proc(
             let qpc = qpc_now();
             unsafe {
                 let prev_fg = GetForegroundWindow().0 as isize;
-                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HotkeyWndState;
                 if !ptr.is_null() {
                     let _ = (*ptr)
                         .tx
@@ -492,31 +797,75 @@ unsafe extern "system" fn hotkey_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_TRAY if !ptr.is_null() => {
+            // Under NOTIFYICON_VERSION_4, LOWORD(lParam) is the tray event message.
+            let tray_evt = (lparam.0 as usize & 0xFFFF) as u32;
+            match tray_evt {
+                x if x == WM_LBUTTONUP || x == NIN_SELECT || x == NIN_KEYSELECT => unsafe {
+                    let prev_fg = GetForegroundWindow().0 as isize;
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = (*ptr).tx.try_send(HotkeyEvent::Toggle {
+                        prev_foreground: prev_fg,
+                        qpc_at_trigger: qpc_now(),
+                    });
+                },
+                x if x == WM_CONTEXTMENU || x == WM_RBUTTONUP => unsafe {
+                    (*ptr).show_tray_context_menu(hwnd);
+                },
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_REMOVE_TRAY => {
+            if !ptr.is_null() {
+                unsafe { (*ptr).remove_tray(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if !ptr.is_null() {
+                let new_dpi = (wparam.0 & 0xFFFF) as u32;
+                unsafe { (*ptr).register_or_refresh_tray(hwnd, true, (new_dpi > 0).then_some(new_dpi)) };
+            }
+            LRESULT(0)
+        }
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 && !ptr.is_null() {
+                unsafe { (*ptr).remove_tray(hwnd) };
+            }
+            LRESULT(0)
+        }
         WM_APP_REBIND => {
             unsafe {
                 let mods = HOT_KEY_MODIFIERS(wparam.0 as u32);
                 let vk = lparam.0 as u32;
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
-                if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk).is_err() {
-                    // Roll back to previous binding if rebind collides.
-                    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const HotkeyWndState;
-                    if !ptr.is_null() {
-                        let prev = (*ptr).current_spec;
-                        let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID, to_win_modifiers(prev), prev.vk);
-                    }
+                if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk).is_err() && !ptr.is_null() {
+                    let prev = (*ptr).current_spec;
+                    let _ = RegisterHotKey(Some(hwnd), HOTKEY_ID, to_win_modifiers(prev), prev.vk);
                 }
             }
             LRESULT(0)
         }
         WM_CLOSE => {
             unsafe {
+                if !ptr.is_null() {
+                    (*ptr).remove_tray(hwnd);
+                }
                 let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                if !ptr.is_null() {
+                    (*ptr).msg_hwnd_slot.store(0, Ordering::Release);
+                    (*ptr).remove_tray(hwnd);
+                }
+                PostQuitMessage(0);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -602,24 +951,24 @@ impl WindowController for Win32WindowController {
             let old_dpi = GetDpiForWindow(hwnd);
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
+                None,
                 rect.x,
                 rect.y,
                 rect.width,
                 rect.height,
-                SWP_NOACTIVATE,
+                SWP_NOACTIVATE | SWP_NOZORDER,
             );
             // Moving across monitors with different DPIs fires WM_DPICHANGED synchronously,
             // where GPUI applies Windows' suggested rect; enforce exact clamped rcWork bounds once more.
             if old_dpi != 0 && old_dpi != dpi_x {
                 let _ = SetWindowPos(
                     hwnd,
-                    Some(HWND_TOPMOST),
+                    None,
                     rect.x,
                     rect.y,
                     rect.width,
                     rect.height,
-                    SWP_NOACTIVATE,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
                 );
             }
         }
@@ -804,4 +1153,181 @@ pub fn open_url_safe(url: &str) -> bool {
         )
     };
     (res.0 as isize) > 32
+}
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "Scratchpad";
+
+/// Windows `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` startup registrar.
+pub struct WindowsStartupRegistrar {
+    subkey_u16: Vec<u16>,
+    value_u16: Vec<u16>,
+}
+
+impl Default for WindowsStartupRegistrar {
+    fn default() -> Self {
+        Self::new(RUN_SUBKEY, RUN_VALUE_NAME)
+    }
+}
+
+impl WindowsStartupRegistrar {
+    pub fn new(subkey: &str, value_name: &str) -> Self {
+        Self {
+            subkey_u16: subkey.encode_utf16().chain(std::iter::once(0)).collect(),
+            value_u16: value_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect(),
+        }
+    }
+
+    pub fn read_raw_command(&self) -> Result<Option<String>, PlatformError> {
+        unsafe {
+            let mut key = HKEY::default();
+            let open_res = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(self.subkey_u16.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut key,
+            );
+            if open_res == ERROR_FILE_NOT_FOUND {
+                return Ok(None);
+            }
+            if open_res.is_err() {
+                return Err(PlatformError::Os {
+                    op: "RegOpenKeyExW",
+                    detail: format!("win32 error {}", open_res.0),
+                });
+            }
+
+            let mut byte_len: u32 = 0;
+            let mut val_type = REG_SZ;
+            let q1 = RegQueryValueExW(
+                key,
+                PCWSTR(self.value_u16.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            );
+            if q1 == ERROR_FILE_NOT_FOUND {
+                let _ = RegCloseKey(key);
+                return Ok(None);
+            }
+            if q1.is_err() || byte_len == 0 {
+                let _ = RegCloseKey(key);
+                if q1.is_err() {
+                    return Err(PlatformError::Os {
+                        op: "RegQueryValueExW(size)",
+                        detail: format!("win32 error {}", q1.0),
+                    });
+                }
+                return Ok(Some(String::new()));
+            }
+
+            let word_len = (byte_len as usize).div_ceil(2);
+            let mut buf = vec![0u16; word_len];
+            let q2 = RegQueryValueExW(
+                key,
+                PCWSTR(self.value_u16.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            );
+            let _ = RegCloseKey(key);
+            if q2.is_err() {
+                return Err(PlatformError::Os {
+                    op: "RegQueryValueExW(data)",
+                    detail: format!("win32 error {}", q2.0),
+                });
+            }
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                return Ok(None);
+            }
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Ok(Some(String::from_utf16_lossy(&buf[..end])))
+        }
+    }
+}
+
+impl StartupRegistrar for WindowsStartupRegistrar {
+    fn is_enabled(&self, expected_exe: &Path) -> Result<bool, PlatformError> {
+        let Some(raw) = self.read_raw_command()? else {
+            return Ok(false);
+        };
+        Ok(startup_command_matches_exe(&raw, expected_exe))
+    }
+
+    fn set_enabled(&self, enabled: bool, exe_path: &Path) -> Result<(), PlatformError> {
+        unsafe {
+            let mut key = HKEY::default();
+            if enabled {
+                let cmd = format_startup_command(exe_path)?;
+                let cmd_u16: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+                let bytes = std::slice::from_raw_parts(
+                    cmd_u16.as_ptr().cast::<u8>(),
+                    cmd_u16.len() * std::mem::size_of::<u16>(),
+                );
+                let create_res = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(self.subkey_u16.as_ptr()),
+                    Some(0),
+                    PCWSTR::null(),
+                    Default::default(),
+                    KEY_SET_VALUE,
+                    None,
+                    &mut key,
+                    None,
+                );
+                if create_res.is_err() {
+                    return Err(PlatformError::Os {
+                        op: "RegCreateKeyExW",
+                        detail: format!("win32 error {}", create_res.0),
+                    });
+                }
+                let set_res = RegSetValueExW(
+                    key,
+                    PCWSTR(self.value_u16.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(bytes),
+                );
+                let _ = RegCloseKey(key);
+                if set_res.is_err() {
+                    return Err(PlatformError::Os {
+                        op: "RegSetValueExW",
+                        detail: format!("win32 error {}", set_res.0),
+                    });
+                }
+            } else {
+                let open_res = RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(self.subkey_u16.as_ptr()),
+                    Some(0),
+                    KEY_SET_VALUE,
+                    &mut key,
+                );
+                if open_res == ERROR_FILE_NOT_FOUND {
+                    return Ok(());
+                }
+                if open_res.is_err() {
+                    return Err(PlatformError::Os {
+                        op: "RegOpenKeyExW(delete)",
+                        detail: format!("win32 error {}", open_res.0),
+                    });
+                }
+                let del_res = RegDeleteValueW(key, PCWSTR(self.value_u16.as_ptr()));
+                let _ = RegCloseKey(key);
+                if del_res.is_err() && del_res != ERROR_FILE_NOT_FOUND {
+                    return Err(PlatformError::Os {
+                        op: "RegDeleteValueW",
+                        detail: format!("win32 error {}", del_res.0),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
 }

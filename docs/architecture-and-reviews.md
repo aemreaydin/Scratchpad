@@ -6,11 +6,39 @@ Measured on this Windows machine using `QueryPerformanceCounter`, `GetProcessMem
 
 | Stack | Cold Launch -> 1st Frame | Warm Show p50 | Warm Show p99 | Hidden Working Set | Hidden 2s Idle CPU | Notes |
 |---|---:|---:|---:|---:|---:|---|
-| **GPUI 0.3.0 (D3D11 + DirectWrite, 2-Tier Idle)** | **147.48 ms** | **0.03 ms** | **0.04 ms** | **0.94 MB** warm / **0.72 MB** headless (after `EmptyWorkingSet`) | **0.00 ms** (headless) | Native DirectWrite, IME (`EntityInputHandler`), AccessKit UIA, `WM_DPICHANGED`, `WM_ENDSESSION`, cross-platform `gpui_platform`. |
+| **GPUI 0.3.0 (D3D11 + DirectWrite, 2-Tier Idle — v1 baseline)** | **147.48 ms** | **0.03 ms** | **0.04 ms** | **0.94 MB** warm / **0.72 MB** headless (after `EmptyWorkingSet`) | **0.00 ms** (headless) | Native DirectWrite, IME (`EntityInputHandler`), AccessKit UIA, `WM_DPICHANGED`, `WM_ENDSESSION`, cross-platform `gpui_platform`. |
+| **GPUI 0.3.0 (Resident Tray + Settings + Custom Icon)** | **168.55 ms** *(parallel storage init; see note)* | **0.12 ms** | **0.66 ms** | **0.91 MB** warm / **5.82 MB** headless (after `EmptyWorkingSet`) | **0.00 ms** (headless) | Adds embedded multi-size `.ico`, `Shell_NotifyIconW` v4 tray icon, `Ctrl+,` two-pane Settings window, WCAG-verified themes, AccessKit semantics. |
 | Native Win32 + Direct2D/DirectWrite (`windows 0.62`) | 160.19 ms | 1.56 ms | 2.27 ms | 46.48 MB (untrimmed) | 0.00 ms | Lowest baseline complexity, Windows-only; requires building custom text layout/IME/a11y/layout engine from scratch. |
 | egui / `eframe 0.38.1` (`wgpu`) | 1,027.16 ms | 4.28 ms | 19.50 ms | 257.03 MB (447.63 MB private) | N/A | Fails cold launch (<150 ms), warm p99 (<16 ms), and memory (<25 MB) budgets. |
 
 **Decision:** **GPUI 0.3.0** (`gpui` + `gpui_platform`) with a **2-tier idle strategy** (Tier 1: `SW_HIDE` + `EmptyWorkingSet` for instant <16 ms warm toggle; Tier 2: `WindowingRequest::Headless` after idle timeout—5 min AC / 45 s battery—which stops GPUI's `VSyncProvider` thread for 0 wakeups/sec and 0 D3D11 VRAM).
+
+**Cold-launch note (post-upgrade):** Overlapping `WorkspaceStorage::open` (~9.5 ms) with `gpui_platform::application()` cut cold launch from `174–187 ms` to `168.55 ms` (range `168.55–173.63 ms` across 3 runs). The remaining ~21 ms delta above the `150 ms` target sits inside `PHASE_INIT_TO_OPEN_MS` (`141.55 ms`: GPUI D3D11 + DirectWrite + Resource ID `1` icon load) and `PHASE_OPEN_TO_RENDER_MS` (`26.99 ms`: swapchain + first paint with AccessKit nodes).
+
+---
+
+## 1.1 Background Presence Decision (Taskbar vs. Notification-Area Tray Icon)
+
+Verified directly in `gpui_platform_windows-0.3.0` (`src/window.rs` and `src/platform.rs`):
+- `WindowKind::PopUp` sets `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` and `WINDOW_STYLE(0x0)` (excluded from the Windows taskbar by design).
+- `SW_HIDE` (Tier-1 idle) removes a taskbar button regardless of `WS_EX_APPWINDOW`.
+- `WindowingRequest::Headless` (Tier-2 idle) calls `detach_gpu()`, stops `VSyncProvider`, and closes all windows.
+- `HWND_MESSAGE` windows do **not** receive broadcast messages such as `TaskbarCreated` or `WM_ENDSESSION`.
+- `gpui_platform_windows::load_icon()` loads Win32 Resource ID `1` via `LoadImageW`, and `handle_end_session()` calls `std::process::exit(0)` synchronously after `on_app_quit` finishes.
+
+**Chosen design:**
+- Keep the main editor as `WindowKind::PopUp` (no taskbar clutter) and open `Ctrl+,` Settings as a singleton `WindowKind::Normal` window sharing embedded Resource ID `1` (`crates/scratchpad-app/assets/scratchpad.ico`).
+- Host a `Shell_NotifyIconW` (`NOTIFYICON_VERSION_4`) tray icon on the existing Win32 OS message thread using a hidden top-level `WS_EX_TOOLWINDOW` window (not `HWND_MESSAGE`) so `TaskbarCreated` (Explorer restart) and `WM_ENDSESSION` broadcasts are delivered.
+- Track `HICON` ownership strictly, reload on `WM_DPICHANGED` using `LOWORD(wparam)`, call `SendMessageTimeoutW` (`NIM_DELETE` + `DestroyIcon`) inside `on_app_quit` before `std::process::exit(0)`, and drive the Tier-2 idle monitor purely from an async wakeup channel (0 timer wakeups while visible or headless).
+
+---
+
+## 1.2 Design Artifacts & UI Research
+
+- UI research (Mobbin screens & flows): [`design/exports/ui-research.md`](../design/exports/ui-research.md)
+- FigCraft source: [`design/scratchpad.figcraft`](../design/scratchpad.figcraft)
+- Logo & multi-size icon: [`design/exports/logo.svg`](../design/exports/logo.svg), [`design/exports/scratchpad.ico`](../design/exports/scratchpad.ico), [`design/exports/taskbar-dpi-strip.png`](../design/exports/taskbar-dpi-strip.png)
+- Artboards: [`design/exports/01-Logo.png`](../design/exports/01-Logo.png), [`design/exports/02-Main-Scratchpad.png`](../design/exports/02-Main-Scratchpad.png), [`design/exports/03-Settings-Window.png`](../design/exports/03-Settings-Window.png)
 
 ---
 

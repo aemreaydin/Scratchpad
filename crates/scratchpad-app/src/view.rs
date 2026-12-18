@@ -1,19 +1,20 @@
-use crate::editor_element::{EditorLayoutSnapshot, WysiwygEditorElement};
+use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
 use crate::theme::Theme;
+use async_channel::Sender;
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, SharedString, UTF16Selection, Window, actions, div, prelude::*, px,
+    ScrollEvent, SharedString, UTF16Selection, Window, accesskit, actions, div, prelude::*, px,
 };
 use parking_lot::Mutex;
 use scratchpad_core::{
     BlockKind, InlineMarks, MatchSpan, SLOT_COUNT, WorkspaceState,
 };
 use scratchpad_platform::WindowController;
-use scratchpad_storage::{AppMetadata, StorageBackend};
+use scratchpad_storage::{AppMetadata, AppSettings, StorageBackend, ThemeId};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 actions!(
@@ -74,6 +75,7 @@ actions!(
         ClearSlot,
         OpenFind,
         OpenLinkPill,
+        OpenSettings,
         EscapeAction,
         DismissWindow,
         TogglePin,
@@ -147,6 +149,7 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-delete", ClearSlot, Some("Scratchpad")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Scratchpad")),
         KeyBinding::new("ctrl-k", OpenLinkPill, Some("Scratchpad")),
+        KeyBinding::new("ctrl-,", OpenSettings, Some("Scratchpad")),
         KeyBinding::new("escape", EscapeAction, Some("Scratchpad")),
         KeyBinding::new("ctrl-w", DismissWindow, Some("Scratchpad")),
         KeyBinding::new("alt-f4", DismissWindow, Some("Scratchpad")),
@@ -174,18 +177,22 @@ pub struct SharedAppState {
     pub controller: Arc<dyn WindowController>,
     pub raw_hwnd: AtomicIsize,
     pub prev_foreground: AtomicIsize,
+    pub active_slot: AtomicUsize,
     pub pinned: Mutex<bool>,
+    pub settings: Mutex<AppSettings>,
+    pub settings_open: AtomicBool,
+    pub open_settings_tx: Sender<()>,
+    pub idle_wake_tx: Sender<()>,
     pub last_dismiss_instant: Mutex<Option<Instant>>,
     pub render_count: AtomicUsize,
     pub last_render_qpc: AtomicI64,
 }
 
-use std::sync::atomic::AtomicIsize;
-
 pub struct ScratchpadView {
     pub focus_handle: FocusHandle,
     pub workspace: WorkspaceState,
     pub shared: Arc<SharedAppState>,
+    pub metadata: AppMetadata,
     pub theme: Theme,
     pub high_contrast: bool,
     pub last_layout: EditorLayoutSnapshot,
@@ -208,15 +215,19 @@ impl ScratchpadView {
         hotkey_hint: String,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (slots, meta) = {
+        let slots: Vec<String> = {
             let store = shared.storage.lock();
-            let slots: Vec<String> = (0..SLOT_COUNT)
+            (0..SLOT_COUNT)
                 .map(|i| store.load_slot(i).to_owned())
-                .collect();
-            let meta = store.load_metadata();
-            (slots, meta)
+                .collect()
         };
-        *shared.pinned.lock() = meta.pinned;
+        let meta = AppMetadata {
+            active_slot: shared.active_slot.load(Ordering::Acquire).min(SLOT_COUNT - 1),
+            pinned: *shared.pinned.lock(),
+            window_width: 580.0,
+            window_height: 440.0,
+            settings: shared.settings.lock().clone().sanitized(),
+        };
 
         let initial_status = if hotkey_hint.starts_with("Hotkey conflict:") {
             Some((hotkey_hint, Instant::now()))
@@ -228,6 +239,8 @@ impl ScratchpadView {
             focus_handle: cx.focus_handle(),
             workspace: WorkspaceState::from_markdown_slots(&slots, meta.active_slot),
             shared,
+            pinned: meta.pinned,
+            metadata: meta,
             theme,
             high_contrast,
             last_layout: EditorLayoutSnapshot::default(),
@@ -238,9 +251,16 @@ impl ScratchpadView {
             find_matches: Vec::new(),
             active_find_index: 0,
             status_pill: initial_status,
-            pinned: meta.pinned,
             pending_save_generation: 0,
         }
+    }
+
+    pub fn apply_settings(&mut self, settings: AppSettings, os_high_contrast: bool, cx: &mut Context<Self>) {
+        let clean = settings.sanitized();
+        self.high_contrast = os_high_contrast;
+        self.theme = Theme::effective(clean.theme_id, os_high_contrast);
+        self.metadata.settings = clean;
+        cx.notify();
     }
 
     pub fn has_open_popover(&self) -> bool {
@@ -268,13 +288,13 @@ impl ScratchpadView {
 
     pub fn flush_sync_all(&mut self) {
         let exported = self.workspace.export_all_markdown();
+        self.metadata.active_slot = self.workspace.active_slot_index();
+        self.metadata.pinned = self.pinned;
+        self.metadata.settings = self.shared.settings.lock().clone().sanitized();
+        let meta = self.metadata.clone();
         let mut store = self.shared.storage.lock();
         let _ = store.flush_all_urgent(&exported);
-        let _ = store.save_metadata(&AppMetadata {
-            active_slot: self.workspace.active_slot_index(),
-            pinned: self.pinned,
-            ..AppMetadata::default()
-        });
+        let _ = store.save_metadata(&meta);
         self.workspace.clear_all_dirty();
     }
 
@@ -364,6 +384,7 @@ impl ScratchpadView {
                 .hide_and_restore_focus(hwnd, (prev != 0).then_some(prev));
             shared.controller.trim_working_set();
             *shared.last_dismiss_instant.lock() = Some(Instant::now());
+            let _ = shared.idle_wake_tx.try_send(());
         }
     }
 
@@ -376,17 +397,17 @@ impl ScratchpadView {
             self.popover = PopoverMode::None;
             self.find_matches.clear();
             let storage = self.shared.storage.clone();
-            let pinned = self.pinned;
             let new_idx = self.workspace.active_slot_index();
+            self.shared.active_slot.store(new_idx, Ordering::Release);
+            self.metadata.active_slot = new_idx;
+            self.metadata.pinned = self.pinned;
+            self.metadata.settings = self.shared.settings.lock().clone().sanitized();
+            let meta = self.metadata.clone();
             cx.background_executor()
                 .spawn(async move {
                     let mut guard = storage.lock();
                     let _ = guard.commit_slot(old_idx, &old_md);
-                    let _ = guard.save_metadata(&AppMetadata {
-                        active_slot: new_idx,
-                        pinned,
-                        ..AppMetadata::default()
-                    });
+                    let _ = guard.save_metadata(&meta);
                 })
                 .detach();
             self.set_status(format!("Slot {}", new_idx + 1), cx);
@@ -740,7 +761,12 @@ impl Render for ScratchpadView {
         } else {
             theme.border_idle
         };
-        let border_width = if self.high_contrast { px(2.0) } else { px(1.0) };
+        let border_width = if self.high_contrast || theme.id == ThemeId::HighContrast {
+            px(2.0)
+        } else {
+            px(1.0)
+        };
+        let typography = EditorTypography::from(&self.metadata.settings);
 
         let active_slot = self.workspace.active_slot_index();
         let words = self.workspace.active().word_count();
@@ -770,6 +796,13 @@ impl Render for ScratchpadView {
             };
             div()
                 .id(SharedString::from(format!("slot-dot-{idx}")))
+                .role(accesskit::Role::Button)
+                .aria_label(format!(
+                    "Slot {}{}",
+                    idx + 1,
+                    if occupied { " (has content)" } else { " (empty)" }
+                ))
+                .aria_selected(is_active)
                 .size(px(7.0))
                 .rounded_full()
                 .bg(dot_bg)
@@ -836,7 +869,7 @@ impl Render for ScratchpadView {
                     .child(format!(
                         "Link URL: {}",
                         if self.popover_input.is_empty() {
-                            "https://… (Enter to apply, Esc to cancel)"
+                            "https://…"
                         } else {
                             &self.popover_input
                         }
@@ -846,6 +879,8 @@ impl Render for ScratchpadView {
 
         div()
             .id("scratchpad-root")
+            .role(accesskit::Role::Document)
+            .aria_label("Scratchpad editor")
             .key_context("Scratchpad")
             .track_focus(&self.focus_handle)
             .size_full()
@@ -1100,6 +1135,9 @@ impl Render for ScratchpadView {
                 v.popover_input.clear();
                 cx.notify();
             }))
+            .on_action(cx.listener(|v, _: &OpenSettings, _, _cx| {
+                let _ = v.shared.open_settings_tx.try_send(());
+            }))
             .on_action(cx.listener(Self::handle_escape))
             .on_action(cx.listener(|v, _: &DismissWindow, _, cx| {
                 v.dismiss_self(cx);
@@ -1112,11 +1150,10 @@ impl Render for ScratchpadView {
                     v.shared.controller.set_always_on_top(hwnd, v.pinned);
                 }
                 let storage = v.shared.storage.clone();
-                let meta = AppMetadata {
-                    active_slot: v.workspace.active_slot_index(),
-                    pinned: v.pinned,
-                    ..AppMetadata::default()
-                };
+                v.metadata.active_slot = v.workspace.active_slot_index();
+                v.metadata.pinned = v.pinned;
+                v.metadata.settings = v.shared.settings.lock().clone().sanitized();
+                let meta = v.metadata.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let mut guard = storage.lock();
@@ -1158,6 +1195,7 @@ impl Render for ScratchpadView {
                     .child(WysiwygEditorElement {
                         view: cx.entity().clone(),
                         theme,
+                        typography,
                     })
                     .when_some(popover_el, |this, pill| {
                         this.child(div().absolute().top(px(8.0)).right(px(12.0)).child(pill))
