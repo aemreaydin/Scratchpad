@@ -1,0 +1,207 @@
+use thiserror::Error;
+
+#[cfg(windows)]
+pub mod windows_adapter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub win: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeySpec {
+    pub modifiers: HotkeyModifiers,
+    /// Platform virtual key code (e.g. `0x20` for `VK_SPACE`).
+    pub vk: u32,
+}
+
+impl Default for HotkeySpec {
+    fn default() -> Self {
+        // Ctrl+Alt+Space avoids Win32 Alt+Space system menu, Win+Alt+S Sticky Notes, and Win+Shift+S Snipping Tool.
+        Self {
+            modifiers: HotkeyModifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+                win: false,
+            },
+            vk: 0x20, // VK_SPACE
+        }
+    }
+}
+
+impl HotkeySpec {
+    pub fn is_reserved_windows_hotkey(&self) -> bool {
+        let m = self.modifiers;
+        // VK_F12 (0x7B) is reserved by Windows kernel/JIT debugger
+        if self.vk == 0x7B && !m.ctrl && !m.alt && !m.shift && !m.win {
+            return true;
+        }
+        // Ctrl+Alt+Del (0x2E)
+        if m.ctrl && m.alt && self.vk == 0x2E {
+            return true;
+        }
+        // Ctrl+Shift+Esc (0x1B)
+        if m.ctrl && m.shift && !m.alt && !m.win && self.vk == 0x1B {
+            return true;
+        }
+        // Alt+Tab (0x09), Alt+Esc (0x1B)
+        if m.alt && !m.ctrl && !m.win && matches!(self.vk, 0x09 | 0x1B) {
+            return true;
+        }
+        // Reserved Windows Shell Win+... bindings (L, D, G, V, Tab, Space, Period)
+        if m.win && !m.ctrl && !m.alt && matches!(self.vk, 0x4C | 0x44 | 0x47 | 0x56 | 0x09 | 0x20 | 0xBE) {
+            return true;
+        }
+        // Win+Shift+S (Snipping Tool)
+        if m.win && m.shift && !m.ctrl && !m.alt && self.vk == 0x53 {
+            return true;
+        }
+        false
+    }
+
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if self.modifiers.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.modifiers.alt {
+            parts.push("Alt");
+        }
+        if self.modifiers.shift {
+            parts.push("Shift");
+        }
+        if self.modifiers.win {
+            parts.push("Win");
+        }
+        let key = match self.vk {
+            0x20 => "Space".to_owned(),
+            0x41..=0x5A => ((self.vk as u8) as char).to_string(),
+            0x30..=0x39 => ((self.vk as u8) as char).to_string(),
+            other => format!("VK(0x{other:02X})"),
+        };
+        parts.push(&key);
+        parts.join("+")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyEvent {
+    Toggle {
+        prev_foreground: isize,
+        qpc_at_trigger: i64,
+    },
+    SummonFromSecondInstance {
+        prev_foreground: isize,
+        qpc_at_trigger: i64,
+    },
+}
+
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    #[error("hotkey {spec} is reserved by the operating system")]
+    ReservedHotkey { spec: String },
+
+    #[error("hotkey {spec} is already registered by another application")]
+    HotkeyAlreadyRegistered { spec: String },
+
+    #[error("os error during {op}: {detail}")]
+    Os { op: &'static str, detail: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessibilitySettings {
+    pub high_contrast: bool,
+    pub reduced_motion: bool,
+    pub caret_blink_ms: Option<u32>,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            high_contrast: false,
+            reduced_motion: false,
+            caret_blink_ms: Some(530),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LogicalSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityState {
+    Hidden,
+    VisibleOnCurrentDesktop,
+    VisibleOnOtherDesktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessMemorySnapshot {
+    pub working_set_bytes: usize,
+    pub private_bytes: usize,
+}
+
+/// Cross-platform window control seam (Windows implemented via `windows-rs`; macOS/Linux plug in here).
+pub trait WindowController: Send + Sync {
+    fn visibility_state(&self, raw_handle: isize) -> VisibilityState;
+    fn position_on_cursor_monitor(&self, raw_handle: isize, logical_size: LogicalSize);
+    fn show_and_focus(&self, raw_handle: isize);
+    fn hide_and_restore_focus(&self, raw_handle: isize, prev_foreground: Option<isize>);
+    fn set_always_on_top(&self, raw_handle: isize, topmost: bool);
+    fn configure_popup_chrome(&self, raw_handle: isize, exclude_from_capture: bool);
+    fn trim_working_set(&self);
+    fn is_on_battery(&self) -> bool;
+}
+
+/// Pure positioning calculation for unit testing across arbitrary monitor work areas and DPI scales.
+pub fn compute_clamped_monitor_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_scale: f32,
+    logical_size: LogicalSize,
+) -> PhysicalRect {
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
+    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
+
+    // Centered horizontally, positioned slightly above vertical center (upper third feel).
+    let raw_x = work_left + (work_w - w) / 2;
+    let raw_y = work_top + ((work_h - h) as f32 * 0.32).round() as i32;
+
+    let max_x = (work_right - w).max(work_left);
+    let max_y = (work_bottom - h).max(work_top);
+    PhysicalRect {
+        x: raw_x.clamp(work_left, max_x),
+        y: raw_y.clamp(work_top, max_y),
+        width: w,
+        height: h,
+    }
+}
+
+pub fn is_allowed_external_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    (trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:"))
+        && !trimmed.contains('\0')
+        && !trimmed.chars().any(|c| c.is_control())
+}

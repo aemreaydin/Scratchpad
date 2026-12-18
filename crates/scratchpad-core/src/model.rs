@@ -1,0 +1,496 @@
+use serde::{Deserialize, Serialize};
+use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
+
+pub const MAX_LIST_INDENT: u8 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BlockKind {
+    Paragraph,
+    Heading(u8),
+    BulletList { indent: u8 },
+    NumberedList { indent: u8 },
+    Checklist { indent: u8, checked: bool },
+    Blockquote,
+    HorizontalRule,
+}
+
+impl BlockKind {
+    pub fn indent(&self) -> u8 {
+        match *self {
+            Self::BulletList { indent }
+            | Self::NumberedList { indent }
+            | Self::Checklist { indent, .. } => indent,
+            _ => 0,
+        }
+    }
+
+    pub fn is_list(&self) -> bool {
+        matches!(
+            self,
+            Self::BulletList { .. } | Self::NumberedList { .. } | Self::Checklist { .. }
+        )
+    }
+
+    pub fn continuation(&self) -> Self {
+        match *self {
+            Self::BulletList { indent } => Self::BulletList { indent },
+            Self::NumberedList { indent } => Self::NumberedList { indent },
+            Self::Checklist { indent, .. } => Self::Checklist {
+                indent,
+                checked: false,
+            },
+            Self::Blockquote => Self::Blockquote,
+            Self::Paragraph | Self::Heading(_) | Self::HorizontalRule => Self::Paragraph,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct InlineMarks(u8);
+
+impl InlineMarks {
+    pub const NONE: Self = Self(0);
+    pub const BOLD: Self = Self(1 << 0);
+    pub const ITALIC: Self = Self(1 << 1);
+    pub const STRIKETHROUGH: Self = Self(1 << 2);
+    pub const CODE: Self = Self(1 << 3);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn toggle(self, other: Self) -> Self {
+        if self.contains(other) {
+            self.difference(other)
+        } else {
+            self.union(other)
+        }
+    }
+
+    pub fn with_code_exclusivity(self) -> Self {
+        if self.contains(Self::CODE) {
+            Self::CODE
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InlineSpan {
+    pub range: Range<usize>,
+    pub marks: InlineMarks,
+    pub link: Option<String>,
+}
+
+impl InlineSpan {
+    pub fn is_unstyled(&self) -> bool {
+        self.marks.is_empty() && self.link.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub text: String,
+    pub spans: Vec<InlineSpan>,
+    pub word_count: usize,
+    pub char_count: usize,
+}
+
+impl Block {
+    pub fn new(kind: BlockKind, text: impl Into<String>) -> Self {
+        let mut block = Self {
+            kind,
+            text: text.into(),
+            spans: Vec::new(),
+            word_count: 0,
+            char_count: 0,
+        };
+        if block.kind == BlockKind::HorizontalRule {
+            block.text.clear();
+        }
+        block.recompute_counts();
+        block
+    }
+
+    pub fn paragraph(text: impl Into<String>) -> Self {
+        Self::new(BlockKind::Paragraph, text)
+    }
+
+    pub fn recompute_counts(&mut self) {
+        self.word_count = self.text.split_whitespace().count();
+        self.char_count = self.text.graphemes(true).count();
+    }
+
+    /// Normalizes inline spans: clamps to valid char boundaries, enforces code exclusivity,
+    /// removes empty/unstyled spans, sorts, resolves overlaps (later span wins on conflict),
+    /// and coalesces adjacent spans with identical marks and link.
+    pub fn normalize_spans(&mut self) {
+        let len = self.text.len();
+        if self.kind == BlockKind::HorizontalRule || len == 0 {
+            self.spans.clear();
+            return;
+        }
+
+        let mut cleaned = Vec::with_capacity(self.spans.len());
+        for mut span in self.spans.drain(..) {
+            let start = floor_char_boundary(&self.text, span.range.start.min(len));
+            let end = ceil_char_boundary(&self.text, span.range.end.min(len));
+            if start >= end {
+                continue;
+            }
+            span.range = start..end;
+            span.marks = span.marks.with_code_exclusivity();
+            if span.marks.contains(InlineMarks::CODE) {
+                span.link = None;
+            }
+            if let Some(ref url) = span.link
+                && url.is_empty()
+            {
+                span.link = None;
+            }
+            if !span.is_unstyled() {
+                cleaned.push(span);
+            }
+        }
+
+        if cleaned.is_empty() {
+            return;
+        }
+
+        // Sweep-line decomposition guarantees strictly disjoint sorted spans.
+        let mut boundaries = Vec::with_capacity(cleaned.len() * 2);
+        for span in &cleaned {
+            boundaries.push(span.range.start);
+            boundaries.push(span.range.end);
+        }
+        boundaries.sort_unstable();
+        boundaries.dedup();
+
+        let mut merged: Vec<InlineSpan> = Vec::new();
+        for pair in boundaries.windows(2) {
+            let seg_start = pair[0];
+            let seg_end = pair[1];
+            if seg_start >= seg_end {
+                continue;
+            }
+            let mut marks = InlineMarks::NONE;
+            let mut link: Option<String> = None;
+            for span in &cleaned {
+                if span.range.start <= seg_start && span.range.end >= seg_end {
+                    marks = marks.union(span.marks);
+                    if span.link.is_some() {
+                        link = span.link.clone();
+                    }
+                }
+            }
+            marks = marks.with_code_exclusivity();
+            if marks.contains(InlineMarks::CODE) {
+                link = None;
+            }
+            if marks.is_empty() && link.is_none() {
+                continue;
+            }
+            if let Some(last) = merged.last_mut()
+                && last.range.end == seg_start
+                && last.marks == marks
+                && last.link == link
+            {
+                last.range.end = seg_end;
+                continue;
+            }
+            merged.push(InlineSpan {
+                range: seg_start..seg_end,
+                marks,
+                link,
+            });
+        }
+        self.spans = merged;
+    }
+
+    pub fn marks_at(&self, offset: usize) -> InlineMarks {
+        if self.spans.is_empty() {
+            return InlineMarks::NONE;
+        }
+        // Prefer the span ending at `offset` (typing continuation) or containing `offset`.
+        for span in &self.spans {
+            if offset > span.range.start && offset <= span.range.end {
+                return span.marks;
+            }
+        }
+        if offset == 0
+            && let Some(first) = self.spans.first()
+            && first.range.start == 0
+        {
+            return first.marks;
+        }
+        InlineMarks::NONE
+    }
+
+    pub fn link_at(&self, offset: usize) -> Option<&str> {
+        for span in &self.spans {
+            if span.link.is_some() && offset >= span.range.start && offset <= span.range.end {
+                return span.link.as_deref();
+            }
+        }
+        None
+    }
+
+    /// Shifts and trims spans when replacing `range` with `inserted_len` bytes,
+    /// optionally applying `insert_marks` / `insert_link` to the newly inserted range.
+    pub fn update_spans_for_replace(
+        &mut self,
+        range: Range<usize>,
+        inserted_len: usize,
+        insert_marks: InlineMarks,
+        insert_link: Option<String>,
+    ) {
+        let old_len = range.end - range.start;
+        let delta: isize = inserted_len as isize - old_len as isize;
+        let mut next = Vec::with_capacity(self.spans.len() + 2);
+
+        for span in self.spans.drain(..) {
+            if span.range.end <= range.start {
+                next.push(span);
+            } else if span.range.start >= range.end {
+                let s = (span.range.start as isize + delta) as usize;
+                let e = (span.range.end as isize + delta) as usize;
+                next.push(InlineSpan {
+                    range: s..e,
+                    marks: span.marks,
+                    link: span.link,
+                });
+            } else {
+                // Left survivor
+                if span.range.start < range.start {
+                    next.push(InlineSpan {
+                        range: span.range.start..range.start,
+                        marks: span.marks,
+                        link: span.link.clone(),
+                    });
+                }
+                // Right survivor
+                if span.range.end > range.end {
+                    let s = range.start + inserted_len;
+                    let e = (span.range.end as isize + delta) as usize;
+                    next.push(InlineSpan {
+                        range: s..e,
+                        marks: span.marks,
+                        link: span.link,
+                    });
+                }
+            }
+        }
+
+        if inserted_len > 0 && (!insert_marks.is_empty() || insert_link.is_some()) {
+            next.push(InlineSpan {
+                range: range.start..(range.start + inserted_len),
+                marks: insert_marks,
+                link: insert_link,
+            });
+        }
+
+        self.spans = next;
+        self.normalize_spans();
+    }
+
+    pub fn slice_spans(&self, range: Range<usize>) -> Vec<InlineSpan> {
+        let mut out = Vec::new();
+        for span in &self.spans {
+            let s = span.range.start.max(range.start);
+            let e = span.range.end.min(range.end);
+            if s < e {
+                out.push(InlineSpan {
+                    range: (s - range.start)..(e - range.start),
+                    marks: span.marks,
+                    link: span.link.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn append_from(&mut self, other: &Block) {
+        let base = self.text.len();
+        self.text.push_str(&other.text);
+        for span in &other.spans {
+            self.spans.push(InlineSpan {
+                range: (span.range.start + base)..(span.range.end + base),
+                marks: span.marks,
+                link: span.link.clone(),
+            });
+        }
+        self.normalize_spans();
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Position {
+    pub block: usize,
+    pub offset: usize,
+}
+
+impl Position {
+    pub const fn new(block: usize, offset: usize) -> Self {
+        Self { block, offset }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Selection {
+    pub anchor: Position,
+    pub head: Position,
+}
+
+impl Selection {
+    pub const fn collapsed(pos: Position) -> Self {
+        Self {
+            anchor: pos,
+            head: pos,
+        }
+    }
+
+    pub fn is_collapsed(&self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn ordered(&self) -> (Position, Position) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+pub fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+pub fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    if index >= s.len() {
+        return s.len();
+    }
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+pub fn clamp_to_grapheme_boundary(s: &str, offset: usize) -> usize {
+    if offset == 0 || s.is_empty() {
+        return 0;
+    }
+    if offset >= s.len() {
+        return s.len();
+    }
+    let mut prev = 0;
+    for (idx, _) in s.grapheme_indices(true) {
+        if idx == offset {
+            return offset;
+        }
+        if idx > offset {
+            return prev;
+        }
+        prev = idx;
+    }
+    prev
+}
+
+pub fn prev_grapheme_boundary(s: &str, offset: usize) -> usize {
+    let clamped = clamp_to_grapheme_boundary(s, offset);
+    if clamped == 0 {
+        return 0;
+    }
+    let mut prev = 0;
+    for (idx, _) in s.grapheme_indices(true) {
+        if idx >= clamped {
+            return prev;
+        }
+        prev = idx;
+    }
+    prev
+}
+
+pub fn next_grapheme_boundary(s: &str, offset: usize) -> usize {
+    let clamped = clamp_to_grapheme_boundary(s, offset);
+    if clamped >= s.len() {
+        return s.len();
+    }
+    for (idx, g) in s.grapheme_indices(true) {
+        if idx == clamped {
+            return idx + g.len();
+        }
+    }
+    s.len()
+}
+
+pub fn prev_word_boundary(s: &str, offset: usize) -> usize {
+    let clamped = clamp_to_grapheme_boundary(s, offset);
+    if clamped == 0 {
+        return 0;
+    }
+    let prefix = &s[..clamped];
+    let trimmed = prefix.trim_end();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut last_start = 0;
+    for (idx, _) in trimmed.split_word_bound_indices() {
+        if idx < trimmed.len() {
+            last_start = idx;
+        }
+    }
+    clamp_to_grapheme_boundary(s, last_start)
+}
+
+pub fn next_word_boundary(s: &str, offset: usize) -> usize {
+    let clamped = clamp_to_grapheme_boundary(s, offset);
+    if clamped >= s.len() {
+        return s.len();
+    }
+    let suffix = &s[clamped..];
+    for (idx, part) in suffix.split_word_bound_indices() {
+        let end = clamped + idx + part.len();
+        if !part.chars().all(char::is_whitespace) {
+            return clamp_to_grapheme_boundary(s, end);
+        }
+    }
+    s.len()
+}
+
+pub fn utf8_to_utf16(s: &str, utf8_offset: usize) -> usize {
+    let clamped = floor_char_boundary(s, utf8_offset);
+    s[..clamped].encode_utf16().count()
+}
+
+pub fn utf16_to_utf8(s: &str, utf16_offset: usize) -> usize {
+    let mut u16_pos = 0;
+    for (byte_idx, ch) in s.char_indices() {
+        if u16_pos >= utf16_offset {
+            return byte_idx;
+        }
+        u16_pos += ch.len_utf16();
+    }
+    s.len()
+}

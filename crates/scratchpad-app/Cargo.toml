@@ -1,0 +1,20 @@
+[package]
+name = "scratchpad-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "scratchpad"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+async-channel = { workspace = true }
+gpui = { workspace = true }
+gpui_platform = { workspace = true }
+parking_lot = { workspace = true }
+raw-window-handle = { workspace = true }
+scratchpad-core = { path = "../scratchpad-core" }
+scratchpad-platform = { path = "../scratchpad-platform" }
+scratchpad-storage = { path = "../scratchpad-storage" }

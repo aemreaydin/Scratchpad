@@ -1,0 +1,140 @@
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Platform-abstracted filesystem primitives for crash-safe persistence and deterministic fault injection.
+pub trait FsOps: Send + Sync {
+    fn ensure_dir(&self, dir: &Path) -> io::Result<()>;
+    fn is_reparse_point(&self, path: &Path) -> io::Result<bool>;
+    fn exists(&self, path: &Path) -> bool;
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>>;
+    fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+
+    /// Acquires an exclusive, non-inheritable OS writer lock file; returns `Err(AlreadyExists)`
+    /// or `SharingViolation`/`LockViolation` if held by another live process.
+    fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>>;
+
+    /// Opens or creates the append-only WAL file with read-sharing enabled.
+    fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>>;
+
+    /// Atomically writes `data` into a brand-new staging file `tmp_path` (`CREATE_NEW`),
+    /// flushes data to disk, atomically replaces `target_path` while holding the handle open
+    /// (NTFS `FileRenameInfoEx` + `POSIX_SEMANTICS` + post-rename flush, with `MoveFileExW` fallback).
+    fn write_and_atomic_replace(
+        &self,
+        tmp_path: &Path,
+        target_path: &Path,
+        data: &[u8],
+    ) -> io::Result<()>;
+
+    /// Creates a backup snapshot of `src` at `dst` via O(1) hardlink + atomic rename on NTFS,
+    /// falling back to copy + flush + atomic replace on non-NTFS volumes.
+    fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()>;
+
+    /// Moves an existing file to `dst` (used for quarantining corrupt or external files).
+    fn move_replace(&self, src: &Path, dst: &Path) -> io::Result<()>;
+}
+
+pub trait LockGuard: Send + Sync {}
+
+pub trait WalHandle: Send {
+    fn read_all(&mut self) -> io::Result<Vec<u8>>;
+    fn append_and_sync(&mut self, frame: &[u8]) -> io::Result<()>;
+    fn truncate_and_sync(&mut self, new_len: u64) -> io::Result<()>;
+    fn file_len(&mut self) -> io::Result<u64>;
+}
+
+#[cfg(not(windows))]
+pub mod posix_fs {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    pub struct PosixFs;
+    struct PosixLock(#[allow(dead_code)] File);
+    impl LockGuard for PosixLock {}
+
+    struct PosixWal(File);
+    impl WalHandle for PosixWal {
+        fn read_all(&mut self) -> io::Result<Vec<u8>> {
+            self.0.seek(SeekFrom::Start(0))?;
+            let mut buf = Vec::new();
+            self.0.read_to_end(&mut buf)?;
+            Ok(buf)
+        }
+        fn append_and_sync(&mut self, frame: &[u8]) -> io::Result<()> {
+            self.0.seek(SeekFrom::End(0))?;
+            self.0.write_all(frame)?;
+            self.0.sync_all()
+        }
+        fn truncate_and_sync(&mut self, new_len: u64) -> io::Result<()> {
+            self.0.set_len(new_len)?;
+            self.0.seek(SeekFrom::Start(new_len))?;
+            self.0.sync_all()
+        }
+        fn file_len(&mut self) -> io::Result<u64> {
+            Ok(self.0.metadata()?.len())
+        }
+    }
+
+    impl FsOps for PosixFs {
+        fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
+            std::fs::create_dir_all(dir)
+        }
+        fn is_reparse_point(&self, path: &Path) -> io::Result<bool> {
+            match std::fs::symlink_metadata(path) {
+                Ok(m) => Ok(m.file_type().is_symlink()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+        fn exists(&self, path: &Path) -> bool {
+            path.exists()
+        }
+        fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+            std::fs::read(path)
+        }
+        fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+            let mut out = Vec::new();
+            for entry in std::fs::read_dir(dir)? {
+                out.push(entry?.path());
+            }
+            Ok(out)
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>> {
+            let mut f = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+            f.set_len(0)?;
+            f.write_all(payload)?;
+            f.sync_all()?;
+            Ok(Box::new(PosixLock(f)))
+        }
+        fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>> {
+            let f = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+            Ok(Box::new(PosixWal(f)))
+        }
+        fn write_and_atomic_replace(&self, tmp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+            let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+            f.write_all(data)?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(tmp, target)
+        }
+        fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {
+            if std::fs::hard_link(src, tmp_link).is_ok() {
+                return std::fs::rename(tmp_link, dst);
+            }
+            let data = std::fs::read(src)?;
+            self.write_and_atomic_replace(tmp_link, dst, &data)
+        }
+        fn move_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
+            std::fs::rename(src, dst)
+        }
+    }
+}
