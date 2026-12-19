@@ -102,7 +102,33 @@ fn default_ctrl_alt_space_registers_and_delivers_toggle_event() {
         .recv_blocking()
         .expect("HotkeyEvent::Toggle must be delivered");
     assert!(matches!(evt, scratchpad_platform::HotkeyEvent::Toggle { .. }));
+
+    unsafe {
+        PostMessageW(
+            Some(msg_hwnd),
+            scratchpad_platform::windows_adapter::WM_APP_QUIT,
+            WPARAM(0),
+            LPARAM(0),
+        )
+        .unwrap();
+    }
+    let quit_evt = rx
+        .recv_blocking()
+        .expect("HotkeyEvent::QuitApp must be delivered");
+    assert!(matches!(quit_evt, scratchpad_platform::HotkeyEvent::QuitApp));
     drop(svc);
+}
+
+#[test]
+fn request_named_instance_quit_succeeds_when_not_running() {
+    use scratchpad_platform::windows_adapter::request_named_instance_quit;
+    use std::time::Duration;
+
+    assert!(request_named_instance_quit(
+        w!("Local\\Scratchpad.Test.NonExistentMutex.9182"),
+        w!("Scratchpad.Test.NonExistentWindow.9182"),
+        Duration::from_millis(200),
+    ));
 }
 
 #[test]

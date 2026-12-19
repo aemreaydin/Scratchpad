@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod editor_element;
 mod settings_view;
 mod syntax;
@@ -20,6 +22,7 @@ use scratchpad_platform::windows_adapter::{
     HotkeyService, SingleInstanceGuard, SingleInstanceOutcome, Win32WindowController,
     WindowsStartupRegistrar, init_process_windows, install_popup_resize_subclass, process_cpu_ms,
     process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+    request_running_instance_quit, write_cli_stdout,
 };
 use scratchpad_platform::{
     HotkeyEvent, HotkeySpec, LogicalSize, MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL,
@@ -74,6 +77,8 @@ struct CliOptions {
     data_dir: Option<PathBuf>,
     bench_latency: bool,
     start_hidden: bool,
+    version: bool,
+    quit: bool,
 }
 
 fn parse_cli() -> CliOptions {
@@ -81,12 +86,16 @@ fn parse_cli() -> CliOptions {
         data_dir: None,
         bench_latency: false,
         start_hidden: false,
+        version: false,
+        quit: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bench-latency" => opts.bench_latency = true,
             "--start-hidden" => opts.start_hidden = true,
+            "--version" | "-V" => opts.version = true,
+            "--quit" => opts.quit = true,
             "--data-dir" => {
                 if let Some(p) = args.next() {
                     opts.data_dir = Some(PathBuf::from(p));
@@ -96,6 +105,17 @@ fn parse_cli() -> CliOptions {
         }
     }
     opts
+}
+
+fn version_banner() -> String {
+    format!(
+        "scratchpad {} (commit {}, {}, {}, dirty={})\n",
+        env!("SCRATCHPAD_DISPLAY_VERSION"),
+        env!("SCRATCHPAD_GIT_SHA"),
+        env!("SCRATCHPAD_BUILD_TARGET"),
+        env!("SCRATCHPAD_BUILD_PROFILE"),
+        env!("SCRATCHPAD_GIT_DIRTY"),
+    )
 }
 
 fn install_privacy_panic_hook() {
@@ -386,6 +406,18 @@ fn main() {
     install_privacy_panic_hook();
     let launch_qpc = qpc_now();
     let cli = parse_cli();
+
+    if cli.version {
+        write_cli_stdout(&version_banner());
+        return;
+    }
+
+    if cli.quit {
+        if !request_running_instance_quit(Duration::from_secs(5)) {
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // 2. Single-instance Local\ mutex (skipped in --bench-latency so verification runs alongside any instance).
     let _single_instance = if cli.bench_latency {

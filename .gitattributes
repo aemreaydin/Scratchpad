@@ -1,0 +1,9 @@
+*.wal binary
+*.ico binary
+*.pdb binary
+*.exe binary
+*.zip binary
+crates/scratchpad-storage/tests/fixtures/** binary
+*.sh text eol=lf
+*.ps1 text eol=crlf
+*.iss text eol=crlf

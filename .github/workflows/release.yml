@@ -1,0 +1,313 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, package, and verify artifacts without creating a GitHub Release"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build, Package & Verify Installer
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      numeric_version: ${{ steps.meta.outputs.numeric_version }}
+      display_version: ${{ steps.meta.outputs.display_version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      is_tag_publish: ${{ steps.meta.outputs.is_tag_publish }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release metadata and fail fast on tag drift
+        id: meta
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw -Path Cargo.toml
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"\r\n]+)"') {
+            throw "Could not parse [workspace.package] version from Cargo.toml"
+          }
+          $ver = $Matches[1]
+          $core = ($ver -split '[-+]')[0]
+          $numeric = "$core.0"
+          $sha = (git rev-parse HEAD).Trim().ToLowerInvariant()
+          $shortSha = $sha.Substring(0, 7)
+          $display = "$ver+$shortSha"
+          $isPrerelease = $ver.Contains('-')
+          $isTag = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -like 'refs/tags/v*'
+          $tag = if ($isTag) { $env:GITHUB_REF_NAME } else { "v$ver" }
+
+          if ($isTag -and $tag -ne "v$ver") {
+            throw "Tag '$tag' does not match Cargo.toml version 'v$ver'"
+          }
+
+          $dryRun = ($env:INPUT_DRY_RUN -eq 'true')
+          if (-not $isTag -and $env:INPUT_DRY_RUN -eq 'false') {
+            throw "workflow_dispatch only supports dry_run=true; push a vX.Y.Z tag to create a draft release."
+          }
+          $publish = ($isTag -and -not $dryRun)
+
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "numeric_version=$numeric" >> $env:GITHUB_OUTPUT
+          "display_version=$display" >> $env:GITHUB_OUTPUT
+          "commit=$sha" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "is_tag_publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+
+      - name: Verify schema changelog guard
+        shell: pwsh
+        run: .\scripts\check-schema-changelog.ps1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Build release binary and PDB (locked)
+        env:
+          SCRATCHPAD_GIT_SHA: ${{ steps.meta.outputs.commit }}
+        run: cargo build --release --locked --bin scratchpad
+
+      - name: Verify binary and PDB outputs exist
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath "target\release\scratchpad.exe")) {
+            throw "Missing target\release\scratchpad.exe"
+          }
+          if (-not (Test-Path -LiteralPath "target\release\scratchpad.pdb")) {
+            throw "Missing target\release\scratchpad.pdb"
+          }
+          Get-Item "target\release\scratchpad.exe", "target\release\scratchpad.pdb" | Select-Object Name, Length
+
+      - name: Build NSIS installer with cargo-packager
+        shell: pwsh
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          if (-not (Get-Command cargo-packager -ErrorAction SilentlyContinue)) {
+            cargo install cargo-packager --version 0.11.8 --locked
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo install cargo-packager failed"
+            }
+          }
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          cargo packager --release --formats nsis
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo packager failed with exit code $LASTEXITCODE"
+          }
+          $built = @(Get-ChildItem -Path "dist" -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending)
+          if ($built.Count -eq 0) {
+            throw "cargo packager did not emit a *-setup.exe installer in dist/"
+          }
+          $canonical = Join-Path (Resolve-Path "dist").Path "Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe"
+          if ($built[0].FullName -ne $canonical) {
+            Move-Item -LiteralPath $built[0].FullName -Destination $canonical -Force
+          }
+
+      - name: Package portable zip and archive PDB
+        shell: pwsh
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          $ver = $env:APP_VER
+          $stageDir = "dist\portable-stage"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          Copy-Item "target\release\scratchpad.exe" -Destination $stageDir
+          Copy-Item "CHANGELOG.md" -Destination $stageDir
+          $zipPath = "dist\Scratchpad-$ver-windows-x86_64-portable.zip"
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+          Remove-Item -Path $stageDir -Recurse -Force
+
+          Copy-Item "target\release\scratchpad.pdb" -Destination "dist\scratchpad-$ver-windows-x86_64.pdb"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path "dist" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" -and $_.Name -ne "RELEASE_NOTES.md" } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), $lines, [System.Text.UTF8Encoding]::new($false))
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Verify all 6 version surfaces
+        shell: pwsh
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+          APP_COMMIT: ${{ steps.meta.outputs.commit }}
+          APP_TAG: ${{ steps.meta.outputs.tag }}
+          IS_TAG: ${{ steps.meta.outputs.is_tag_publish }}
+        run: |
+          $installer = "dist\Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe"
+          $verifyArgs = @{
+            ExePath        = "target\release\scratchpad.exe"
+            InstallerPath  = $installer
+            ExpectedCommit = $env:APP_COMMIT
+          }
+          if ($env:IS_TAG -eq 'true') {
+            $verifyArgs.Tag = $env:APP_TAG
+            $verifyArgs.RequireClean = $true
+          } else {
+            $verifyArgs.AllowUnreleased = $true
+          }
+          .\scripts\verify-release-versions.ps1 @verifyArgs
+
+      - name: Verify installer lifecycle (install -> upgrade while running -> uninstall)
+        shell: pwsh
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+          APP_COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          $installer = "dist\Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe"
+          .\scripts\verify-installer-lifecycle.ps1 `
+            -InstallerPath $installer `
+            -ExpectedVersion $env:APP_VER `
+            -ExpectedCommit $env:APP_COMMIT `
+            -EmitStateDiff
+
+      - name: Generate release notes with git-cliff
+        uses: orhun/git-cliff-action@5948f44d10840fe2942302442a825512938ca72e # v4.4.0
+        with:
+          version: v2.14.2
+          config: cliff.toml
+          args: ${{ steps.meta.outputs.is_tag_publish == 'true' && format('--tag {0} --current --strip header', steps.meta.outputs.tag) || '--unreleased --strip header' }}
+        env:
+          OUTPUT: dist/RELEASE_NOTES.md
+
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  sign-and-publish:
+    name: Sign, Attest & Draft GitHub Release
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-and-verify.outputs.is_tag_publish == 'true'
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout scripts only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/sign-windows.ps1
+
+      - name: Download verified release bundle
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Guard against overwriting an already published release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $raw = gh release view $env:TAG_NAME --json isDraft 2>$null
+          if ($LASTEXITCODE -eq 0 -and $raw) {
+            $rel = $raw | ConvertFrom-Json
+            if (-not $rel.isDraft) {
+              throw "Release '$($env:TAG_NAME)' is already published; refusing to revert to draft or overwrite assets."
+            }
+          }
+
+      - name: Verify downloaded bundle integrity against SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $sums = Get-Content -Path "dist\SHA256SUMS.txt"
+          foreach ($line in $sums) {
+            if ($line -match '^([0-9a-f]{64})  (.+)$') {
+              $expected = $Matches[1]
+              $file = Join-Path "dist" $Matches[2]
+              if (-not (Test-Path -LiteralPath $file)) {
+                throw "Missing artifact listed in SHA256SUMS.txt: $file"
+              }
+              $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) {
+                throw "SHA-256 mismatch for $file (expected $expected, got $actual)"
+              }
+            } else {
+              throw "Malformed line in SHA256SUMS.txt: $line"
+            }
+          }
+
+      - name: Authenticode signing hook (fails closed when REQUIRE_SIGNING=true)
+        shell: pwsh
+        env:
+          APP_VER: ${{ needs.build-and-verify.outputs.version }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          REQUIRE_SIGNING: ${{ vars.REQUIRE_SIGNING }}
+        run: |
+          $installer = "dist\Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe"
+          $signArgs = @{ Path = $installer }
+          if ($env:REQUIRE_SIGNING -eq 'true') {
+            $signArgs.RequireSigning = $true
+          }
+          .\scripts\sign-windows.ps1 @signArgs
+
+          # Recompute SHA256SUMS.txt so hashes always match final signed or unsigned bytes.
+          $files = Get-ChildItem -Path "dist" -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" -and $_.Name -ne "RELEASE_NOTES.md" } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"), $lines, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: |
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-setup.exe
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-portable.zip
+            dist/scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64.pdb
+            dist/SHA256SUMS.txt
+
+      - name: Create draft GitHub Release
+        uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
+        with:
+          tag_name: ${{ needs.build-and-verify.outputs.tag }}
+          name: Scratchpad ${{ needs.build-and-verify.outputs.tag }}
+          draft: true
+          prerelease: ${{ needs.build-and-verify.outputs.is_prerelease }}
+          generate_release_notes: false
+          body_path: dist/RELEASE_NOTES.md
+          files: |
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-setup.exe
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-portable.zip
+            dist/scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64.pdb
+            dist/SHA256SUMS.txt

@@ -14,7 +14,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED,
-    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -23,14 +24,20 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType, WriteFile};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Console::{
+    ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
@@ -41,7 +48,10 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess,
+    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
@@ -87,6 +97,7 @@ const WM_APP_SUMMON: u32 = WM_APP + 1;
 const WM_APP_REBIND: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_REMOVE_TRAY: u32 = WM_APP + 4;
+pub const WM_APP_QUIT: u32 = WM_APP + 5;
 const MENU_CMD_SUMMON: usize = 1001;
 const MENU_CMD_SETTINGS: usize = 1002;
 const MENU_CMD_QUIT: usize = 1003;
@@ -96,9 +107,95 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1; // NIN_SELECT | NINF_KEY
 /// Must be called as the very first statement in `main()` before GPUI / COM / DirectWrite init.
 pub fn init_process_windows() {
     unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     }
+}
+
+/// Writes CLI output in both console and `windows_subsystem = "windows"` builds.
+pub fn write_cli_stdout(text: &str) {
+    let bytes = text.as_bytes();
+    unsafe {
+        if let Ok(handle) = GetStdHandle(STD_OUTPUT_HANDLE)
+            && !handle.is_invalid()
+            && !handle.0.is_null()
+            && GetFileType(handle) != FILE_TYPE_UNKNOWN
+        {
+            let mut written = 0u32;
+            let _ = WriteFile(handle, Some(bytes), Some(&mut written), None);
+            return;
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
+            if let Ok(mut con) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+                use std::io::Write;
+                let _ = con.write_all(bytes);
+                let _ = con.flush();
+            }
+            let _ = FreeConsole();
+        }
+    }
+}
+
+/// Signals a running Scratchpad instance to flush WAL/settings and exit cleanly.
+/// Returns `true` if no instance is running or the instance exited within `timeout`.
+pub fn request_running_instance_quit(timeout: Duration) -> bool {
+    request_named_instance_quit(SINGLE_INSTANCE_MUTEX, HOTKEY_WINDOW_CLASS, timeout)
+}
+
+pub fn request_named_instance_quit(
+    mutex_name: PCWSTR,
+    window_class: PCWSTR,
+    timeout: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, mutex_name) };
+    let Ok(mhandle) = mutex else {
+        return unsafe { GetLastError() == ERROR_FILE_NOT_FOUND };
+    };
+    unsafe {
+        let _ = CloseHandle(mhandle);
+    }
+
+    let mut posted = false;
+    let mut proc_handle: Option<HANDLE> = None;
+    while std::time::Instant::now() < deadline {
+        if !posted {
+            unsafe {
+                if let Ok(hwnd) = FindWindowExW(None, None, window_class, None)
+                    && !hwnd.0.is_null()
+                {
+                    let mut pid = 0u32;
+                    let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid != 0
+                        && let Ok(ph) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid)
+                    {
+                        proc_handle = Some(ph);
+                    }
+                    let _ = PostMessageW(Some(hwnd), WM_APP_QUIT, WPARAM(0), LPARAM(0));
+                    posted = true;
+                }
+            }
+        }
+        if let Some(ph) = proc_handle {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let wait_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
+            let res = unsafe { WaitForSingleObject(ph, wait_ms) };
+            unsafe {
+                let _ = CloseHandle(ph);
+            }
+            return res == WAIT_OBJECT_0;
+        }
+        match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, mutex_name) } {
+            Ok(h) => unsafe {
+                let _ = CloseHandle(h);
+            },
+            Err(_) if unsafe { GetLastError() == ERROR_FILE_NOT_FOUND } => return true,
+            Err(_) => return false,
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    false
 }
 
 pub fn qpc_now() -> i64 {
@@ -726,7 +823,7 @@ fn run_hotkey_thread(
         }
 
         let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let mut state = Box::new(HotkeyWndState {
+        let state = Box::new(HotkeyWndState {
             tx,
             current_spec: spec,
             tray_enabled: enable_tray,
@@ -737,8 +834,9 @@ fn run_hotkey_thread(
             taskbar_created_msg,
             tray_stats,
         });
-        state.register_or_refresh_tray(hwnd, true, None);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyWndState;
+        (*ptr).register_or_refresh_tray(hwnd, true, None);
         msg_hwnd_slot.store(hwnd.0 as isize, Ordering::Release);
         let _ = init_tx.send(Ok(hwnd.0 as isize));
 
@@ -826,6 +924,14 @@ unsafe extern "system" fn hotkey_wnd_proc(
         WM_APP_REMOVE_TRAY => {
             if !ptr.is_null() {
                 unsafe { (*ptr).remove_tray(hwnd) };
+            }
+            LRESULT(0)
+        }
+        WM_APP_QUIT => {
+            if !ptr.is_null() {
+                unsafe {
+                    let _ = (*ptr).tx.force_send(HotkeyEvent::QuitApp);
+                }
             }
             LRESULT(0)
         }

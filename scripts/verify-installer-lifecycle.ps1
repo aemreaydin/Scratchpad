@@ -1,0 +1,232 @@
+﻿<#
+.SYNOPSIS
+End-to-end Windows installer lifecycle verification harness:
+1. Fresh silent install
+2. Verify PE GUI subsystem (no console flash)
+3. Launch --start-hidden and confirm SingleInstanceGuard mutex is active
+4. Seed workspace data in %LOCALAPPDATA%\Scratchpad and enable HKCU\...\Run\Scratchpad
+5. In-place silent upgrade while the app is running
+6. Confirm notes preserved, PE FileVersion and --version match tag/Cargo.toml, quoted Run entry intact
+7. Silent uninstall
+8. Confirm binaries, shortcuts, Start Menu entry, and HKCU\...\Run\Scratchpad are gone while user notes survive
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$InstallerPath,
+    [Parameter(Mandatory = $true)]
+    [string]$ExpectedVersion,
+    [string]$ExpectedCommit = "",
+    [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Scratchpad"),
+    [string]$DataDir = (Join-Path $env:LOCALAPPDATA "Scratchpad"),
+    [switch]$EmitStateDiff
+)
+
+$ErrorActionPreference = "Stop"
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Threading;
+public static class MutexProbe {
+    public static bool Exists(string name) {
+        try {
+            using (var m = Mutex.OpenExisting(name)) {
+                return true;
+            }
+        } catch (WaitHandleCannotBeOpenedException) {
+            return false;
+        }
+    }
+}
+"@
+
+function Get-PeSubsystem([string]$ExePath) {
+    $fs = [System.IO.File]::OpenRead($ExePath)
+    $br = [System.IO.BinaryReader]::new($fs)
+    try {
+        $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+        $peOffset = $br.ReadInt32()
+        $fs.Seek($peOffset + 24 + 68, [System.IO.SeekOrigin]::Begin) | Out-Null
+        return $br.ReadUInt16()
+    }
+    finally {
+        $br.Dispose()
+        $fs.Dispose()
+    }
+}
+
+function Get-OsSnapshot([string]$AppDir, [string]$UserDir) {
+    $appFiles = if (Test-Path $AppDir) {
+        @(Get-ChildItem -Path $AppDir -Recurse -File | ForEach-Object { $_.FullName.Substring($AppDir.Length).TrimStart('\') } | Sort-Object)
+    } else { @() }
+    $userFiles = if (Test-Path $UserDir) {
+        @(Get-ChildItem -Path $UserDir -Recurse -File | ForEach-Object { $_.FullName.Substring($UserDir.Length).TrimStart('\') } | Sort-Object)
+    } else { @() }
+    $runVal = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
+    $startMenu = Test-Path (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Scratchpad\Scratchpad.lnk")
+    $desktop = Test-Path (Join-Path ([Environment]::GetFolderPath("Desktop")) "Scratchpad.lnk")
+    return [pscustomobject]@{
+        AppFiles  = $appFiles
+        UserFiles = $userFiles
+        RunValue  = $runVal
+        StartMenu = $startMenu
+        Desktop   = $desktop
+    }
+}
+
+function Assert([bool]$Cond, [string]$Message) {
+    if (-not $Cond) {
+        throw "ASSERTION FAILED: $Message"
+    }
+    Write-Host "OK:   $Message" -ForegroundColor Green
+}
+
+$mutexName = "Local\Scratchpad.InstantWidget.SingleInstance.v1"
+$uninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scratchpad"
+$exePath = Join-Path $InstallDir "scratchpad.exe"
+$uninstPath = Join-Path $InstallDir "uninstall.exe"
+$startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Scratchpad\Scratchpad.lnk"
+$desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scratchpad.lnk"
+$resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
+$backupDir = $null
+$preRunValue = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
+
+try {
+    # Ensure clean starting state without destroying pre-existing user data.
+    if ([MutexProbe]::Exists($mutexName) -and (Test-Path $exePath)) {
+        & $exePath --quit | Out-Null
+        Start-Sleep -Milliseconds 500
+    }
+    if (Test-Path $DataDir) {
+        $backupDir = Join-Path ([System.IO.Path]::GetTempPath()) ("scratchpad-data-backup-" + [Guid]::NewGuid().ToString("N"))
+        Copy-Item -Path $DataDir -Destination $backupDir -Recurse -Force
+    }
+
+    $snapBefore = Get-OsSnapshot $InstallDir $DataDir
+
+    # 1. Fresh silent install (NSIS /S + opt-in /DESKTOP=1)
+    $p1 = Start-Process -FilePath $resolvedInstaller -ArgumentList "/S", "/DESKTOP=1" -Wait -PassThru
+    Assert ($p1.ExitCode -eq 0) "Fresh silent install exited 0 (got $($p1.ExitCode))"
+    Assert (Test-Path -LiteralPath $exePath) "Installed binary exists at $exePath"
+    Assert (Test-Path -LiteralPath $uninstPath) "Uninstaller exists at $uninstPath"
+    Assert (Test-Path -LiteralPath $startMenuLnk) "Start Menu shortcut created"
+    Assert (Test-Path -LiteralPath $desktopLnk) "Desktop shortcut created"
+    Assert (Test-Path -LiteralPath $uninstallRegPath) "Uninstall registry key created"
+
+    # 2. PE GUI subsystem check (2 = IMAGE_SUBSYSTEM_WINDOWS_GUI, no console flash)
+    $subsystem = Get-PeSubsystem $exePath
+    Assert ($subsystem -eq 2) "Installed exe PE subsystem is WINDOWS_GUI (2), got $subsystem"
+
+    # 3. Seed workspace data in %LOCALAPPDATA%\Scratchpad and enable HKCU\...\Run\Scratchpad
+    New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    $seedPath = Join-Path $DataDir "lifecycle-sentinel.md"
+    $seedContent = "Scratchpad upgrade sentinel — preserve every byte 🚀`nversion=$ExpectedVersion`n"
+    [System.IO.File]::WriteAllText($seedPath, $seedContent, [System.Text.UTF8Encoding]::new($false))
+
+    $expectedRunCmd = "`"$exePath`" --start-hidden"
+    New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Force | Out-Null
+    Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -Value $expectedRunCmd
+
+    # 4. Launch --start-hidden and confirm SingleInstanceGuard mutex is active (no console window)
+    $appProc = Start-Process -FilePath $exePath -ArgumentList "--start-hidden" -PassThru
+    $active = $false
+    for ($i = 0; $i -lt 50; $i++) {
+        if ([MutexProbe]::Exists($mutexName)) { $active = $true; break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert $active "SingleInstanceGuard mutex '$mutexName' active after --start-hidden launch"
+    Assert ($appProc.MainWindowHandle -eq [IntPtr]::Zero) "No console/main window allocated for --start-hidden"
+
+    # 5. In-place silent upgrade while the app is running
+    $snapPreUpgrade = Get-OsSnapshot $InstallDir $DataDir
+    $p2 = Start-Process -FilePath $resolvedInstaller -ArgumentList "/S" -Wait -PassThru
+    Assert ($p2.ExitCode -eq 0) "In-place silent upgrade while running exited 0 (got $($p2.ExitCode))"
+
+    # Wait briefly for installer-triggered relaunch and verify mutex comes back.
+    $relaunched = $false
+    for ($i = 0; $i -lt 50; $i++) {
+        if ([MutexProbe]::Exists($mutexName)) { $relaunched = $true; break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert $relaunched "Scratchpad relaunched with active mutex after silent upgrade"
+    Assert ([System.IO.File]::ReadAllText($seedPath, [System.Text.UTF8Encoding]::new($false)) -eq $seedContent) "Seeded user data preserved byte-for-byte across upgrade"
+
+    # 6. Confirm PE FileVersion, --version, and quoted Run entry match
+    $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
+    $peBase = ($vi.FileVersion -split '\+')[0]
+    Assert ($peBase -eq $ExpectedVersion) "Post-upgrade PE FileVersion base '$peBase' matches '$ExpectedVersion'"
+    if ($ExpectedCommit) {
+        $shortSha = $ExpectedCommit.Substring(0, [Math]::Min(7, $ExpectedCommit.Length))
+        Assert ($vi.FileVersion -match [regex]::Escape($shortSha)) "Post-upgrade PE FileVersion '$($vi.FileVersion)' includes short commit '$shortSha'"
+    }
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $exePath
+    $psi.Arguments = "--version"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+    $vp = [System.Diagnostics.Process]::Start($psi)
+    $vp.WaitForExit(10000) | Out-Null
+    $verOut = $vp.StandardOutput.ReadToEnd().Trim()
+    Assert ($vp.ExitCode -eq 0 -and $verOut -match ("^scratchpad " + [regex]::Escape($ExpectedVersion) + "\+")) "Post-upgrade --version '$verOut' matches '$ExpectedVersion'"
+
+    $actualRunCmd = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
+    Assert ($actualRunCmd -eq $expectedRunCmd) "Post-upgrade HKCU Run entry is exact quoted command: $actualRunCmd"
+
+    $snapPostUpgrade = Get-OsSnapshot $InstallDir $DataDir
+
+    # 7. Silent uninstall (NSIS _?= waits cleanly for uninstaller exit in-place)
+    $p3 = Start-Process -FilePath $uninstPath -ArgumentList "/S", "_?=$InstallDir" -Wait -PassThru
+    Assert ($p3.ExitCode -eq 0) "Silent uninstall exited 0 (got $($p3.ExitCode))"
+
+    # Wait briefly for uninstall completion and remove the in-place stub if _?= prevented self-delete.
+    Start-Sleep -Milliseconds 300
+    if (Test-Path -LiteralPath $uninstPath) {
+        Remove-Item -LiteralPath $uninstPath -Force -ErrorAction SilentlyContinue
+    }
+    if ((Test-Path -LiteralPath $InstallDir) -and -not (Get-ChildItem -LiteralPath $InstallDir -Force)) {
+        Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
+    }
+
+    # 8. Assert zero leftover installed artifacts & registry entry, while user data survives
+    Assert (-not [MutexProbe]::Exists($mutexName)) "SingleInstanceGuard mutex released after uninstall"
+    Assert (-not (Test-Path -LiteralPath $exePath)) "Installed exe removed"
+    Assert (-not (Test-Path -LiteralPath $startMenuLnk)) "Start Menu shortcut removed"
+    Assert (-not (Test-Path -LiteralPath $desktopLnk)) "Desktop shortcut removed"
+    $runAfterUninstall = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
+    Assert ($null -eq $runAfterUninstall) "HKCU\...\Run\Scratchpad removed on uninstall"
+    Assert (-not (Test-Path -LiteralPath $uninstallRegPath)) "Uninstall registry key removed"
+    Assert (Test-Path -LiteralPath $seedPath) "User notes survived uninstall at $seedPath"
+    Assert ([System.IO.File]::ReadAllText($seedPath, [System.Text.UTF8Encoding]::new($false)) -eq $seedContent) "User notes intact byte-for-byte after uninstall"
+
+    $snapAfterUninstall = Get-OsSnapshot $InstallDir $DataDir
+
+    if ($EmitStateDiff) {
+        Write-Host "`n--- OS STATE DIFF (install -> upgrade -> uninstall) ---" -ForegroundColor Cyan
+        Write-Host "Before:         appFiles=$($snapBefore.AppFiles.Count) run='$($snapBefore.RunValue)' startMenu=$($snapBefore.StartMenu) desktop=$($snapBefore.Desktop)"
+        Write-Host "Pre-Upgrade:    appFiles=$($snapPreUpgrade.AppFiles -join ',') run='$($snapPreUpgrade.RunValue)' startMenu=$($snapPreUpgrade.StartMenu) desktop=$($snapPreUpgrade.Desktop)"
+        Write-Host "Post-Upgrade:   appFiles=$($snapPostUpgrade.AppFiles -join ',') run='$($snapPostUpgrade.RunValue)' startMenu=$($snapPostUpgrade.StartMenu) desktop=$($snapPostUpgrade.Desktop)"
+        Write-Host "After-Uninstall:appFiles=$($snapAfterUninstall.AppFiles.Count) run='$($snapAfterUninstall.RunValue)' startMenu=$($snapAfterUninstall.StartMenu) desktop=$($snapAfterUninstall.Desktop) userNotesKept=$($snapAfterUninstall.UserFiles -contains 'lifecycle-sentinel.md')"
+    }
+
+    Write-Host "`nInstaller lifecycle verification PASSED." -ForegroundColor Green
+}
+finally {
+    # Clean up sentinel and restore prior Run value / data dir if this ran on a developer machine.
+    $sentinel = Join-Path $DataDir "lifecycle-sentinel.md"
+    if (Test-Path -LiteralPath $sentinel) {
+        Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $preRunValue) {
+        Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -Value $preRunValue -ErrorAction SilentlyContinue
+    } else {
+        Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue
+    }
+    if ($backupDir -and (Test-Path -LiteralPath $backupDir)) {
+        if (-not (Test-Path -LiteralPath $DataDir)) {
+            Copy-Item -Path $backupDir -Destination $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}

@@ -1,1 +1,37 @@
+#include "version_macros.h"
+
 1 ICON "scratchpad.ico"
+
+1 VERSIONINFO
+FILEVERSION     SP_VER_MAJOR,SP_VER_MINOR,SP_VER_PATCH,SP_VER_BUILD
+PRODUCTVERSION  SP_VER_MAJOR,SP_VER_MINOR,SP_VER_PATCH,SP_VER_BUILD
+FILEFLAGSMASK   0x3fL
+#ifdef _DEBUG
+FILEFLAGS       0x1L
+#else
+FILEFLAGS       0x0L
+#endif
+FILEOS          0x00040004L
+FILETYPE        0x00000001L
+FILESUBTYPE     0x00000000L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      SP_COMPANY_NAME_STR
+            VALUE "FileDescription",  SP_FILE_DESCRIPTION_STR
+            VALUE "FileVersion",      SP_FILE_VERSION_STR
+            VALUE "InternalName",     SP_INTERNAL_NAME_STR
+            VALUE "LegalCopyright",   SP_LEGAL_COPYRIGHT_STR
+            VALUE "OriginalFilename", SP_ORIGINAL_FILENAME_STR
+            VALUE "ProductName",      SP_PRODUCT_NAME_STR
+            VALUE "ProductVersion",   SP_PRODUCT_VERSION_STR
+            VALUE "Comments",         SP_COMMENTS_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

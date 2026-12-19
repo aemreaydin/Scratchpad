@@ -1,0 +1,53 @@
+# Cross-platform packaging configuration for cargo-packager (v0.11.8+).
+# Keep `version` as pure SemVer (no +sha) to satisfy Windows NSIS numeric version checks.
+# Commit SHA and build metadata live in scratchpad.exe PE VERSIONINFO and `--version`.
+
+name = "scratchpad"
+productName = "Scratchpad"
+identifier = "com.scratchpad.app"
+version = "0.1.0"
+description = "Scratchpad - Instant Markdown Scratchpad"
+publisher = "Scratchpad"
+copyright = "MIT OR Apache-2.0"
+category = "Utility"
+outDir = "dist"
+binariesDir = "target/release"
+
+binaries = [
+    { path = "scratchpad", main = true },
+]
+
+icons = [
+    "crates/scratchpad-app/assets/scratchpad.ico",
+]
+
+[windows]
+digestAlgorithm = "sha256"
+tsp = true
+timestampUrl = "http://timestamp.digicert.com"
+allowDowngrades = false
+
+[nsis]
+installMode = "currentUser"
+compression = "lzma"
+installerIcon = "crates/scratchpad-app/assets/scratchpad.ico"
+template = "packaging/nsis/installer.nsi"
+displayLanguageSelector = false
+
+[macos]
+minimumSystemVersion = "12.0"
+
+[dmg]
+windowSize = { width = 660, height = 400 }
+appPosition = { x = 180, y = 170 }
+appFolderPosition = { x = 480, y = 170 }
+
+[linux]
+generateDesktopEntry = true
+
+[deb]
+packageName = "scratchpad"
+section = "utils"
+priority = "optional"
+
+[appimage]
