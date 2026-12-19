@@ -159,7 +159,8 @@ impl LaidOutBlock {
         };
         let row_ix = self.row_index_for_offset(off, affinity);
         let local_x = self.local_x_for_offset(row_ix, off);
-        let max_caret_x = (self.text_origin.x + self.wrap_width - px(CARET_WIDTH)).max(self.text_origin.x);
+        let max_caret_x =
+            (self.text_origin.x + self.wrap_width - px(CARET_WIDTH)).max(self.text_origin.x);
         let x = (self.text_origin.x + local_x).clamp(self.text_origin.x, max_caret_x);
         let y = self.text_origin.y + self.line_height * row_ix as f32;
         Bounds::new(
@@ -327,8 +328,9 @@ impl VisualLayout for EditorLayoutSnapshot {
     ) -> Option<(VisualCaret, f32)> {
         let block = self.blocks.get(caret.position.block)?;
         let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
-        let cur_canvas_x =
-            f32::from(block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset));
+        let cur_canvas_x = f32::from(
+            block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset),
+        );
         let desired_canvas_x = target_x.unwrap_or(cur_canvas_x);
 
         let (dst_block, dst_row_ix) = if row_ix > 0 {
@@ -357,8 +359,9 @@ impl VisualLayout for EditorLayoutSnapshot {
     ) -> Option<(VisualCaret, f32)> {
         let block = self.blocks.get(caret.position.block)?;
         let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
-        let cur_canvas_x =
-            f32::from(block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset));
+        let cur_canvas_x = f32::from(
+            block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset),
+        );
         let desired_canvas_x = target_x.unwrap_or(cur_canvas_x);
 
         let (dst_block, dst_row_ix) = if row_ix + 1 < block.rows.len() {
@@ -521,8 +524,14 @@ impl Element for WysiwygEditorElement {
         let mut lex_state = LexState::Normal;
 
         for (idx, block) in blocks.iter().enumerate() {
-            let (font_size, line_h, mut top_margin, mut bottom_margin, base_weight, mut left_gutter) =
-                block_metrics(&block.kind, typo);
+            let (
+                font_size,
+                line_h,
+                mut top_margin,
+                mut bottom_margin,
+                base_weight,
+                mut left_gutter,
+            ) = block_metrics(&block.kind, typo);
             let code_lang = match &block.kind {
                 BlockKind::CodeBlock { language } => Some(language),
                 _ => None,
@@ -574,10 +583,7 @@ impl Element for WysiwygEditorElement {
                 BlockKind::HorizontalRule => {
                     let rule_y = block_top + px((line_h * 0.5).floor());
                     quads.push(fill(
-                        Bounds::new(
-                            point(content_left, rule_y),
-                            size(content_width, px(1.0)),
-                        ),
+                        Bounds::new(point(content_left, rule_y), size(content_width, px(1.0))),
                         theme.hr_color,
                     ));
                 }
@@ -636,7 +642,10 @@ impl Element for WysiwygEditorElement {
                         ));
                         quads.push(fill(
                             Bounds::new(
-                                point(box_x + px(3.0), box_y + px(((box_size - 2.0) * 0.5).floor())),
+                                point(
+                                    box_x + px(3.0),
+                                    box_y + px(((box_size - 2.0) * 0.5).floor()),
+                                ),
                                 size(px(box_size - 6.0), px(2.0)),
                             ),
                             theme.accent_text,
@@ -749,9 +758,7 @@ impl Element for WysiwygEditorElement {
                     gpui::transparent_black(),
                     gpui::BorderStyle::Solid,
                 ));
-                if is_code_first
-                    && let Some(lang_label) = lang_opt.as_deref()
-                {
+                if is_code_first && let Some(lang_label) = lang_opt.as_deref() {
                     let label_run = TextRun {
                         len: lang_label.len(),
                         font: mono_font.clone(),
@@ -771,10 +778,8 @@ impl Element for WysiwygEditorElement {
                 }
             }
 
-            let block_bounds = Bounds::new(
-                point(content_left, block_top),
-                size(content_width, block_h),
-            );
+            let block_bounds =
+                Bounds::new(point(content_left, block_top), size(content_width, block_h));
 
             let lob = LaidOutBlock {
                 block_index: idx,
@@ -903,30 +908,35 @@ impl Element for WysiwygEditorElement {
                     ),
                 );
                 let _ = line.block_index;
-                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
-                    let _ = line.wrapped.paint_background(
-                        line.origin,
-                        line.line_height,
-                        TextAlign::Left,
-                        Some(Bounds::new(
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: clip_bounds,
+                    }),
+                    |window| {
+                        let _ = line.wrapped.paint_background(
                             line.origin,
-                            size(line.wrap_width, line.block_bounds.size.height),
-                        )),
-                        window,
-                        cx,
-                    );
-                    let _ = line.wrapped.paint(
-                        line.origin,
-                        line.line_height,
-                        TextAlign::Left,
-                        Some(Bounds::new(
+                            line.line_height,
+                            TextAlign::Left,
+                            Some(Bounds::new(
+                                line.origin,
+                                size(line.wrap_width, line.block_bounds.size.height),
+                            )),
+                            window,
+                            cx,
+                        );
+                        let _ = line.wrapped.paint(
                             line.origin,
-                            size(line.wrap_width, line.block_bounds.size.height),
-                        )),
-                        window,
-                        cx,
-                    );
-                });
+                            line.line_height,
+                            TextAlign::Left,
+                            Some(Bounds::new(
+                                line.origin,
+                                size(line.wrap_width, line.block_bounds.size.height),
+                            )),
+                            window,
+                            cx,
+                        );
+                    },
+                );
             }
 
             if let Some(thumb) = prepaint.scrollbar.take() {
@@ -1042,12 +1052,21 @@ fn build_block_runs(
             .iter()
             .enumerate()
             .filter(|(_, m)| m.block == block_idx)
-            .map(|(m_idx, m)| (m_idx, m.range.start.min(text.len())..m.range.end.min(text.len())))
+            .map(|(m_idx, m)| {
+                (
+                    m_idx,
+                    m.range.start.min(text.len())..m.range.end.min(text.len()),
+                )
+            })
             .collect()
     };
     let mut cuts = Vec::with_capacity(
         2 + block.spans.len() * 2
-            + if is_code_block { syntax_tokens.len() * 2 } else { 0 }
+            + if is_code_block {
+                syntax_tokens.len() * 2
+            } else {
+                0
+            }
             + block_matches.len() * 2,
     );
     cuts.push(0usize);
@@ -1235,7 +1254,10 @@ mod tests {
         };
         let wrap_boundaries = wrap_at_glyphs
             .iter()
-            .map(|&glyph_ix| WrapBoundary { run_ix: 0, glyph_ix })
+            .map(|&glyph_ix| WrapBoundary {
+                run_ix: 0,
+                glyph_ix,
+            })
             .collect();
         let layout = Arc::new(WrappedLineLayout {
             unwrapped_layout: Arc::new(unwrapped),

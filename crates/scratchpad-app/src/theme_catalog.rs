@@ -2,8 +2,7 @@ use crate::theme::{SyntaxPalette, Theme};
 use crate::theme_color::{
     Oklch, TokenAdjustment, apca_lc, composite_over, contrast_ratio, delta_e_oklab,
     ensure_contrast_against, is_dark_bg, mix_oklab, oklch_to_rgb, opaque, pick_ink_on,
-    rgb_to_oklch, simulate_deuteranopia, simulate_protanopia, step_surface, to_hex_rgb,
-    with_alpha,
+    rgb_to_oklch, simulate_deuteranopia, simulate_protanopia, step_surface, to_hex_rgb, with_alpha,
 };
 use gpui::{Rgba, rgb};
 use scratchpad_storage::ThemeId;
@@ -83,6 +82,7 @@ pub struct CatalogEntry {
     pub polarity: ThemePolarity,
     pub is_custom: bool,
     pub theme: Theme,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub adjustments: Vec<TokenAdjustment>,
 }
 
@@ -264,7 +264,12 @@ pub fn parse_vscode_json(input: &str) -> Option<PaletteSource> {
     let cleaned = strip_jsonc(input);
     let val: Value = serde_json::from_str(&cleaned).ok()?;
     let colors = val.get("colors")?.as_object()?;
-    let get = |k: &str| colors.get(k).and_then(Value::as_str).and_then(parse_hex_color);
+    let get = |k: &str| {
+        colors
+            .get(k)
+            .and_then(Value::as_str)
+            .and_then(parse_hex_color)
+    };
 
     let mut src = PaletteSource {
         display_name: val
@@ -387,14 +392,8 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
             })
         })
         .unwrap_or_else(|| mix_oklab(bg, text_primary, 0.64));
-    let text_muted = ensure_contrast_against(
-        raw_muted,
-        &text_surfaces,
-        5.0,
-        dark,
-        "text_muted",
-        &mut log,
-    );
+    let text_muted =
+        ensure_contrast_against(raw_muted, &text_surfaces, 5.0, dark, "text_muted", &mut log);
 
     let raw_checked = mix_oklab(bg, text_muted, 0.86);
     let text_checked = ensure_contrast_against(
@@ -435,14 +434,8 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
         })
         .or_else(|| src.ansi[1].map(opaque))
         .unwrap_or_else(|| if dark { rgb(0xfca5a5) } else { rgb(0xb91c1c) });
-    let error_text = ensure_contrast_against(
-        raw_error,
-        &text_surfaces,
-        4.5,
-        dark,
-        "error_text",
-        &mut log,
-    );
+    let error_text =
+        ensure_contrast_against(raw_error, &text_surfaces, 4.5, dark, "error_text", &mut log);
 
     // Prefer chromatic blue (ANSI 4/12), falling back to cyan (6/14) when blue is gray
     // (Solarized Dark ANSI 12) or too close to error_text under deuteranopia (Monokai orange).
@@ -471,18 +464,9 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
         &mut log,
     );
 
-    let raw_accent = src
-        .accent
-        .map(opaque)
-        .unwrap_or(link_color);
-    let accent = ensure_contrast_against(
-        raw_accent,
-        &control_surfaces,
-        3.0,
-        dark,
-        "accent",
-        &mut log,
-    );
+    let raw_accent = src.accent.map(opaque).unwrap_or(link_color);
+    let accent =
+        ensure_contrast_against(raw_accent, &control_surfaces, 3.0, dark, "accent", &mut log);
     let accent_text = ensure_contrast_against(
         pick_ink_on(accent, black, white),
         &[accent],
@@ -529,14 +513,8 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
     }
     .unwrap_or_else(|| if dark { rgb(0xfacc15) } else { rgb(0xf59e0b) });
 
-    let find_active_bg = ensure_contrast_against(
-        yellow_base,
-        &[bg],
-        3.0,
-        !dark,
-        "find_active_bg",
-        &mut log,
-    );
+    let find_active_bg =
+        ensure_contrast_against(yellow_base, &[bg], 3.0, !dark, "find_active_bg", &mut log);
     let find_active_text = ensure_contrast_against(
         pick_ink_on(find_active_bg, black, white),
         &[find_active_bg],
@@ -680,7 +658,10 @@ fn separate_for_cvd(
 ) -> Rgba {
     const MIN_CVD_DIST: f32 = 0.065;
     let base = ensure_syntax_contrast(raw, code_bg, dark, token, log);
-    if anchors.iter().all(|&a| cvd_pair_dist(base, a) >= MIN_CVD_DIST) {
+    if anchors
+        .iter()
+        .all(|&a| cvd_pair_dist(base, a) >= MIN_CVD_DIST)
+    {
         return base;
     }
 
@@ -819,7 +800,7 @@ fn derive_syntax_palette(
 }
 
 fn derive_composited_border(bg: Rgba, dark: bool) -> Rgba {
-    let base = if dark {
+    if dark {
         Rgba {
             r: 1.0,
             g: 1.0,
@@ -831,8 +812,7 @@ fn derive_composited_border(bg: Rgba, dark: bool) -> Rgba {
         lch.l = 0.16;
         lch.c = (lch.c * 0.5).min(0.03);
         with_alpha(oklch_to_rgb(lch), 0.15)
-    };
-    base
+    }
 }
 
 /// Ensures translucent `selection_bg`, when alpha-composited over every surface in `surfaces`,
@@ -989,7 +969,7 @@ fn bundled_entries() -> Vec<CatalogEntry> {
             adjustments: derived.adjustments,
         });
     }
-    imported.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    imported.sort_by_key(|a| a.label.to_lowercase());
     entries.extend(imported);
     entries
 }
@@ -1124,7 +1104,7 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
             adjustments: derived.adjustments,
         });
     }
-    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    out.sort_by_key(|a| a.label.to_lowercase());
     out
 }
 
@@ -1140,6 +1120,7 @@ pub fn catalog() -> &'static [CatalogEntry] {
         .as_slice()
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn bundled_catalog() -> Vec<CatalogEntry> {
     bundled_entries()
 }

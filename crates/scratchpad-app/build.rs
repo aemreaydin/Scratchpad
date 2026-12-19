@@ -48,7 +48,9 @@ fn format_label(stem: &str) -> String {
 }
 
 fn canonical_escape(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/").replace('"', "\\\"")
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"")
 }
 
 fn bundle_themes() {

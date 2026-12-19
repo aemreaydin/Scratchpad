@@ -237,7 +237,8 @@ pub fn serialize_inline(text: &str, spans: &[InlineSpan], out: &mut String) {
         }
         if let Some(url) = segs[i].2 {
             let start = i;
-            while i < segs.len() && segs[i].2 == Some(url) && !segs[i].1.contains(InlineMarks::CODE) {
+            while i < segs.len() && segs[i].2 == Some(url) && !segs[i].1.contains(InlineMarks::CODE)
+            {
                 i += 1;
             }
             out.push('[');
@@ -308,7 +309,9 @@ fn write_code_span(seg: &str, out: &mut String) {
     for _ in 0..delim_len {
         out.push('`');
     }
-    let needs_pad = seg.starts_with('`') || seg.ends_with('`') || seg.starts_with(' ') && seg.ends_with(' ') && !seg.trim().is_empty();
+    let needs_pad = seg.starts_with('`')
+        || seg.ends_with('`')
+        || seg.starts_with(' ') && seg.ends_with(' ') && !seg.trim().is_empty();
     if needs_pad {
         out.push(' ');
     }
@@ -436,13 +439,31 @@ fn parse_line(line: &str) -> Block {
     let indent = ((leading_spaces / 2) as u8).min(MAX_LIST_INDENT);
     let after_indent = &line[leading_spaces..];
 
-    if let Some(rest) = after_indent.strip_prefix("- [x] ").or_else(|| after_indent.strip_prefix("- [X] ")) {
-        return build_block(BlockKind::Checklist { indent, checked: true }, rest);
+    if let Some(rest) = after_indent
+        .strip_prefix("- [x] ")
+        .or_else(|| after_indent.strip_prefix("- [X] "))
+    {
+        return build_block(
+            BlockKind::Checklist {
+                indent,
+                checked: true,
+            },
+            rest,
+        );
     }
     if let Some(rest) = after_indent.strip_prefix("- [ ] ") {
-        return build_block(BlockKind::Checklist { indent, checked: false }, rest);
+        return build_block(
+            BlockKind::Checklist {
+                indent,
+                checked: false,
+            },
+            rest,
+        );
     }
-    if let Some(rest) = after_indent.strip_prefix("- ").or_else(|| after_indent.strip_prefix("* ")) {
+    if let Some(rest) = after_indent
+        .strip_prefix("- ")
+        .or_else(|| after_indent.strip_prefix("* "))
+    {
         return build_block(BlockKind::BulletList { indent }, rest);
     }
     if let Some(rest) = parse_numbered_prefix(after_indent) {
@@ -540,7 +561,8 @@ fn parse_inline_segment(
         }
 
         // Link: [label](url)
-        if bytes[i] == b'[' && active_link.is_none()
+        if bytes[i] == b'['
+            && active_link.is_none()
             && let Some((label, url, total_consumed)) = parse_link_at(&src[i..])
         {
             parse_inline_segment(label, active_marks, Some(&url), out_text, out_spans);

@@ -476,7 +476,10 @@ impl ScratchpadView {
     fn jump_to_active_find(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(m) = self.find_matches.get(self.active_find_index).cloned() {
             let doc = self.workspace.active_mut();
-            doc.set_cursor(scratchpad_core::Position::new(m.block, m.range.start), false);
+            doc.set_cursor(
+                scratchpad_core::Position::new(m.block, m.range.start),
+                false,
+            );
             doc.set_cursor(scratchpad_core::Position::new(m.block, m.range.end), true);
             self.on_selection_changed(window, cx);
         }
@@ -549,9 +552,9 @@ impl ScratchpadView {
         };
         match rec {
             Ok(new_rec) => {
-                if let Some(new_idx) = self
-                    .workspace
-                    .create_tab(TabId(new_rec.id), new_rec.title, "", true)
+                if let Some(new_idx) =
+                    self.workspace
+                        .create_tab(TabId(new_rec.id), new_rec.title, "", true)
                 {
                     self.scroll_y = 0.0;
                     self.popover = PopoverMode::None;
@@ -718,12 +721,18 @@ impl ScratchpadView {
     ) {
         window.focus(&self.focus_handle, cx);
         if let Some(block_idx) = self.last_layout.hit_test_checkbox(event.position) {
-            if self.workspace.active_mut().toggle_checklist_at_block(block_idx) {
+            if self
+                .workspace
+                .active_mut()
+                .toggle_checklist_at_block(block_idx)
+            {
                 self.on_mutated(window, cx);
             }
             return;
         }
-        let (pos, affinity) = self.last_layout.hit_test_position_with_affinity(event.position);
+        let (pos, affinity) = self
+            .last_layout
+            .hit_test_position_with_affinity(event.position);
         if event.modifiers.control
             && let Some(url) = self.workspace.active().blocks()[pos.block].link_at(pos.offset)
         {
@@ -751,7 +760,9 @@ impl ScratchpadView {
             self.is_selecting = false;
             return;
         }
-        let (pos, affinity) = self.last_layout.hit_test_position_with_affinity(event.position);
+        let (pos, affinity) = self
+            .last_layout
+            .hit_test_position_with_affinity(event.position);
         self.workspace
             .active_mut()
             .set_cursor_with_affinity(pos, true, affinity);
@@ -1080,9 +1091,10 @@ impl Render for ScratchpadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.render_count.fetch_add(1, Ordering::SeqCst);
         #[cfg(windows)]
-        self.shared
-            .last_render_qpc
-            .store(scratchpad_platform::windows_adapter::qpc_now(), Ordering::SeqCst);
+        self.shared.last_render_qpc.store(
+            scratchpad_platform::windows_adapter::qpc_now(),
+            Ordering::SeqCst,
+        );
 
         let is_focused = self.focus_handle.is_focused(window);
         let theme = self.theme.clone();
@@ -1154,7 +1166,9 @@ impl Render for ScratchpadView {
                         .id(SharedString::from(format!("workspace-tab-{idx}")))
                         .role(accesskit::Role::Tab)
                         .aria_label(a11y_label)
-                        .when(idx < 9, |el| el.aria_keyshortcuts(format!("Control+{}", idx + 1)))
+                        .when(idx < 9, |el| {
+                            el.aria_keyshortcuts(format!("Control+{}", idx + 1))
+                        })
                         .aria_selected(is_active)
                         .aria_position_in_set(idx + 1)
                         .aria_size_of_set(tab_count)
@@ -1356,9 +1370,27 @@ impl Render for ScratchpadView {
                     .flex()
                     .flex_col()
                     .gap(px(2.5))
-                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot()))
-                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot()))
-                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot())),
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.5))
+                            .child(grip_dot())
+                            .child(grip_dot()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.5))
+                            .child(grip_dot())
+                            .child(grip_dot()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(2.5))
+                            .child(grip_dot())
+                            .child(grip_dot()),
+                    ),
             );
 
         let popover_el = match self.popover {
@@ -1544,17 +1576,23 @@ impl Render for ScratchpadView {
             }))
             .on_action(cx.listener(|v, _: &LineStart, w, cx| {
                 let layout = v.last_layout.clone();
-                v.workspace.active_mut().move_line_start_visual(false, &layout);
+                v.workspace
+                    .active_mut()
+                    .move_line_start_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &LineEnd, w, cx| {
                 let layout = v.last_layout.clone();
-                v.workspace.active_mut().move_line_end_visual(false, &layout);
+                v.workspace
+                    .active_mut()
+                    .move_line_end_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLineStart, w, cx| {
                 let layout = v.last_layout.clone();
-                v.workspace.active_mut().move_line_start_visual(true, &layout);
+                v.workspace
+                    .active_mut()
+                    .move_line_start_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLineEnd, w, cx| {
@@ -1759,7 +1797,14 @@ impl Render for ScratchpadView {
                     v.shared.controller.set_always_on_top(hwnd, v.pinned);
                 }
                 v.persist_metadata_bg(cx);
-                v.set_status(if v.pinned { "Pinned on top" } else { "Unpinned" }, cx);
+                v.set_status(
+                    if v.pinned {
+                        "Pinned on top"
+                    } else {
+                        "Unpinned"
+                    },
+                    cx,
+                );
             }))
             .on_action(cx.listener(|v, _: &NewTab, w, cx| v.create_new_tab(w, cx)))
             .on_action(cx.listener(|v, _: &CloseTab, w, cx| {

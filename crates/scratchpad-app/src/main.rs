@@ -291,42 +291,44 @@ async fn open_or_focus_settings_window(
     let initial_settings = shared.settings.lock().clone().sanitized();
     let shared_apply = shared.clone();
     let popup_apply = popup_slot.clone();
-    let on_apply = Arc::new(move |new_settings: scratchpad_storage::AppSettings, cx: &mut App| {
-        let clean = new_settings.sanitized();
-        let hc = query_accessibility_settings().high_contrast;
-        let prev_corner = shared_apply.settings.lock().window_corner.normalized();
-        *shared_apply.settings.lock() = clean.clone();
+    let on_apply = Arc::new(
+        move |new_settings: scratchpad_storage::AppSettings, cx: &mut App| {
+            let clean = new_settings.sanitized();
+            let hc = query_accessibility_settings().high_contrast;
+            let prev_corner = shared_apply.settings.lock().window_corner.normalized();
+            *shared_apply.settings.lock() = clean.clone();
 
-        let should_snap_corner = clean.window_corner != WindowCorner::Free
-            && (clean.window_corner != prev_corner
-                || shared_apply.manual_window_pos.lock().is_some());
-        if should_snap_corner {
-            *shared_apply.manual_window_pos.lock() = None;
-        }
+            let should_snap_corner = clean.window_corner != WindowCorner::Free
+                && (clean.window_corner != prev_corner
+                    || shared_apply.manual_window_pos.lock().is_some());
+            if should_snap_corner {
+                *shared_apply.manual_window_pos.lock() = None;
+            }
 
-        if let Some(popup_handle) = *popup_apply.lock() {
-            let s_clone = clean.clone();
-            let _ = popup_handle.update(cx, |view, window, cx| {
-                view.apply_settings(s_clone, hc, cx);
-                window.refresh();
-            });
-        }
+            if let Some(popup_handle) = *popup_apply.lock() {
+                let s_clone = clean.clone();
+                let _ = popup_handle.update(cx, |view, window, cx| {
+                    view.apply_settings(s_clone, hc, cx);
+                    window.refresh();
+                });
+            }
 
-        if should_snap_corner {
-            *shared_apply.pending_pos_cmd.lock() =
-                Some(PositionCommand::ApplyCorner(clean.window_corner));
-            let _ = shared_apply.pos_wake_tx.try_send(());
-        }
+            if should_snap_corner {
+                *shared_apply.pending_pos_cmd.lock() =
+                    Some(PositionCommand::ApplyCorner(clean.window_corner));
+                let _ = shared_apply.pos_wake_tx.try_send(());
+            }
 
-        let storage = shared_apply.storage.clone();
-        let meta = shared_apply.snapshot_metadata();
-        cx.background_executor()
-            .spawn(async move {
-                let mut guard = storage.lock();
-                let _ = guard.save_metadata(&meta);
-            })
-            .detach();
-    });
+            let storage = shared_apply.storage.clone();
+            let meta = shared_apply.snapshot_metadata();
+            cx.background_executor()
+                .spawn(async move {
+                    let mut guard = storage.lock();
+                    let _ = guard.save_metadata(&meta);
+                })
+                .detach();
+        },
+    );
 
     let settings_for_close = settings_slot.clone();
     let shared_for_close = shared.clone();
@@ -345,9 +347,8 @@ async fn open_or_focus_settings_window(
     });
     let on_close_for_view = on_close.clone();
 
-    let bounds = cx.update(|cx| {
-        Bounds::centered(None, size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)), cx)
-    });
+    let bounds =
+        cx.update(|cx| Bounds::centered(None, size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)), cx));
 
     let Ok(handle) = cx
         .open_window(
@@ -451,7 +452,10 @@ fn main() {
             Ok(svc) => (Some(Arc::new(svc)), None),
             Err(err) => {
                 eprintln!("Global hotkey registration warning: {err}");
-                (None, Some(format!("Couldn't register {hotkey_label}: {err}")))
+                (
+                    None,
+                    Some(format!("Couldn't register {hotkey_label}: {err}")),
+                )
             }
         }
     };
@@ -925,8 +929,8 @@ async fn run_latency_benchmark(
         true,
         Some(startup_hc),
     )
-        .await
-        .expect("bench open_popup_window");
+    .await
+    .expect("bench open_popup_window");
 
     while shared.render_count.load(Ordering::SeqCst) == 0 {
         cx.background_executor()
@@ -946,11 +950,9 @@ async fn run_latency_benchmark(
             .await;
         let before = shared.render_count.load(Ordering::SeqCst);
         let t0 = qpc_now();
-        shared.controller.position_on_cursor_monitor(
-            hwnd,
-            live_size,
-            WindowAnchor::BottomLeft,
-        );
+        shared
+            .controller
+            .position_on_cursor_monitor(hwnd, live_size, WindowAnchor::BottomLeft);
         shared.controller.show_and_focus(hwnd);
         let _ = handle.update(cx, |view, window, cx| {
             window.focus(&view.focus_handle, cx);

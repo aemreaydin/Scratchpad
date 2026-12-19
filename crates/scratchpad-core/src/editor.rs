@@ -4,8 +4,8 @@ use crate::markdown::{
 };
 use crate::model::{
     Block, BlockKind, InlineMarks, InlineSpan, MAX_LIST_INDENT, Position, Selection,
-    clamp_to_grapheme_boundary, next_grapheme_boundary, next_word_boundary,
-    prev_grapheme_boundary, prev_word_boundary, utf8_to_utf16, utf16_to_utf8,
+    clamp_to_grapheme_boundary, next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary,
+    prev_word_boundary, utf8_to_utf16, utf16_to_utf8,
 };
 use std::ops::Range;
 
@@ -337,8 +337,13 @@ impl SlotDocument {
 
         if let Some(sel_u16_opt) = mark_after {
             let block_idx = start_pos.block.min(self.blocks.len() - 1);
-            let start_off = clamp_to_grapheme_boundary(&self.blocks[block_idx].text, start_pos.offset);
-            let end_off = self.selection.head.offset.min(self.blocks[block_idx].text.len());
+            let start_off =
+                clamp_to_grapheme_boundary(&self.blocks[block_idx].text, start_pos.offset);
+            let end_off = self
+                .selection
+                .head
+                .offset
+                .min(self.blocks[block_idx].text.len());
             if start_off < end_off && self.selection.head.block == block_idx {
                 self.marked_range = Some((block_idx, start_off..end_off));
                 if let Some(rel_u16) = sel_u16_opt {
@@ -404,7 +409,8 @@ impl SlotDocument {
 
         // Multi-line insertion
         let mut cur_block = self.selection.head.block;
-        let mut cur_off = clamp_to_grapheme_boundary(&self.blocks[cur_block].text, self.selection.head.offset);
+        let mut cur_off =
+            clamp_to_grapheme_boundary(&self.blocks[cur_block].text, self.selection.head.offset);
         for (i, part) in lines.iter().enumerate() {
             if i > 0 {
                 self.split_block_at(cur_block, cur_off, BlockKind::Paragraph);
@@ -423,7 +429,8 @@ impl SlotDocument {
                     None,
                 );
                 self.recompute_block_counts(cur_block);
-                cur_off = clamp_to_grapheme_boundary(&self.blocks[cur_block].text, cur_off + part.len());
+                cur_off =
+                    clamp_to_grapheme_boundary(&self.blocks[cur_block].text, cur_off + part.len());
             }
         }
         self.selection = Selection::collapsed(Position::new(cur_block, cur_off));
@@ -545,7 +552,8 @@ impl SlotDocument {
         if !matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. }) {
             let _ = self.try_autolink_trailing_url(b, off);
         }
-        let clamped_off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+        let clamped_off =
+            clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
         self.split_block_at(b, clamped_off, next_kind);
         self.selection = Selection::collapsed(Position::new(b + 1, 0));
         self.active_marks = InlineMarks::NONE;
@@ -786,10 +794,7 @@ impl SlotDocument {
                     InlineMarks::CODE
                 };
             } else {
-                self.active_marks = self
-                    .active_marks
-                    .difference(InlineMarks::CODE)
-                    .toggle(mark);
+                self.active_marks = self.active_marks.difference(InlineMarks::CODE).toggle(mark);
             }
             return false;
         }
@@ -902,7 +907,8 @@ impl SlotDocument {
 
     pub fn toggle_block_kind(&mut self, target: BlockKind) -> bool {
         let (start, end) = self.selection.ordered();
-        let all_match = (start.block..=end.block).all(|b| same_block_family(&self.blocks[b].kind, &target));
+        let all_match =
+            (start.block..=end.block).all(|b| same_block_family(&self.blocks[b].kind, &target));
         self.push_undo();
         self.marked_range = None;
         for block in &mut self.blocks[start.block..=end.block] {
@@ -1022,10 +1028,12 @@ impl SlotDocument {
                         self.blocks[b].update_spans_for_replace(0..2, 0, InlineMarks::NONE, None);
                         self.recompute_block_counts(b);
                         if self.selection.anchor.block == b {
-                            self.selection.anchor.offset = self.selection.anchor.offset.saturating_sub(2);
+                            self.selection.anchor.offset =
+                                self.selection.anchor.offset.saturating_sub(2);
                         }
                         if self.selection.head.block == b {
-                            self.selection.head.offset = self.selection.head.offset.saturating_sub(2);
+                            self.selection.head.offset =
+                                self.selection.head.offset.saturating_sub(2);
                         }
                     }
                 }
@@ -1175,7 +1183,10 @@ impl SlotDocument {
         }
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
-            Position::new(pos.block, prev_grapheme_boundary(&self.blocks[pos.block].text, pos.offset))
+            Position::new(
+                pos.block,
+                prev_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
+            )
         } else if pos.block > 0 {
             let prev_b = pos.block - 1;
             Position::new(prev_b, self.blocks[prev_b].text.len())
@@ -1194,7 +1205,10 @@ impl SlotDocument {
         let pos = self.selection.head;
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
-            Position::new(pos.block, next_grapheme_boundary(&self.blocks[pos.block].text, pos.offset))
+            Position::new(
+                pos.block,
+                next_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
+            )
         } else if pos.block + 1 < self.blocks.len() {
             Position::new(pos.block + 1, 0)
         } else {
@@ -1206,7 +1220,10 @@ impl SlotDocument {
     pub fn move_word_left(&mut self, extend: bool) {
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
-            Position::new(pos.block, prev_word_boundary(&self.blocks[pos.block].text, pos.offset))
+            Position::new(
+                pos.block,
+                prev_word_boundary(&self.blocks[pos.block].text, pos.offset),
+            )
         } else if pos.block > 0 {
             let prev_b = pos.block - 1;
             Position::new(prev_b, self.blocks[prev_b].text.len())
@@ -1220,7 +1237,10 @@ impl SlotDocument {
         let pos = self.selection.head;
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
-            Position::new(pos.block, next_word_boundary(&self.blocks[pos.block].text, pos.offset))
+            Position::new(
+                pos.block,
+                next_word_boundary(&self.blocks[pos.block].text, pos.offset),
+            )
         } else if pos.block + 1 < self.blocks.len() {
             Position::new(pos.block + 1, 0)
         } else {
@@ -1395,7 +1415,9 @@ impl SlotDocument {
                     if ok {
                         let s = orig_chars[i].0;
                         let end_idx = i + q_chars.len();
-                        let e = orig_chars.get(end_idx).map_or(block.text.len(), |&(b, _)| b);
+                        let e = orig_chars
+                            .get(end_idx)
+                            .map_or(block.text.len(), |&(b, _)| b);
                         matches.push(MatchSpan {
                             block: b_idx,
                             range: s..e,
@@ -1514,8 +1536,10 @@ impl SlotDocument {
                     Some(url_owned),
                 );
                 self.recompute_block_counts(block_idx);
-                self.selection =
-                    Selection::collapsed(Position::new(block_idx, open_bracket + label_owned.len()));
+                self.selection = Selection::collapsed(Position::new(
+                    block_idx,
+                    open_bracket + label_owned.len(),
+                ));
                 self.active_marks = InlineMarks::NONE;
                 return true;
             }
@@ -1540,10 +1564,7 @@ impl SlotDocument {
             let Some(open_pos) = before[..search_end].rfind(delim) else {
                 continue;
             };
-            if delim == "*"
-                && open_pos > 0
-                && before.as_bytes()[open_pos - 1] == b'*'
-            {
+            if delim == "*" && open_pos > 0 && before.as_bytes()[open_pos - 1] == b'*' {
                 continue;
             }
             let inner = &before[open_pos + delim.len()..search_end];
@@ -1579,9 +1600,9 @@ impl SlotDocument {
             return false;
         }
         let prefix = &text[..word_end];
-        let word_start = prefix
-            .rfind(char::is_whitespace)
-            .map_or(0, |i| i + prefix[i..].chars().next().map_or(1, char::len_utf8));
+        let word_start = prefix.rfind(char::is_whitespace).map_or(0, |i| {
+            i + prefix[i..].chars().next().map_or(1, char::len_utf8)
+        });
         let token = &text[word_start..word_end];
         if !is_safe_url(token) || token.len() <= 8 {
             return false;
@@ -1591,7 +1612,11 @@ impl SlotDocument {
         }
         let url_owned = token.to_owned();
         self.push_undo();
-        apply_link_to_block_range(&mut self.blocks[block_idx], word_start..word_end, &url_owned);
+        apply_link_to_block_range(
+            &mut self.blocks[block_idx],
+            word_start..word_end,
+            &url_owned,
+        );
         true
     }
 
@@ -1604,8 +1629,15 @@ impl SlotDocument {
         let (start, end) = self.selection.ordered();
         if start.block == end.block {
             let b = start.block;
-            self.blocks[b].text.replace_range(start.offset..end.offset, "");
-            self.blocks[b].update_spans_for_replace(start.offset..end.offset, 0, InlineMarks::NONE, None);
+            self.blocks[b]
+                .text
+                .replace_range(start.offset..end.offset, "");
+            self.blocks[b].update_spans_for_replace(
+                start.offset..end.offset,
+                0,
+                InlineMarks::NONE,
+                None,
+            );
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(start);
             return;
@@ -1613,8 +1645,8 @@ impl SlotDocument {
 
         // Preserve right suffix of end block, remove intermediate blocks, merge into start block.
         let right_tail_text = self.blocks[end.block].text[end.offset..].to_owned();
-        let right_tail_spans = self.blocks[end.block]
-            .slice_spans(end.offset..self.blocks[end.block].text.len());
+        let right_tail_spans =
+            self.blocks[end.block].slice_spans(end.offset..self.blocks[end.block].text.len());
         let tail_block = Block {
             kind: BlockKind::Paragraph,
             text: right_tail_text,
@@ -1833,7 +1865,10 @@ impl SlotDocument {
 
         for pos in [self.selection.anchor, self.selection.head] {
             assert!(pos.block < self.blocks.len(), "selection block OOB");
-            assert!(pos.offset <= self.blocks[pos.block].text.len(), "selection offset OOB");
+            assert!(
+                pos.offset <= self.blocks[pos.block].text.len(),
+                "selection offset OOB"
+            );
             assert_eq!(
                 clamp_to_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
                 pos.offset,

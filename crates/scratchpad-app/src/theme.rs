@@ -474,7 +474,11 @@ mod tests {
     #[test]
     fn syntax_palette_meets_contrast_apca_and_cvd_invariants_across_all_28_themes() {
         let entries = theme_catalog::bundled_catalog();
-        assert_eq!(entries.len(), 28, "expected 4 built-ins + 24 Ghostty themes");
+        assert_eq!(
+            entries.len(),
+            28,
+            "expected 4 built-ins + 24 Ghostty themes"
+        );
         let mut failures = Vec::new();
         for entry in &entries {
             let name = entry.id.as_str();
@@ -498,14 +502,21 @@ mod tests {
             // Selection legibility over code_bg for body text stays >= 4.5:1.
             let sel_cr = contrast_ratio(t.text_primary, comp_sel_code);
             if sel_cr < 4.5 {
-                failures.push(format!("{name} text_primary vs selection_bg@code_bg < 4.5: {sel_cr:.2}"));
+                failures.push(format!(
+                    "{name} text_primary vs selection_bg@code_bg < 4.5: {sel_cr:.2}"
+                ));
             }
 
             // Adjacent token distinguishability under deuteranopia & protanopia.
             for (pair_name, a, b, min_d) in [
                 ("keyword/string", t.syntax.keyword, t.syntax.string, 0.05),
                 ("string/number", t.syntax.string, t.syntax.number, 0.05),
-                ("comment/text_primary", t.syntax.comment, t.text_primary, 0.08),
+                (
+                    "comment/text_primary",
+                    t.syntax.comment,
+                    t.text_primary,
+                    0.08,
+                ),
             ] {
                 let d_deut = delta_e_oklab(simulate_deuteranopia(a), simulate_deuteranopia(b));
                 let d_prot = delta_e_oklab(simulate_protanopia(a), simulate_protanopia(b));

@@ -12,7 +12,8 @@ pub trait FsOps: Send + Sync {
 
     /// Acquires an exclusive, non-inheritable OS writer lock file; returns `Err(AlreadyExists)`
     /// or `SharingViolation`/`LockViolation` if held by another live process.
-    fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>>;
+    fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8])
+    -> io::Result<Box<dyn LockGuard>>;
 
     /// Opens or creates the append-only WAL file with read-sharing enabled.
     fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>>;
@@ -108,18 +109,35 @@ pub mod posix_fs {
                 Err(e) => Err(e),
             }
         }
-        fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>> {
-            let mut f = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+        fn acquire_exclusive_lock(
+            &self,
+            path: &Path,
+            payload: &[u8],
+        ) -> io::Result<Box<dyn LockGuard>> {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(path)?;
             f.set_len(0)?;
             f.write_all(payload)?;
             f.sync_all()?;
             Ok(Box::new(PosixLock(f)))
         }
         fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>> {
-            let f = OpenOptions::new().read(true).write(true).create(true).open(path)?;
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(path)?;
             Ok(Box::new(PosixWal(f)))
         }
-        fn write_and_atomic_replace(&self, tmp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+        fn write_and_atomic_replace(
+            &self,
+            tmp: &Path,
+            target: &Path,
+            data: &[u8],
+        ) -> io::Result<()> {
             let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
             f.write_all(data)?;
             f.sync_all()?;

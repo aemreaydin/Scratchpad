@@ -251,7 +251,8 @@ impl SettingsView {
             self.section = next;
             self.focused_control = 0;
             self.close_dropdown();
-            self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            self.content_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
             window.set_window_title(&next.window_title());
             cx.notify();
         }
@@ -506,7 +507,8 @@ impl SettingsView {
         let cur = self.content_scroll.offset();
         let max_y = f32::from(self.content_scroll.max_offset().y).max(0.0);
         let next_y = (f32::from(cur.y) + dy).clamp(-max_y, 0.0);
-        self.content_scroll.set_offset(gpui::point(cur.x, px(next_y)));
+        self.content_scroll
+            .set_offset(gpui::point(cur.x, px(next_y)));
     }
 
     fn on_nav_home(&mut self, _: &NavHome, w: &mut Window, cx: &mut Context<Self>) {
@@ -524,7 +526,8 @@ impl SettingsView {
             self.scroll_appearance_card_into_view(0);
             cx.notify();
         } else if self.section == SettingsSection::ShortcutsPrivacy {
-            self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            self.content_scroll
+                .set_offset(gpui::point(px(0.0), px(0.0)));
             cx.notify();
         }
     }
@@ -590,8 +593,7 @@ impl SettingsView {
             if self.section == SettingsSection::Appearance {
                 self.scroll_appearance_card_into_view(0);
             }
-        } else if (self.section == SettingsSection::Appearance
-            && self.focused_control + 1 < count)
+        } else if (self.section == SettingsSection::Appearance && self.focused_control + 1 < count)
             || (self.section == SettingsSection::General
                 && self.focused_control >= 1
                 && self.focused_control < WINDOW_CORNER_OPTIONS.len())
@@ -671,7 +673,12 @@ impl SettingsView {
         self.run_activate(cx);
     }
 
-    fn on_close_settings(&mut self, _: &CloseSettings, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_settings(
+        &mut self,
+        _: &CloseSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.open_dropdown != OpenDropdown::None {
             self.close_dropdown();
             cx.notify();
@@ -1597,153 +1604,166 @@ impl Render for SettingsView {
                         .border_1()
                         .border_color(border)
                 };
-                let theme_card = |idx: usize, entry: &'static CatalogEntry, cx: &mut Context<Self>| {
-                    let preview = &entry.theme;
-                    let tid = entry.id.clone();
-                    let tid_a11y = tid.clone();
-                    let selected = stored_theme == tid;
-                    let focused =
-                        win_focused && focus_zone == FocusZone::Content && focused_ctrl == idx;
-                    let ent = cx.entity().clone();
-                    let ent_a11y = ent.clone();
-                    let label = entry.label.clone();
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .p(px(2.0))
-                        .rounded_lg()
-                        .border(px(2.0))
-                        .border_color(if focused {
-                            as_hsla(theme.border_focused)
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("theme-card-{idx}")))
-                                .role(accesskit::Role::RadioButton)
-                                .aria_label(label.clone())
-                                .aria_position_in_set(idx + 1)
-                                .aria_size_of_set(total_themes)
-                                .aria_toggled(if selected {
-                                    accesskit::Toggled::True
-                                } else {
-                                    accesskit::Toggled::False
-                                })
-                                .when(focused, |el| el.aria_active_descendant())
-                                .w_full()
-                                .min_w_0()
-                                .p_3()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(preview.bg)
-                                .border(px(2.0))
-                                .border_color(if selected {
-                                    if is_hc { theme.accent } else { preview.accent }
-                                } else {
-                                    theme.border_control
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(3.0))
-                                                .child(
-                                                    div()
-                                                        .h(px(5.0))
-                                                        .w_3_5()
-                                                        .rounded_sm()
-                                                        .bg(preview.text_primary),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .h(px(3.5))
-                                                        .w_4_5()
-                                                        .rounded_sm()
-                                                        .bg(preview.text_muted),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(3.0))
-                                                .child(swatch_dot(preview.accent, preview.border_idle))
-                                                .child(swatch_dot(preview.link_color, preview.border_idle))
-                                                .child(swatch_dot(preview.error_text, preview.border_idle))
-                                                .child(swatch_dot(preview.find_active_bg, preview.border_idle)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_1()
-                                        .pt(px(2.0))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(if entry.id.is_high_contrast() {
-                                                    preview.accent
-                                                } else {
-                                                    preview.text_primary
-                                                })
-                                                .truncate()
-                                                .child(if selected {
-                                                    format!("● {label}")
-                                                } else {
-                                                    label
-                                                }),
-                                        )
-                                        .when(entry.is_custom, |this| {
-                                            this.child(
+                let theme_card =
+                    |idx: usize, entry: &'static CatalogEntry, cx: &mut Context<Self>| {
+                        let preview = &entry.theme;
+                        let tid = entry.id.clone();
+                        let tid_a11y = tid.clone();
+                        let selected = stored_theme == tid;
+                        let focused =
+                            win_focused && focus_zone == FocusZone::Content && focused_ctrl == idx;
+                        let ent = cx.entity().clone();
+                        let ent_a11y = ent.clone();
+                        let label = entry.label.clone();
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(2.0))
+                            .rounded_lg()
+                            .border(px(2.0))
+                            .border_color(if focused {
+                                as_hsla(theme.border_focused)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("theme-card-{idx}")))
+                                    .role(accesskit::Role::RadioButton)
+                                    .aria_label(label.clone())
+                                    .aria_position_in_set(idx + 1)
+                                    .aria_size_of_set(total_themes)
+                                    .aria_toggled(if selected {
+                                        accesskit::Toggled::True
+                                    } else {
+                                        accesskit::Toggled::False
+                                    })
+                                    .when(focused, |el| el.aria_active_descendant())
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_3()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(preview.bg)
+                                    .border(px(2.0))
+                                    .border_color(if selected {
+                                        if is_hc { theme.accent } else { preview.accent }
+                                    } else {
+                                        theme.border_control
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(3.0))
+                                                    .child(
+                                                        div()
+                                                            .h(px(5.0))
+                                                            .w_3_5()
+                                                            .rounded_sm()
+                                                            .bg(preview.text_primary),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h(px(3.5))
+                                                            .w_4_5()
+                                                            .rounded_sm()
+                                                            .bg(preview.text_muted),
+                                                    ),
+                                            )
+                                            .child(
                                                 div()
                                                     .flex_none()
-                                                    .px(px(4.0))
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(preview.code_bg)
-                                                    .text_size(px(9.5))
-                                                    .text_color(preview.text_muted)
-                                                    .child("Custom"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .child(swatch_dot(
+                                                        preview.accent,
+                                                        preview.border_idle,
+                                                    ))
+                                                    .child(swatch_dot(
+                                                        preview.link_color,
+                                                        preview.border_idle,
+                                                    ))
+                                                    .child(swatch_dot(
+                                                        preview.error_text,
+                                                        preview.border_idle,
+                                                    ))
+                                                    .child(swatch_dot(
+                                                        preview.find_active_bg,
+                                                        preview.border_idle,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .pt(px(2.0))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(if entry.id.is_high_contrast() {
+                                                        preview.accent
+                                                    } else {
+                                                        preview.text_primary
+                                                    })
+                                                    .truncate()
+                                                    .child(if selected {
+                                                        format!("● {label}")
+                                                    } else {
+                                                        label
+                                                    }),
                                             )
-                                        }),
-                                )
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    ent.update(cx, |view, cx| {
-                                        view.focus_zone = FocusZone::Content;
-                                        view.focused_control = idx;
-                                        view.select_theme(tid.clone(), cx);
-                                    });
-                                })
-                                .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
-                                    ent_a11y.update(cx, |view, cx| {
-                                        view.focus_zone = FocusZone::Content;
-                                        view.focused_control = idx;
-                                        view.select_theme(tid_a11y.clone(), cx);
-                                    });
-                                }),
-                        )
-                };
+                                            .when(entry.is_custom, |this| {
+                                                this.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .rounded_sm()
+                                                        .bg(preview.code_bg)
+                                                        .text_size(px(9.5))
+                                                        .text_color(preview.text_muted)
+                                                        .child("Custom"),
+                                                )
+                                            }),
+                                    )
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        ent.update(cx, |view, cx| {
+                                            view.focus_zone = FocusZone::Content;
+                                            view.focused_control = idx;
+                                            view.select_theme(tid.clone(), cx);
+                                        });
+                                    })
+                                    .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                        ent_a11y.update(cx, |view, cx| {
+                                            view.focus_zone = FocusZone::Content;
+                                            view.focused_control = idx;
+                                            view.select_theme(tid_a11y.clone(), cx);
+                                        });
+                                    }),
+                            )
+                    };
 
                 let mut group_sections = Vec::new();
                 for pol in ThemePolarity::ALL {
@@ -1782,17 +1802,13 @@ impl Render for SettingsView {
                             .flex_col()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(theme.text_muted)
-                                            .child(format!("{heading} ({})", group.len())),
-                                    ),
+                                div().flex().items_center().justify_between().child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_muted)
+                                        .child(format!("{heading} ({})", group.len())),
+                                ),
                             )
                             .children(rows),
                     );
@@ -1882,11 +1898,19 @@ impl Render for SettingsView {
                         .child(shortcut_row("New tab", "Ctrl+T", &theme))
                         .child(shortcut_row("Close tab", "Ctrl+Shift+W", &theme))
                         .child(shortcut_row("Rename tab", "F2", &theme))
-                        .child(shortcut_row("Switch tabs", "Ctrl/Alt+1–9, Ctrl+Tab", &theme))
+                        .child(shortcut_row(
+                            "Switch tabs",
+                            "Ctrl/Alt+1–9, Ctrl+Tab",
+                            &theme,
+                        ))
                         .child(shortcut_row("Find", "Ctrl+F", &theme))
                         .child(shortcut_row("Add link", "Ctrl+K", &theme))
                         .child(shortcut_row("Inline code", "Ctrl+E / Ctrl+`", &theme))
-                        .child(shortcut_row("Code block", "Ctrl+Shift+E, ``` + Enter", &theme))
+                        .child(shortcut_row(
+                            "Code block",
+                            "Ctrl+Shift+E, ``` + Enter",
+                            &theme,
+                        ))
                         .child(shortcut_row("Hide", "Esc", &theme))
                         .child(shortcut_row("Quit", "Ctrl+Shift+Q", &theme)),
                 ),
@@ -1904,12 +1928,15 @@ impl Render for SettingsView {
             .bg(theme.bg)
             .border(border_w)
             .border_color(theme.border_idle)
-            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
-                if view.open_dropdown != OpenDropdown::None {
-                    view.close_dropdown();
-                    cx.notify();
-                }
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| {
+                    if view.open_dropdown != OpenDropdown::None {
+                        view.close_dropdown();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(Self::on_nav_up))
             .on_action(cx.listener(Self::on_nav_down))
             .on_action(cx.listener(Self::on_nav_prev))

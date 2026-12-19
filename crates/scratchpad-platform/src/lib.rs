@@ -53,7 +53,11 @@ impl HotkeySpec {
             return true;
         }
         // Reserved Windows Shell Win+... bindings (L, D, G, V, Tab, Space, Period)
-        if m.win && !m.ctrl && !m.alt && matches!(self.vk, 0x4C | 0x44 | 0x47 | 0x56 | 0x09 | 0x20 | 0xBE) {
+        if m.win
+            && !m.ctrl
+            && !m.alt
+            && matches!(self.vk, 0x4C | 0x44 | 0x47 | 0x56 | 0x09 | 0x20 | 0xBE)
+        {
             return true;
         }
         // Win+Shift+S (Snipping Tool)

@@ -48,7 +48,9 @@ fn reserved_hotkeys_are_rejected_and_url_allowlist_enforced() {
     assert!(is_allowed_external_url("https://gpui.rs"));
     assert!(is_allowed_external_url("http://localhost:3000"));
     assert!(is_allowed_external_url("mailto:test@example.com"));
-    assert!(!is_allowed_external_url("file:///C:/Windows/System32/cmd.exe"));
+    assert!(!is_allowed_external_url(
+        "file:///C:/Windows/System32/cmd.exe"
+    ));
     assert!(!is_allowed_external_url("javascript:alert(1)"));
     assert!(!is_allowed_external_url("powershell://evil"));
 }
@@ -101,7 +103,10 @@ fn default_ctrl_alt_space_registers_and_delivers_toggle_event() {
     let evt = rx
         .recv_blocking()
         .expect("HotkeyEvent::Toggle must be delivered");
-    assert!(matches!(evt, scratchpad_platform::HotkeyEvent::Toggle { .. }));
+    assert!(matches!(
+        evt,
+        scratchpad_platform::HotkeyEvent::Toggle { .. }
+    ));
 
     unsafe {
         PostMessageW(
@@ -115,7 +120,10 @@ fn default_ctrl_alt_space_registers_and_delivers_toggle_event() {
     let quit_evt = rx
         .recv_blocking()
         .expect("HotkeyEvent::QuitApp must be delivered");
-    assert!(matches!(quit_evt, scratchpad_platform::HotkeyEvent::QuitApp));
+    assert!(matches!(
+        quit_evt,
+        scratchpad_platform::HotkeyEvent::QuitApp
+    ));
     drop(svc);
 }
 
@@ -138,7 +146,10 @@ fn single_instance_local_mutex_prevents_duplicates() {
     assert!(matches!(first, SingleInstanceOutcome::Primary(_)));
 
     let second = SingleInstanceGuard::acquire_named(name, None).unwrap();
-    assert!(matches!(second, SingleInstanceOutcome::AlreadyRunningNotified));
+    assert!(matches!(
+        second,
+        SingleInstanceOutcome::AlreadyRunningNotified
+    ));
 
     drop(first);
     let third = SingleInstanceGuard::acquire_named(name, None).unwrap();
@@ -218,8 +229,14 @@ fn corner_anchoring_matrix_across_dpi_taskbar_edges_and_tiny_monitors() {
                 assert!(r.width > 0 && r.height > 0);
                 assert!(r.x >= wl, "x={r:?} wl={wl} anchor={anchor:?} scale={scale}");
                 assert!(r.y >= wt, "y={r:?} wt={wt} anchor={anchor:?} scale={scale}");
-                assert!(r.x + r.width <= wr, "right={r:?} wr={wr} anchor={anchor:?} scale={scale}");
-                assert!(r.y + r.height <= wb, "bottom={r:?} wb={wb} anchor={anchor:?} scale={scale}");
+                assert!(
+                    r.x + r.width <= wr,
+                    "right={r:?} wr={wr} anchor={anchor:?} scale={scale}"
+                );
+                assert!(
+                    r.y + r.height <= wb,
+                    "bottom={r:?} wb={wb} anchor={anchor:?} scale={scale}"
+                );
 
                 let work_w = wr - wl;
                 let work_h = wb - wt;
@@ -371,7 +388,12 @@ fn tray_lifecycle_taskbar_created_10x_dpi_and_end_session_cleanup() {
 
     // Simulate WM_DPICHANGED icon reload
     unsafe {
-        let _ = SendMessageW(hwnd, WM_DPICHANGED, Some(WPARAM(0x0090_0090)), Some(LPARAM(0)));
+        let _ = SendMessageW(
+            hwnd,
+            WM_DPICHANGED,
+            Some(WPARAM(0x0090_0090)),
+            Some(LPARAM(0)),
+        );
     }
     assert!(svc.tray_stats().active_owned_hicons <= 1);
 
@@ -543,7 +565,15 @@ fn proptest_resize_drag_manual_and_anchor_clamping_invariants() {
         -4320i32..=4320i32,
         240i32..=5120i32,
         180i32..=2880i32,
-        prop_oneof![Just(0.75f32), Just(1.0), Just(1.25), Just(1.5), Just(2.0), Just(2.5), Just(3.0)],
+        prop_oneof![
+            Just(0.75f32),
+            Just(1.0),
+            Just(1.25),
+            Just(1.5),
+            Just(2.0),
+            Just(2.5),
+            Just(3.0)
+        ],
         100.0f32..=6000.0f32,
         100.0f32..=4000.0f32,
         -9000i32..=9000i32,
@@ -563,7 +593,8 @@ fn proptest_resize_drag_manual_and_anchor_clamping_invariants() {
                     height: lh,
                 };
 
-                let anchored = compute_clamped_monitor_rect(wl, wt, wr, wb, scale, sz, anchors[anchor_idx]);
+                let anchored =
+                    compute_clamped_monitor_rect(wl, wt, wr, wb, scale, sz, anchors[anchor_idx]);
                 prop_assert!(anchored.width >= 1 && anchored.height >= 1);
                 prop_assert!(anchored.x >= wl && anchored.x + anchored.width <= wr);
                 prop_assert!(anchored.y >= wt && anchored.y + anchored.height <= wb);
@@ -691,7 +722,11 @@ fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit()
         let (tx, rx) = async_channel::bounded(4);
         let in_sm = Arc::new(AtomicBool::new(false));
         // Install subclass BEFORE configure_popup_chrome so SWP_FRAMECHANGED routes through WM_NCCALCSIZE.
-        assert!(install_popup_resize_subclass(hwnd.0 as isize, tx, in_sm.clone()));
+        assert!(install_popup_resize_subclass(
+            hwnd.0 as isize,
+            tx,
+            in_sm.clone()
+        ));
 
         let ctrl = Win32WindowController;
         ctrl.configure_popup_chrome(hwnd.0 as isize, false);
@@ -730,39 +765,88 @@ fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit()
         assert_eq!(cr.right - cr.left, wr.right - wr.left);
         assert_eq!(cr.bottom - cr.top, wr.bottom - wr.top);
 
-        let pack = |x: i32, y: i32| LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize);
+        let pack =
+            |x: i32, y: i32| LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize);
         let mid_x = (wr.left + wr.right) / 2;
         let mid_y = (wr.top + wr.bottom) / 2;
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left, wr.top))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.left, wr.top))
+            )
+            .0 as u32,
             HTTOPLEFT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 1, wr.top))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.right - 1, wr.top))
+            )
+            .0 as u32,
             HTTOPRIGHT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left, wr.bottom - 1))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.left, wr.bottom - 1))
+            )
+            .0 as u32,
             HTBOTTOMLEFT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 1, wr.bottom - 1))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.right - 1, wr.bottom - 1))
+            )
+            .0 as u32,
             HTBOTTOMRIGHT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left + 1, mid_y))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.left + 1, mid_y))
+            )
+            .0 as u32,
             HTLEFT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 2, mid_y))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(wr.right - 2, mid_y))
+            )
+            .0 as u32,
             HTRIGHT
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(mid_x, wr.top + 1))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(mid_x, wr.top + 1))
+            )
+            .0 as u32,
             HTTOP
         );
         assert_eq!(
-            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(mid_x, wr.bottom - 2))).0 as u32,
+            SendMessageW(
+                hwnd,
+                WM_NCHITTEST,
+                Some(WPARAM(0)),
+                Some(pack(mid_x, wr.bottom - 2))
+            )
+            .0 as u32,
             HTBOTTOM
         );
 
@@ -775,8 +859,14 @@ fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit()
             Some(WPARAM(0)),
             Some(LPARAM((&mut mmi as *mut MINMAXINFO) as isize)),
         );
-        assert_eq!(mmi.ptMinTrackSize.x, (MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32);
-        assert_eq!(mmi.ptMinTrackSize.y, (MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32);
+        assert_eq!(
+            mmi.ptMinTrackSize.x,
+            (MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32
+        );
+        assert_eq!(
+            mmi.ptMinTrackSize.y,
+            (MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32
+        );
         assert!(mmi.ptMaxTrackSize.x >= mmi.ptMinTrackSize.x);
         assert!(mmi.ptMaxTrackSize.y >= mmi.ptMinTrackSize.y);
 
@@ -800,7 +890,9 @@ fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit()
                 | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
         );
         let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
-        let evt = rx.try_recv().expect("WM_EXITSIZEMOVE must emit ResizeCommitEvent");
+        let evt = rx
+            .try_recv()
+            .expect("WM_EXITSIZEMOVE must emit ResizeCommitEvent");
         assert_eq!(evt.rect.width, wr.right - wr.left + 40);
         assert_eq!(evt.rect.height, wr.bottom - wr.top + 20);
 

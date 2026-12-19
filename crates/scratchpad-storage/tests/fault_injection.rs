@@ -1,14 +1,14 @@
-use std::sync::Mutex;
 use proptest::prelude::*;
 use scratchpad_storage::error::{StorageError, win_codes};
 use scratchpad_storage::format::{
     ParsedSnapshot, decode_wal_stream, encode_snapshot, encode_wal_frame, parse_snapshot,
 };
 use scratchpad_storage::fs_ops::{FsOps, LockGuard, WalHandle};
-use scratchpad_storage::{DurableDocStore, StoreConfig, WorkspaceStorage, StorageBackend};
+use scratchpad_storage::{DurableDocStore, StorageBackend, StoreConfig, WorkspaceStorage};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -46,7 +46,11 @@ impl WalHandle for SpyWal {
     }
 
     fn truncate_and_sync(&mut self, new_len: u64) -> io::Result<()> {
-        self.state.lock().unwrap().events.push(format!("wal_truncate:{new_len}"));
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push(format!("wal_truncate:{new_len}"));
         self.inner.truncate_and_sync(new_len)
     }
 
@@ -74,7 +78,11 @@ impl FsOps for SpyFs {
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.inner.remove_file(path)
     }
-    fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>> {
+    fn acquire_exclusive_lock(
+        &self,
+        path: &Path,
+        payload: &[u8],
+    ) -> io::Result<Box<dyn LockGuard>> {
         self.inner.acquire_exclusive_lock(path, payload)
     }
     fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>> {
@@ -85,7 +93,11 @@ impl FsOps for SpyFs {
         }))
     }
     fn write_and_atomic_replace(&self, tmp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
-        assert_eq!(tmp.parent(), target.parent(), "staging file must live in same directory");
+        assert_eq!(
+            tmp.parent(),
+            target.parent(),
+            "staging file must live in same directory"
+        );
         let mut st = self.state.lock().unwrap();
         if st.fail_replace_times > 0 {
             st.fail_replace_times -= 1;
@@ -98,7 +110,11 @@ impl FsOps for SpyFs {
         self.inner.write_and_atomic_replace(tmp, target, data)
     }
     fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {
-        self.state.lock().unwrap().events.push("snapshot_backup".to_owned());
+        self.state
+            .lock()
+            .unwrap()
+            .events
+            .push("snapshot_backup".to_owned());
         self.inner.snapshot_backup(src, tmp_link, dst)
     }
     fn move_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -187,7 +203,10 @@ fn wal_truncated_strictly_after_atomic_primary_replace() {
     assert!(stats.checkpointed);
 
     let events = state.lock().unwrap().events.clone();
-    let replace_idx = events.iter().position(|e| e == "atomic_replace_ok").unwrap();
+    let replace_idx = events
+        .iter()
+        .position(|e| e == "atomic_replace_ok")
+        .unwrap();
     let trunc_idx = events.iter().position(|e| e == "wal_truncate:0").unwrap();
     assert!(
         replace_idx < trunc_idx,
@@ -253,14 +272,20 @@ fn non_retryable_disk_full_and_io_device_fail_fast_without_corrupting_prior_data
     let t0 = Instant::now();
     let err = store.commit("cannot fit").unwrap_err();
     assert!(matches!(err, StorageError::DiskFull { .. }));
-    assert!(t0.elapsed() < Duration::from_millis(100), "disk full must fail fast");
+    assert!(
+        t0.elapsed() < Duration::from_millis(100),
+        "disk full must fail fast"
+    );
 
     // Inject ERROR_IO_DEVICE on WAL append
     state.lock().unwrap().fail_wal_write_code = Some(win_codes::ERROR_IO_DEVICE);
     let t1 = Instant::now();
     let err2 = store.commit("usb unplugged").unwrap_err();
     assert!(matches!(err2, StorageError::DeviceUnavailable { .. }));
-    assert!(t1.elapsed() < Duration::from_millis(100), "io device error must fail fast");
+    assert!(
+        t1.elapsed() < Duration::from_millis(100),
+        "io device error must fail fast"
+    );
 
     drop(store);
     let reopened = DurableDocStore::open_default(tmp.path(), "scratchpad").unwrap();
@@ -292,7 +317,11 @@ fn bit_flip_and_zero_byte_primary_quarantine_and_recover_from_backup() {
     let has_quarantine = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(Result::ok)
-        .any(|e| e.file_name().to_string_lossy().starts_with("scratchpad.corrupt."));
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("scratchpad.corrupt.")
+        });
     assert!(has_quarantine);
 }
 
@@ -380,7 +409,9 @@ fn urgent_shutdown_flush_and_dynamic_tab_workspace_roundtrip() {
         let tabs = ws.load_tabs();
         assert_eq!(tabs.len(), 1);
         id1 = tabs[0].0.id.clone();
-        let r2 = ws.create_tab(Some("Notes".into()), "initial 2", false).unwrap();
+        let r2 = ws
+            .create_tab(Some("Notes".into()), "initial 2", false)
+            .unwrap();
         let r3 = ws.create_tab(None, "initial 3", true).unwrap();
         id2 = r2.id;
         id3 = r3.id;
@@ -462,7 +493,8 @@ fn legacy_5_slot_migration_backs_up_preserves_order_and_wal_and_is_idempotent() 
         s2.commit("# Project Beta\n- old checkpoint").unwrap();
         s2.checkpoint().unwrap();
         // Uncheckpointed WAL frame must survive migration byte-for-byte.
-        s2.commit("# Project Beta\n- uncheckpointed line 🚀").unwrap();
+        s2.commit("# Project Beta\n- uncheckpointed line 🚀")
+            .unwrap();
 
         for n in 3..=5 {
             let mut empty = DurableDocStore::open_with_config(
@@ -560,13 +592,22 @@ fn migration_failure_before_manifest_commit_leaves_legacy_intact_and_recovers() 
         fn remove_file(&self, path: &Path) -> io::Result<()> {
             self.inner.remove_file(path)
         }
-        fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>> {
+        fn acquire_exclusive_lock(
+            &self,
+            path: &Path,
+            payload: &[u8],
+        ) -> io::Result<Box<dyn LockGuard>> {
             self.inner.acquire_exclusive_lock(path, payload)
         }
         fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>> {
             self.inner.open_wal(path)
         }
-        fn write_and_atomic_replace(&self, tmp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+        fn write_and_atomic_replace(
+            &self,
+            tmp: &Path,
+            target: &Path,
+            data: &[u8],
+        ) -> io::Result<()> {
             let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name == "backup.done" && self.fail_backup.load(Ordering::Acquire) {
                 return Err(io::Error::from_raw_os_error(win_codes::ERROR_DISK_FULL));

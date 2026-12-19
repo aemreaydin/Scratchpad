@@ -94,8 +94,9 @@ pub fn is_valid_theme_id(raw: &str) -> bool {
     if !is_safe_storage_id(slug, &[]) {
         return false;
     }
-    raw.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b':')
+    raw.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b':'
+    })
 }
 
 /// Stable string-backed theme identifier.
@@ -520,8 +521,12 @@ impl WorkspaceStorage {
             ..StoreConfig::default()
         };
 
-        let mut meta_store =
-            DurableDocStore::open_with_fs(fs.clone(), dir.clone(), META_STEM.to_owned(), slot_cfg.clone())?;
+        let mut meta_store = DurableDocStore::open_with_fs(
+            fs.clone(),
+            dir.clone(),
+            META_STEM.to_owned(),
+            slot_cfg.clone(),
+        )?;
         let mut metadata = serde_json::from_str::<AppMetadata>(meta_store.content())
             .unwrap_or_default()
             .sanitized();
@@ -541,7 +546,9 @@ impl WorkspaceStorage {
         let mut last_migration_backup = find_completed_legacy_backup(&*fs, &dir);
 
         let (manifest, tab_stores) = if let Some(m) = existing_manifest {
-            if !legacy_files.is_empty() && m.migrated_from_legacy_v1 && last_migration_backup.is_some()
+            if !legacy_files.is_empty()
+                && m.migrated_from_legacy_v1
+                && last_migration_backup.is_some()
             {
                 prune_files(&*fs, &legacy_files);
             }
@@ -600,7 +607,8 @@ impl WorkspaceStorage {
                         merged_ids.push(tab_id);
                     }
                 }
-                merged_ids.sort_by_key(|id| (parse_tab_seq_suffix(id).unwrap_or(u64::MAX), id.clone()));
+                merged_ids
+                    .sort_by_key(|id| (parse_tab_seq_suffix(id).unwrap_or(u64::MAX), id.clone()));
             }
             let tabs: Vec<TabRecord> = merged_ids
                 .into_iter()
@@ -619,11 +627,10 @@ impl WorkspaceStorage {
                 migrated_from_legacy_v1: !legacy_files.is_empty(),
             }
             .sanitized();
-            let manifest_json = serde_json::to_string(&recovered).map_err(|e| {
-                StorageError::InvalidData {
+            let manifest_json =
+                serde_json::to_string(&recovered).map_err(|e| StorageError::InvalidData {
                     detail: format!("manifest serialize failed: {e}"),
-                }
-            })?;
+                })?;
             manifest_store.commit(&manifest_json)?;
             if manifest_store.checkpoint().is_ok()
                 && !legacy_files.is_empty()
@@ -655,12 +662,8 @@ impl WorkspaceStorage {
                 if !has_any {
                     continue;
                 }
-                let legacy_store = DurableDocStore::open_with_fs(
-                    fs.clone(),
-                    dir.clone(),
-                    stem,
-                    slot_cfg.clone(),
-                )?;
+                let legacy_store =
+                    DurableDocStore::open_with_fs(fs.clone(), dir.clone(), stem, slot_cfg.clone())?;
                 let body = legacy_store.content().to_owned();
                 if !body.is_empty() {
                     let tab_id = format!("tab-{slot_num}");
@@ -819,7 +822,10 @@ impl WorkspaceStorage {
     fn allocate_fresh_tab_id(&self, manifest: &mut TabManifest) -> String {
         loop {
             let candidate = manifest.allocate_id();
-            let in_mem = self.tab_stores.keys().any(|k| k.eq_ignore_ascii_case(&candidate));
+            let in_mem = self
+                .tab_stores
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(&candidate));
             let on_disk = self.fs.exists(&self.dir.join(format!("{candidate}.md")))
                 || self.fs.exists(&self.dir.join(format!("{candidate}.wal")))
                 || self
@@ -1147,12 +1153,10 @@ impl StorageBackend for WorkspaceStorage {
                 }
             }
         }
-        if let Some(err) = first_err {
-            if flushed.is_empty()
+        if let Some(err) = first_err
+            && (flushed.is_empty()
                 || metadata.is_some()
-                    && self
-                        .meta_store
-                        .content()
+                    && self.meta_store.content()
                         != metadata
                             .and_then(|m| {
                                 let mut clean = m.clone().sanitized();
@@ -1160,10 +1164,9 @@ impl StorageBackend for WorkspaceStorage {
                                 clean.active_slot = None;
                                 serde_json::to_string(&clean).ok()
                             })
-                            .unwrap_or_default()
-            {
-                return Err(err);
-            }
+                            .unwrap_or_default())
+        {
+            return Err(err);
         }
         Ok(flushed)
     }
@@ -1334,7 +1337,9 @@ pub fn default_storage_dir() -> PathBuf {
     #[cfg(windows)]
     {
         use windows::Win32::System::Com::CoTaskMemFree;
-        use windows::Win32::UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_CREATE, SHGetKnownFolderPath};
+        use windows::Win32::UI::Shell::{
+            FOLDERID_LocalAppData, KF_FLAG_CREATE, SHGetKnownFolderPath,
+        };
         unsafe {
             if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, None) {
                 let s = pwstr.to_string().unwrap_or_default();
@@ -1357,7 +1362,8 @@ mod tests {
 
     #[test]
     fn legacy_metadata_migrates_with_defaults() {
-        let legacy = r#"{"active_slot":2,"pinned":true,"window_width":620.0,"window_height":460.0}"#;
+        let legacy =
+            r#"{"active_slot":2,"pinned":true,"window_width":620.0,"window_height":460.0}"#;
         let meta = serde_json::from_str::<AppMetadata>(legacy)
             .unwrap()
             .sanitized();
@@ -1509,7 +1515,10 @@ mod tests {
         ] {
             assert_eq!(ThemeId::from_raw(raw), ThemeId::dark(), "raw={raw:?}");
         }
-        assert_eq!(ThemeId::from_raw("  DrAcUlA "), ThemeId::from_raw("dracula"));
+        assert_eq!(
+            ThemeId::from_raw("  DrAcUlA "),
+            ThemeId::from_raw("dracula")
+        );
         let null_id: ThemeId = serde_json::from_str("null").unwrap();
         assert_eq!(null_id, ThemeId::dark());
         let bad_type_meta: AppMetadata =

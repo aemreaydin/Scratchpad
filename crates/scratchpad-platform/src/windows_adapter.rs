@@ -49,8 +49,8 @@ use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess,
-    PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess, PROCESS_SYNCHRONIZE,
+    SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{
@@ -71,12 +71,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
     GWL_STYLE, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow,
-    IsWindowVisible, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CXVIRTUALSCREEN,
-    SM_CYSMICON, SM_CYVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
+    LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYSMICON,
+    SM_CYVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
@@ -328,12 +328,11 @@ impl SingleInstanceGuard {
         mutex_name: PCWSTR,
         notify_window_class: Option<PCWSTR>,
     ) -> Result<SingleInstanceOutcome, PlatformError> {
-        let handle = unsafe { CreateMutexW(None, false, mutex_name) }.map_err(|e| {
-            PlatformError::Os {
+        let handle =
+            unsafe { CreateMutexW(None, false, mutex_name) }.map_err(|e| PlatformError::Os {
                 op: "CreateMutexW",
                 detail: e.to_string(),
-            }
-        })?;
+            })?;
         let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
         if already {
             unsafe {
@@ -416,7 +415,9 @@ struct HotkeyWndState {
 impl HotkeyWndState {
     fn load_dpi_icon(hwnd: HWND, dpi_override: Option<u32>) -> (HICON, bool) {
         unsafe {
-            let dpi = dpi_override.filter(|&d| d > 0).unwrap_or_else(|| GetDpiForWindow(hwnd));
+            let dpi = dpi_override
+                .filter(|&d| d > 0)
+                .unwrap_or_else(|| GetDpiForWindow(hwnd));
             let cx = if dpi > 0 {
                 GetSystemMetricsForDpi(SM_CXSMICON, dpi)
             } else {
@@ -488,7 +489,12 @@ impl HotkeyWndState {
         }
     }
 
-    fn register_or_refresh_tray(&mut self, hwnd: HWND, reload_icon: bool, dpi_override: Option<u32>) {
+    fn register_or_refresh_tray(
+        &mut self,
+        hwnd: HWND,
+        reload_icon: bool,
+        dpi_override: Option<u32>,
+    ) {
         if !self.tray_enabled {
             return;
         }
@@ -634,7 +640,15 @@ impl HotkeyService {
         let thread = std::thread::Builder::new()
             .name("ScratchpadHotkeyThread".to_owned())
             .spawn(move || {
-                run_hotkey_thread(spec, class_u16, enable_tray, tx, stats_clone, init_tx, hwnd_clone);
+                run_hotkey_thread(
+                    spec,
+                    class_u16,
+                    enable_tray,
+                    tx,
+                    stats_clone,
+                    init_tx,
+                    hwnd_clone,
+                );
             })
             .map_err(|e| PlatformError::Os {
                 op: "spawn_hotkey_thread",
@@ -892,12 +906,10 @@ unsafe extern "system" fn hotkey_wnd_proc(
             unsafe {
                 let prev_fg = GetForegroundWindow().0 as isize;
                 if !ptr.is_null() {
-                    let _ = (*ptr)
-                        .tx
-                        .try_send(HotkeyEvent::SummonFromSecondInstance {
-                            prev_foreground: prev_fg,
-                            qpc_at_trigger: qpc,
-                        });
+                    let _ = (*ptr).tx.try_send(HotkeyEvent::SummonFromSecondInstance {
+                        prev_foreground: prev_fg,
+                        qpc_at_trigger: qpc,
+                    });
                 }
             }
             LRESULT(0)
@@ -938,7 +950,9 @@ unsafe extern "system" fn hotkey_wnd_proc(
         WM_DPICHANGED => {
             if !ptr.is_null() {
                 let new_dpi = (wparam.0 & 0xFFFF) as u32;
-                unsafe { (*ptr).register_or_refresh_tray(hwnd, true, (new_dpi > 0).then_some(new_dpi)) };
+                unsafe {
+                    (*ptr).register_or_refresh_tray(hwnd, true, (new_dpi > 0).then_some(new_dpi))
+                };
             }
             LRESULT(0)
         }
@@ -1006,9 +1020,11 @@ impl Win32WindowController {
                 return false;
             }
             // Cross-check with IVirtualDesktopManager on the STA UI thread.
-            if let Ok(vdm) =
-                CoCreateInstance::<_, IVirtualDesktopManager>(&VirtualDesktopManager, None, CLSCTX_INPROC_SERVER)
-                && let Ok(on_current) = vdm.IsWindowOnCurrentVirtualDesktop(hwnd)
+            if let Ok(vdm) = CoCreateInstance::<_, IVirtualDesktopManager>(
+                &VirtualDesktopManager,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) && let Ok(on_current) = vdm.IsWindowOnCurrentVirtualDesktop(hwnd)
             {
                 return on_current.as_bool();
             }
@@ -1286,9 +1302,21 @@ impl WindowController for Win32WindowController {
 
     fn set_always_on_top(&self, raw_handle: isize, topmost: bool) {
         let hwnd = HWND(raw_handle as *mut _);
-        let z = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let z = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(z), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(z),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
     }
 
@@ -1381,12 +1409,11 @@ pub fn write_clipboard_text(
 
             let mut utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let byte_len = utf16.len() * std::mem::size_of::<u16>();
-            let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| {
-                PlatformError::Os {
+            let hmem: HGLOBAL =
+                GlobalAlloc(GMEM_MOVEABLE, byte_len).map_err(|e| PlatformError::Os {
                     op: "GlobalAlloc",
                     detail: e.to_string(),
-                }
-            })?;
+                })?;
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
                 return Err(PlatformError::Os {
@@ -1436,7 +1463,11 @@ pub fn open_url_safe(url: &str) -> bool {
     if !is_allowed_external_url(url) {
         return false;
     }
-    let wide: Vec<u16> = url.trim().encode_utf16().chain(std::iter::once(0)).collect();
+    let wide: Vec<u16> = url
+        .trim()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let res = unsafe {
         ShellExecuteW(
             None,
@@ -1844,7 +1875,8 @@ unsafe extern "system" fn popup_resize_subclass_proc(
             if !state_ptr.is_null() {
                 unsafe {
                     (*state_ptr).in_size_move.store(false, Ordering::Release);
-                    let _ = RemoveWindowSubclass(hwnd, Some(popup_resize_subclass_proc), uid_subclass);
+                    let _ =
+                        RemoveWindowSubclass(hwnd, Some(popup_resize_subclass_proc), uid_subclass);
                     drop(Box::from_raw(state_ptr));
                 }
             }

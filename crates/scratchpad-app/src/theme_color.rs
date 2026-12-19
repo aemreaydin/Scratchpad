@@ -28,7 +28,11 @@ pub struct TokenAdjustment {
 
 pub fn sanitize_rgba(c: Rgba) -> Rgba {
     fn fix(v: f32) -> f32 {
-        if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
     }
     Rgba {
         r: fix(c.r),
@@ -40,7 +44,11 @@ pub fn sanitize_rgba(c: Rgba) -> Rgba {
 
 pub fn with_alpha(c: Rgba, a: f32) -> Rgba {
     let mut out = sanitize_rgba(c);
-    out.a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
+    out.a = if a.is_finite() {
+        a.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     out
 }
 
@@ -57,7 +65,11 @@ pub fn to_hex_rgb(c: Rgba) -> String {
 }
 
 pub fn srgb_to_linear(v: f32) -> f32 {
-    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if v <= 0.04045 {
         v / 12.92
     } else {
@@ -66,7 +78,11 @@ pub fn srgb_to_linear(v: f32) -> f32 {
 }
 
 pub fn linear_to_srgb(v: f32) -> f32 {
-    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     if v <= 0.0031308 {
         v * 12.92
     } else {
@@ -106,9 +122,15 @@ pub fn rgb_to_oklab(c: Rgba) -> Oklab {
     let lg = srgb_to_linear(c.g);
     let lb = srgb_to_linear(c.b);
 
-    let l = (0.412_221_46 * lr + 0.536_332_55 * lg + 0.051_445_995 * lb).max(0.0).cbrt();
-    let m = (0.211_903_5 * lr + 0.680_699_5 * lg + 0.107_396_96 * lb).max(0.0).cbrt();
-    let s = (0.088_302_46 * lr + 0.281_718_84 * lg + 0.629_978_7 * lb).max(0.0).cbrt();
+    let l = (0.412_221_46 * lr + 0.536_332_55 * lg + 0.051_445_995 * lb)
+        .max(0.0)
+        .cbrt();
+    let m = (0.211_903_5 * lr + 0.680_699_5 * lg + 0.107_396_96 * lb)
+        .max(0.0)
+        .cbrt();
+    let s = (0.088_302_46 * lr + 0.281_718_84 * lg + 0.629_978_7 * lb)
+        .max(0.0)
+        .cbrt();
 
     Oklab {
         l: 0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
@@ -118,7 +140,11 @@ pub fn rgb_to_oklab(c: Rgba) -> Oklab {
 }
 
 pub fn oklab_to_rgb(lab: Oklab) -> Rgba {
-    let l = if lab.l.is_finite() { lab.l.clamp(0.0, 1.0) } else { 0.0 };
+    let l = if lab.l.is_finite() {
+        lab.l.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let a = if lab.a.is_finite() { lab.a } else { 0.0 };
     let b = if lab.b.is_finite() { lab.b } else { 0.0 };
 
@@ -152,7 +178,11 @@ pub fn rgb_to_oklch(c: Rgba) -> Oklch {
 }
 
 pub fn oklch_to_rgb(lch: Oklch) -> Rgba {
-    let c = if lch.c.is_finite() { lch.c.max(0.0) } else { 0.0 };
+    let c = if lch.c.is_finite() {
+        lch.c.max(0.0)
+    } else {
+        0.0
+    };
     let h = if lch.h.is_finite() { lch.h } else { 0.0 };
     oklab_to_rgb(Oklab {
         l: lch.l,
@@ -307,7 +337,10 @@ fn quantize_and_verify(c: Rgba, bgs: &[Rgba], min_ratio: f32, prefer_lighter: bo
         b: b.clamp(0, 255) as f32 / 255.0,
         a: 1.0,
     };
-    let ok = |col: Rgba| bgs.iter().all(|&bg| contrast_ratio(col, opaque(bg)) >= min_ratio);
+    let ok = |col: Rgba| {
+        bgs.iter()
+            .all(|&bg| contrast_ratio(col, opaque(bg)) >= min_ratio)
+    };
     for _ in 0..8 {
         let col = make(r, g, b);
         if ok(col) {
@@ -343,7 +376,11 @@ fn quantize_and_verify(c: Rgba, bgs: &[Rgba], min_ratio: f32, prefer_lighter: bo
 
 /// Mixes two opaque colors linearly in OKLab by `t` in `0.0..=1.0`.
 pub fn mix_oklab(a: Rgba, b: Rgba, t: f32) -> Rgba {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.5 };
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
     let la = rgb_to_oklab(a);
     let lb = rgb_to_oklab(b);
     oklab_to_rgb(Oklab {

@@ -98,7 +98,12 @@ fn __crash_worker() {
     let seq_for_hook = current_seq.clone();
     store.set_checkpoint_enter_hook(Arc::new(move || {
         let mut err = std::io::stderr().lock();
-        emit_ack(&mut err, seq_for_hook.load(Ordering::Relaxed), PHASE_CHECKPOINT_ENTER, "");
+        emit_ack(
+            &mut err,
+            seq_for_hook.load(Ordering::Relaxed),
+            PHASE_CHECKPOINT_ENTER,
+            "",
+        );
     }));
 
     let mut err = std::io::stderr().lock();
@@ -289,7 +294,10 @@ fn hard_kill_100_iterations_zero_data_loss() {
             // Verify zero leftover .tmp or .corrupt files
             for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                assert!(!name.ends_with(".tmp"), "iter {global_iter}: leftover tmp {name}");
+                assert!(
+                    !name.ends_with(".tmp"),
+                    "iter {global_iter}: leftover tmp {name}"
+                );
                 assert!(
                     !name.starts_with("scratchpad.corrupt."),
                     "iter {global_iter}: unexpected quarantine {name}"
@@ -368,7 +376,12 @@ fn hard_kill_during_legacy_migration_never_loses_data() {
         }
 
         let mut child = Command::new(&exe)
-            .args(["--ignored", "--exact", "__migration_crash_worker", "--nocapture"])
+            .args([
+                "--ignored",
+                "--exact",
+                "__migration_crash_worker",
+                "--nocapture",
+            ])
             .env("SP_MIGRATE_DIR", &dir)
             .stdout(Stdio::null())
             .stderr(Stdio::null())

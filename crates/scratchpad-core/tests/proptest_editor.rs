@@ -323,16 +323,28 @@ fn tab_title_derivation_handles_headings_whitespace_empty_and_unicode() {
     let unicode = "# 👨‍👩‍👧‍👦 e\u{0301} 日本語テスト headings";
     let trunc = derive_tab_title_truncated(&from_markdown(unicode), 5);
     assert!(trunc.ends_with('…'));
-    assert!(unicode_segmentation::UnicodeSegmentation::graphemes(trunc.as_str(), true).count() == 5);
+    assert!(
+        unicode_segmentation::UnicodeSegmentation::graphemes(trunc.as_str(), true).count() == 5
+    );
 }
 
 #[derive(Debug, Clone)]
 enum TabOp {
-    Create { title: Option<String>, body: String, activate: bool },
+    Create {
+        title: Option<String>,
+        body: String,
+        activate: bool,
+    },
     Close(usize),
     CloseActive,
-    Rename { idx: usize, title: Option<String> },
-    Move { from: usize, to: usize },
+    Rename {
+        idx: usize,
+        title: Option<String>,
+    },
+    Move {
+        from: usize,
+        to: usize,
+    },
     Switch(usize),
     Next,
     Prev,
@@ -513,7 +525,10 @@ fn tab_id_rejects_unsafe_names_and_duplicates() {
     assert_eq!(ws.tab_count(), 2);
     assert_eq!(ws.active_tab_id().as_str(), "tab-2");
     assert_eq!(ws.tab_title(1), "Custom");
-    assert!(ws.create_tab(TabId("tab-1".into()), None, "dup", true).is_none());
+    assert!(
+        ws.create_tab(TabId("tab-1".into()), None, "dup", true)
+            .is_none()
+    );
 }
 
 #[test]
@@ -755,9 +770,19 @@ fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
     assert_eq!(from_markdown(&mixed_md), mixed);
 
     // Escaped multibyte UTF-8 characters inside emphasis/strikethrough never panic.
-    for sample in ["**\\é**", "~~\\é~~", "*\\é*", "**\\🦀**", "~~\\\u{200d}~~", "*\\\u{301}*"] {
+    for sample in [
+        "**\\é**",
+        "~~\\é~~",
+        "*\\é*",
+        "**\\🦀**",
+        "~~\\\u{200d}~~",
+        "*\\\u{301}*",
+    ] {
         let parsed = from_markdown(sample);
-        assert_eq!(to_markdown(&from_markdown(&to_markdown(&parsed))), to_markdown(&parsed));
+        assert_eq!(
+            to_markdown(&from_markdown(&to_markdown(&parsed))),
+            to_markdown(&parsed)
+        );
     }
 
     // Styled paragraphs starting with `* ` round-trip cleanly without turning `* ` into italic.

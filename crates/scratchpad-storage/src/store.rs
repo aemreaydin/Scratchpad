@@ -149,10 +149,9 @@ impl DurableDocStore {
 
         // Guard against reparse points on primary and WAL
         for p in [&primary_path, &wal_path] {
-            if fs
-                .is_reparse_point(p)
-                .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(p.to_path_buf())))?
-            {
+            if fs.is_reparse_point(p).map_err(|e| {
+                StorageError::classify_io("is_reparse_point", e, Some(p.to_path_buf()))
+            })? {
                 return Err(StorageError::ReparsePointRejected {
                     path: p.to_path_buf(),
                 });
@@ -165,7 +164,9 @@ impl DurableDocStore {
         let mut primary_external: Option<String> = None;
 
         if fs.exists(&primary_path) {
-            let bytes = retry_io("read_primary", &config, false, || fs.read_all(&primary_path))?;
+            let bytes = retry_io("read_primary", &config, false, || {
+                fs.read_all(&primary_path)
+            })?;
             match parse_snapshot(&bytes) {
                 ParsedSnapshot::Valid { seq, body, .. } => {
                     best_snap = Some((seq, body, true));
@@ -205,7 +206,9 @@ impl DurableDocStore {
         let scan = decode_wal_stream(&wal_bytes);
         if scan.valid_end_offset < wal_bytes.len() {
             wal.truncate_and_sync(scan.valid_end_offset as u64)
-                .map_err(|e| StorageError::classify_io("truncate_wal", e, Some(wal_path.clone())))?;
+                .map_err(|e| {
+                    StorageError::classify_io("truncate_wal", e, Some(wal_path.clone()))
+                })?;
             report.truncated_wal_tail = true;
         }
         let best_wal = scan.frames.last().map(|f| (f.seq, f.body.clone()));
@@ -418,7 +421,9 @@ impl DurableDocStore {
         let fs = self.fs.clone();
         retry_io("checkpoint_replace", &self.config, false, || {
             let generation = self.tmp_gen.fetch_add(1, Ordering::Relaxed);
-            let tmp = self.dir.join(format!("{}.md.{pid}.{generation}.tmp", self.stem));
+            let tmp = self
+                .dir
+                .join(format!("{}.md.{pid}.{generation}.tmp", self.stem));
             fs.write_and_atomic_replace(&tmp, &primary, &snap_bytes)
         })?;
 
@@ -436,13 +441,17 @@ impl DurableDocStore {
         let pid = std::process::id();
         for generation in (1..BACKUP_GENERATIONS).rev() {
             let src = self.dir.join(format!("{}.md.bak.{generation}", self.stem));
-            let dst = self.dir.join(format!("{}.md.bak.{}", self.stem, generation + 1));
+            let dst = self
+                .dir
+                .join(format!("{}.md.bak.{}", self.stem, generation + 1));
             if self.fs.exists(&src) {
                 let _ = self.fs.move_replace(&src, &dst);
             }
         }
         let generation = self.tmp_gen.fetch_add(1, Ordering::Relaxed);
-        let tmp_link = self.dir.join(format!("{}.bak.{pid}.{generation}.tmp", self.stem));
+        let tmp_link = self
+            .dir
+            .join(format!("{}.bak.{pid}.{generation}.tmp", self.stem));
         let bak1 = self.dir.join(format!("{}.md.bak.1", self.stem));
         let _ = self.fs.snapshot_backup(primary, &tmp_link, &bak1);
     }

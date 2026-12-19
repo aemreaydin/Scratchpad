@@ -119,15 +119,22 @@ impl SyntaxPalette {
 pub enum LexState {
     #[default]
     Normal,
-    BlockComment { depth: u32 },
+    BlockComment {
+        depth: u32,
+    },
     HtmlComment,
-    RawString { hashes: u8 },
+    RawString {
+        hashes: u8,
+    },
     DoubleString,
     SingleString,
     TripleDouble,
     TripleSingle,
     TemplateLiteral,
-    MdFence { ch: u8, len: u8 },
+    MdFence {
+        ch: u8,
+        len: u8,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +218,11 @@ impl Emitter {
     }
 }
 
-pub fn highlight_line(lang: SyntaxLang, line: &str, in_state: LexState) -> (Vec<TokenSpan>, LexState) {
+pub fn highlight_line(
+    lang: SyntaxLang,
+    line: &str,
+    in_state: LexState,
+) -> (Vec<TokenSpan>, LexState) {
     if line.is_empty() {
         return (Vec::new(), in_state);
     }
@@ -278,7 +289,12 @@ fn advance_utf8(bytes: &[u8], i: usize) -> usize {
 
 /// Scans a single- or double-quoted literal starting at `i` (after the opening quote).
 /// Returns `(end_index_after_close_or_eol, closed)`.
-fn scan_quoted(bytes: &[u8], mut i: usize, quote: u8, allow_backslash_escape: bool) -> (usize, bool) {
+fn scan_quoted(
+    bytes: &[u8],
+    mut i: usize,
+    quote: u8,
+    allow_backslash_escape: bool,
+) -> (usize, bool) {
     while i < bytes.len() {
         let b = bytes[i];
         if allow_backslash_escape && b == b'\\' {
@@ -438,7 +454,8 @@ fn lex_c_like(line: &str, mut state: LexState, style: CStyle) -> (Vec<TokenSpan>
     // Handle active multiline state first.
     match state {
         LexState::BlockComment { depth } => {
-            let (end, next_depth) = scan_block_comment(bytes, 0, depth.max(1), style == CStyle::Rust);
+            let (end, next_depth) =
+                scan_block_comment(bytes, 0, depth.max(1), style == CStyle::Rust);
             em.push(0, end, HighlightToken::Comment);
             i = end;
             state = if next_depth == 0 {
@@ -525,7 +542,10 @@ fn lex_c_like(line: &str, mut state: LexState, style: CStyle) -> (Vec<TokenSpan>
                 em.push(start, i, HighlightToken::MacroAttr);
                 continue;
             }
-            if style == CStyle::Rust && i + 1 < bytes.len() && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
+            if style == CStyle::Rust
+                && i + 1 < bytes.len()
+                && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!')
+            {
                 let start = i;
                 i += if bytes[i + 1] == b'!' { 2 } else { 1 };
                 if i < bytes.len() && bytes[i] == b'[' {
@@ -558,7 +578,15 @@ fn lex_c_like(line: &str, mut state: LexState, style: CStyle) -> (Vec<TokenSpan>
                 while i < bytes.len() && (bytes[i].is_ascii_hexdigit()) {
                     i += 1;
                 }
-                em.push(start, i, if i > start + 1 { HighlightToken::Number } else { HighlightToken::Punctuation });
+                em.push(
+                    start,
+                    i,
+                    if i > start + 1 {
+                        HighlightToken::Number
+                    } else {
+                        HighlightToken::Punctuation
+                    },
+                );
                 continue;
             }
         }
@@ -657,14 +685,19 @@ fn lex_c_like(line: &str, mut state: LexState, style: CStyle) -> (Vec<TokenSpan>
         if is_ident_start(b) {
             let start = i;
             i += 1;
-            while i < bytes.len() && (is_ident_cont(bytes[i]) || (style == CStyle::Css && bytes[i] == b'-')) {
+            while i < bytes.len()
+                && (is_ident_cont(bytes[i]) || (style == CStyle::Css && bytes[i] == b'-'))
+            {
                 i += 1;
             }
             let word = &line[start..i];
             let next = next_non_ws(bytes, i);
             let tok = if is_keyword(style, word) {
                 HighlightToken::Keyword
-            } else if style == CStyle::Rust && bytes.get(i) == Some(&b'!') && bytes.get(i + 1) != Some(&b'=') {
+            } else if style == CStyle::Rust
+                && bytes.get(i) == Some(&b'!')
+                && bytes.get(i + 1) != Some(&b'=')
+            {
                 i += 1;
                 HighlightToken::MacroAttr
             } else if is_builtin_type(style, word) {
@@ -695,11 +728,26 @@ fn lex_c_like(line: &str, mut state: LexState, style: CStyle) -> (Vec<TokenSpan>
         if b < 0x80 {
             let tok = if matches!(
                 b,
-                b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'^'
-                    | b'~' | b'?' | b':'
+                b'+' | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'='
+                    | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'~'
+                    | b'?'
+                    | b':'
             ) {
                 HighlightToken::Operator
-            } else if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.') {
+            } else if matches!(
+                b,
+                b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.'
+            ) {
                 HighlightToken::Punctuation
             } else {
                 HighlightToken::Plain
@@ -744,38 +792,173 @@ fn is_keyword(style: CStyle, w: &str) -> bool {
     match style {
         CStyle::Rust => matches!(
             w,
-            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else"
-                | "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let"
-                | "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self"
-                | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
-                | "where" | "while"
+            "as" | "async"
+                | "await"
+                | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "dyn"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
         ),
         CStyle::Cpp => matches!(
             w,
-            "alignas" | "alignof" | "auto" | "break" | "case" | "catch" | "class" | "const"
-                | "constexpr" | "consteval" | "continue" | "default" | "delete" | "do" | "else"
-                | "enum" | "explicit" | "export" | "extern" | "false" | "for" | "friend" | "goto"
-                | "if" | "inline" | "mutable" | "namespace" | "new" | "noexcept" | "nullptr"
-                | "operator" | "override" | "private" | "protected" | "public" | "register"
-                | "return" | "sizeof" | "static" | "static_assert" | "struct" | "switch"
-                | "template" | "this" | "throw" | "true" | "try" | "typedef" | "typename"
-                | "union" | "using" | "virtual" | "volatile" | "while"
+            "alignas"
+                | "alignof"
+                | "auto"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "constexpr"
+                | "consteval"
+                | "continue"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "explicit"
+                | "export"
+                | "extern"
+                | "false"
+                | "for"
+                | "friend"
+                | "goto"
+                | "if"
+                | "inline"
+                | "mutable"
+                | "namespace"
+                | "new"
+                | "noexcept"
+                | "nullptr"
+                | "operator"
+                | "override"
+                | "private"
+                | "protected"
+                | "public"
+                | "register"
+                | "return"
+                | "sizeof"
+                | "static"
+                | "static_assert"
+                | "struct"
+                | "switch"
+                | "template"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "typedef"
+                | "typename"
+                | "union"
+                | "using"
+                | "virtual"
+                | "volatile"
+                | "while"
         ),
         CStyle::Js => matches!(
             w,
-            "as" | "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue"
-                | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export" | "extends"
-                | "false" | "finally" | "for" | "from" | "function" | "if" | "implements" | "import"
-                | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "of" | "package"
-                | "private" | "protected" | "public" | "readonly" | "return" | "static" | "super"
-                | "switch" | "this" | "throw" | "true" | "try" | "type" | "typeof" | "undefined"
-                | "var" | "void" | "while" | "with" | "yield"
+            "as" | "async"
+                | "await"
+                | "break"
+                | "case"
+                | "catch"
+                | "class"
+                | "const"
+                | "continue"
+                | "debugger"
+                | "default"
+                | "delete"
+                | "do"
+                | "else"
+                | "enum"
+                | "export"
+                | "extends"
+                | "false"
+                | "finally"
+                | "for"
+                | "from"
+                | "function"
+                | "if"
+                | "implements"
+                | "import"
+                | "in"
+                | "instanceof"
+                | "interface"
+                | "let"
+                | "new"
+                | "null"
+                | "of"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "readonly"
+                | "return"
+                | "static"
+                | "super"
+                | "switch"
+                | "this"
+                | "throw"
+                | "true"
+                | "try"
+                | "type"
+                | "typeof"
+                | "undefined"
+                | "var"
+                | "void"
+                | "while"
+                | "with"
+                | "yield"
         ),
         CStyle::Json => matches!(w, "true" | "false" | "null"),
         CStyle::Css => matches!(
             w,
-            "important" | "inherit" | "initial" | "unset" | "none" | "auto" | "solid" | "flex"
-                | "grid" | "block" | "inline" | "absolute" | "relative" | "fixed" | "sticky"
+            "important"
+                | "inherit"
+                | "initial"
+                | "unset"
+                | "none"
+                | "auto"
+                | "solid"
+                | "flex"
+                | "grid"
+                | "block"
+                | "inline"
+                | "absolute"
+                | "relative"
+                | "fixed"
+                | "sticky"
         ),
     }
 }
@@ -784,20 +967,68 @@ fn is_builtin_type(style: CStyle, w: &str) -> bool {
     match style {
         CStyle::Rust => matches!(
             w,
-            "bool" | "char" | "str" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8"
-                | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64" | "Self"
+            "bool"
+                | "char"
+                | "str"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "Self"
         ),
         CStyle::Cpp => matches!(
             w,
-            "bool" | "char" | "char8_t" | "char16_t" | "char32_t" | "wchar_t" | "short" | "int"
-                | "long" | "signed" | "unsigned" | "float" | "double" | "void" | "size_t"
-                | "ssize_t" | "int8_t" | "int16_t" | "int32_t" | "int64_t" | "uint8_t" | "uint16_t"
-                | "uint32_t" | "uint64_t" | "std" | "string" | "string_view" | "vector"
+            "bool"
+                | "char"
+                | "char8_t"
+                | "char16_t"
+                | "char32_t"
+                | "wchar_t"
+                | "short"
+                | "int"
+                | "long"
+                | "signed"
+                | "unsigned"
+                | "float"
+                | "double"
+                | "void"
+                | "size_t"
+                | "ssize_t"
+                | "int8_t"
+                | "int16_t"
+                | "int32_t"
+                | "int64_t"
+                | "uint8_t"
+                | "uint16_t"
+                | "uint32_t"
+                | "uint64_t"
+                | "std"
+                | "string"
+                | "string_view"
+                | "vector"
         ),
         CStyle::Js => matches!(
             w,
-            "any" | "bigint" | "boolean" | "never" | "number" | "object" | "string" | "symbol"
-                | "unknown" | "void"
+            "any"
+                | "bigint"
+                | "boolean"
+                | "never"
+                | "number"
+                | "object"
+                | "string"
+                | "symbol"
+                | "unknown"
+                | "void"
         ),
         CStyle::Json | CStyle::Css => false,
     }
@@ -885,14 +1116,58 @@ fn lex_python(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
             let word = &line[start..i];
             let tok = if matches!(
                 word,
-                "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
-                    | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
-                    | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda"
-                    | "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "while"
-                    | "with" | "yield" | "match" | "case"
+                "False"
+                    | "None"
+                    | "True"
+                    | "and"
+                    | "as"
+                    | "assert"
+                    | "async"
+                    | "await"
+                    | "break"
+                    | "class"
+                    | "continue"
+                    | "def"
+                    | "del"
+                    | "elif"
+                    | "else"
+                    | "except"
+                    | "finally"
+                    | "for"
+                    | "from"
+                    | "global"
+                    | "if"
+                    | "import"
+                    | "in"
+                    | "is"
+                    | "lambda"
+                    | "nonlocal"
+                    | "not"
+                    | "or"
+                    | "pass"
+                    | "raise"
+                    | "return"
+                    | "try"
+                    | "while"
+                    | "with"
+                    | "yield"
+                    | "match"
+                    | "case"
             ) {
                 HighlightToken::Keyword
-            } else if matches!(word, "int" | "float" | "str" | "bool" | "list" | "dict" | "tuple" | "set" | "bytes" | "object") {
+            } else if matches!(
+                word,
+                "int"
+                    | "float"
+                    | "str"
+                    | "bool"
+                    | "list"
+                    | "dict"
+                    | "tuple"
+                    | "set"
+                    | "bytes"
+                    | "object"
+            ) {
                 HighlightToken::TypeName
             } else if next_non_ws(bytes, i) == Some(b'(') {
                 HighlightToken::Function
@@ -905,9 +1180,27 @@ fn lex_python(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
             continue;
         }
         if b < 0x80 {
-            let tok = if matches!(b, b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' | b'&' | b'|' | b'^' | b'~' | b':') {
+            let tok = if matches!(
+                b,
+                b'+' | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'='
+                    | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'~'
+                    | b':'
+            ) {
                 HighlightToken::Operator
-            } else if matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.') {
+            } else if matches!(
+                b,
+                b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.'
+            ) {
                 HighlightToken::Punctuation
             } else {
                 HighlightToken::Plain
@@ -948,7 +1241,10 @@ fn lex_toml(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
         _ => state = LexState::Normal,
     }
 
-    let trimmed_start = bytes.iter().position(|b| !matches!(b, b' ' | b'\t')).unwrap_or(bytes.len());
+    let trimmed_start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
     if i == 0 && trimmed_start < bytes.len() && bytes[trimmed_start] == b'[' {
         em.push(0, trimmed_start, HighlightToken::Plain);
         em.push(trimmed_start, bytes.len(), HighlightToken::TypeName);
@@ -1109,8 +1405,18 @@ fn is_sql_keyword(w: &str) -> bool {
 
 fn is_sql_type(w: &str) -> bool {
     const TYPES: &[&str] = &[
-        "int", "integer", "bigint", "text", "varchar", "boolean", "real", "float", "blob", "date",
-        "timestamp", "uuid",
+        "int",
+        "integer",
+        "bigint",
+        "text",
+        "varchar",
+        "boolean",
+        "real",
+        "float",
+        "blob",
+        "date",
+        "timestamp",
+        "uuid",
     ];
     TYPES.iter().any(|t| w.eq_ignore_ascii_case(t))
 }
@@ -1209,7 +1515,10 @@ fn lex_sql(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
             continue;
         }
         if b < 0x80 {
-            let tok = if matches!(b, b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%') {
+            let tok = if matches!(
+                b,
+                b'=' | b'<' | b'>' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%'
+            ) {
                 HighlightToken::Operator
             } else if matches!(b, b'(' | b')' | b',' | b';' | b'.') {
                 HighlightToken::Punctuation
@@ -1380,7 +1689,9 @@ fn lex_html(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
                 i += 1;
             }
             let tag_start = i;
-            while i < bytes.len() && (is_ident_cont(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':') {
+            while i < bytes.len()
+                && (is_ident_cont(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':')
+            {
                 i += 1;
             }
             em.push(tag_start, i, HighlightToken::Keyword);
@@ -1393,7 +1704,9 @@ fn lex_html(line: &str, mut state: LexState) -> (Vec<TokenSpan>, LexState) {
                 } else if is_ident_start(b) {
                     let s = i;
                     i += 1;
-                    while i < bytes.len() && (is_ident_cont(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':') {
+                    while i < bytes.len()
+                        && (is_ident_cont(bytes[i]) || bytes[i] == b'-' || bytes[i] == b':')
+                    {
                         i += 1;
                     }
                     em.push(s, i, HighlightToken::TypeName);
@@ -1545,7 +1858,10 @@ mod tests {
         assert_valid_spans(l3, &s3);
         assert_eq!(st3, LexState::Normal);
         assert_eq!(s3[0].token, HighlightToken::Comment);
-        assert!(s3.iter().any(|sp| sp.token == HighlightToken::Keyword && &l3[sp.start..sp.end] == "let"));
+        assert!(
+            s3.iter()
+                .any(|sp| sp.token == HighlightToken::Keyword && &l3[sp.start..sp.end] == "let")
+        );
 
         let r1 = "let s = r#\"line one";
         let (sr1, str1) = highlight_line(SyntaxLang::Rust, r1, LexState::Normal);
@@ -1557,7 +1873,10 @@ mod tests {
         assert_valid_spans(r2, &sr2);
         assert_eq!(str2, LexState::Normal);
         assert_eq!(sr2[0].token, HighlightToken::String);
-        assert!(sr2.iter().any(|sp| sp.token == HighlightToken::Number && &r2[sp.start..sp.end] == "2"));
+        assert!(
+            sr2.iter()
+                .any(|sp| sp.token == HighlightToken::Number && &r2[sp.start..sp.end] == "2")
+        );
     }
 
     #[test]
@@ -1590,11 +1909,7 @@ mod tests {
 
     #[test]
     fn cpp_sample_from_live_wal_highlights_cleanly() {
-        let lines = [
-            "int main() {",
-            "  std::printf(\"Hello world\");",
-            "}",
-        ];
+        let lines = ["int main() {", "  std::printf(\"Hello world\");", "}"];
         let mut st = LexState::Normal;
         for line in lines {
             let (spans, next) = highlight_line(SyntaxLang::Cpp, line, st);
@@ -1603,8 +1918,12 @@ mod tests {
         }
         assert_eq!(st, LexState::Normal);
         let (s1, _) = highlight_line(SyntaxLang::Cpp, lines[1], LexState::Normal);
-        assert!(s1.iter().any(|sp| sp.token == HighlightToken::Function && &lines[1][sp.start..sp.end] == "printf"));
-        assert!(s1.iter().any(|sp| sp.token == HighlightToken::String && &lines[1][sp.start..sp.end] == "\"Hello world\""));
+        assert!(
+            s1.iter().any(|sp| sp.token == HighlightToken::Function
+                && &lines[1][sp.start..sp.end] == "printf")
+        );
+        assert!(s1.iter().any(|sp| sp.token == HighlightToken::String
+            && &lines[1][sp.start..sp.end] == "\"Hello world\""));
     }
 
     #[test]

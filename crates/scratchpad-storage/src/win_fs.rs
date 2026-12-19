@@ -8,13 +8,12 @@ use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, CreateHardLinkW, DELETE, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_END,
-    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, FlushFileBuffers, GetFileAttributesW, GetFileSizeEx,
-    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
-    ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
-    WriteFile,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
+    FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx,
+    FlushFileBuffers, GetFileAttributesW, GetFileSizeEx, INVALID_FILE_ATTRIBUTES,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile,
+    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 use windows::core::PCWSTR;
@@ -166,7 +165,10 @@ fn write_all_handle(handle: HANDLE, mut data: &[u8]) -> io::Result<()> {
             WriteFile(handle, Some(data), Some(&mut written), None).map_err(win_to_io)?;
         }
         if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "WriteFile wrote 0 bytes"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "WriteFile wrote 0 bytes",
+            ));
         }
         data = &data[written as usize..];
     }
@@ -220,9 +222,8 @@ impl FsOps for Win32Fs {
     fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
         let wide_str = to_verbatim_wide(dir);
         // Strip NUL for std::fs::create_dir_all with verbatim prefix so >260 char dirs work.
-        let verbatim_path = PathBuf::from(String::from_utf16_lossy(
-            &wide_str[..wide_str.len() - 1],
-        ));
+        let verbatim_path =
+            PathBuf::from(String::from_utf16_lossy(&wide_str[..wide_str.len() - 1]));
         std::fs::create_dir_all(&verbatim_path)?;
         mark_not_content_indexed(dir);
         Ok(())
@@ -291,7 +292,11 @@ impl FsOps for Win32Fs {
         }
     }
 
-    fn acquire_exclusive_lock(&self, path: &Path, payload: &[u8]) -> io::Result<Box<dyn LockGuard>> {
+    fn acquire_exclusive_lock(
+        &self,
+        path: &Path,
+        payload: &[u8],
+    ) -> io::Result<Box<dyn LockGuard>> {
         let wide = to_verbatim_wide(path);
         let sa = non_inheritable_sa();
         let handle = unsafe {
@@ -430,12 +435,8 @@ impl FsOps for Win32Fs {
         let src_wide = to_verbatim_wide(src);
         let link_wide = to_verbatim_wide(tmp_link);
         let link_res = unsafe {
-            CreateHardLinkW(
-                PCWSTR(link_wide.as_ptr()),
-                PCWSTR(src_wide.as_ptr()),
-                None,
-            )
-            .map_err(win_to_io)
+            CreateHardLinkW(PCWSTR(link_wide.as_ptr()), PCWSTR(src_wide.as_ptr()), None)
+                .map_err(win_to_io)
         };
         if link_res.is_ok() {
             let dst_wide = to_verbatim_wide(dst);

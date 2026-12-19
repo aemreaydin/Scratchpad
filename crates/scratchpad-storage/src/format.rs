@@ -129,13 +129,20 @@ pub fn parse_snapshot(bytes: &[u8]) -> ParsedSnapshot {
         }
         if header.len != body.len() {
             return ParsedSnapshot::Corrupt {
-                reason: format!("length mismatch: header={} actual={}", header.len, body.len()),
+                reason: format!(
+                    "length mismatch: header={} actual={}",
+                    header.len,
+                    body.len()
+                ),
             };
         }
         let actual_crc = format!("{:08x}", crc32c::crc32c(body.as_bytes()));
         if actual_crc != header.crc32c {
             return ParsedSnapshot::Corrupt {
-                reason: format!("crc32c mismatch: header={} actual={actual_crc}", header.crc32c),
+                reason: format!(
+                    "crc32c mismatch: header={} actual={actual_crc}",
+                    header.crc32c
+                ),
             };
         }
         return ParsedSnapshot::Valid {
