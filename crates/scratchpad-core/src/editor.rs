@@ -966,6 +966,7 @@ impl SlotDocument {
     }
 
     pub fn indent(&mut self) -> bool {
+        self.marked_range = None;
         let (start, end) = self.selection.ordered();
         let any_list = (start.block..=end.block).any(|b| self.blocks[b].kind.is_list());
         if any_list {
@@ -1000,6 +1001,7 @@ impl SlotDocument {
     }
 
     pub fn outdent(&mut self) -> bool {
+        self.marked_range = None;
         let (start, end) = self.selection.ordered();
         let changed = self.blocks[start.block..=end.block]
             .iter()
