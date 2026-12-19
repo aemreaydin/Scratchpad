@@ -268,7 +268,7 @@ SectionEnd
 Function .onInstSuccess
   IfSilent 0 done
   ${If} $WasRunningBeforeInstall == 1
-    Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --start-hidden'
+    ExecShell "open" "$INSTDIR\${MAINBINARYNAME}.exe" "--start-hidden"
   ${EndIf}
 done:
 FunctionEnd

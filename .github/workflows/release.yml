@@ -22,6 +22,7 @@ jobs:
   build-and-verify:
     name: Verify, Build & Package Release
     runs-on: windows-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     outputs:
@@ -205,6 +206,7 @@ jobs:
           .\scripts\verify-release-versions.ps1 @verifyArgs
 
       - name: Verify installer lifecycle (install -> upgrade while running -> uninstall)
+        timeout-minutes: 5
         shell: pwsh
         env:
           APP_VER: ${{ steps.meta.outputs.version }}
@@ -230,6 +232,7 @@ jobs:
     needs: build-and-verify
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.build-and-verify.outputs.should_publish == 'true'
     runs-on: windows-latest
+    timeout-minutes: 10
     environment: release
     permissions:
       contents: write
