@@ -807,3 +807,14 @@ fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
     let tilde_bt_md = to_markdown(&tilde_bt);
     assert_eq!(from_markdown(&tilde_bt_md), tilde_bt);
 }
+
+#[test]
+fn outdent_clears_ime_marked_range_without_panicking() {
+    let mut doc = SlotDocument::new();
+    doc.indent();
+    doc.replace_and_mark_global_utf16_range(None, "にほんご", None);
+    doc.outdent();
+    doc.replace_and_mark_global_utf16_range(None, "にほんご", None);
+    doc.assert_invariants();
+    assert_eq!(doc.blocks()[0].text, "にほんごにほんご");
+}

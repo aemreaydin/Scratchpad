@@ -81,6 +81,20 @@ function Assert([bool]$Cond, [string]$Message) {
     Write-Host "OK:   $Message" -ForegroundColor Green
 }
 
+function Invoke-InstallerWithTimeout([string]$FilePath, [string[]]$ArgumentList, [int]$TimeoutSeconds, [string]$Label) {
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Starting: $Label ($FilePath $($ArgumentList -join ' '))"
+    $proc = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -PassThru
+    if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+        $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -match 'scratchpad|setup|uninstall' } | Select-Object ProcessName, Id, MainWindowTitle
+        Write-Host "TIMEOUT after ${TimeoutSeconds}s during: $Label" -ForegroundColor Red
+        Write-Host "Mutex active: $([MutexProbe]::Exists($script:mutexName))" -ForegroundColor Red
+        if ($procs) { $procs | Format-Table -AutoSize | Out-String | Write-Host }
+        try { $proc.Kill() } catch {}
+        throw "TIMED OUT after ${TimeoutSeconds}s during: $Label"
+    }
+    return $proc.ExitCode
+}
+
 $mutexName = "Local\Scratchpad.InstantWidget.SingleInstance.v1"
 $uninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Scratchpad"
 $exePath = Join-Path $InstallDir "scratchpad.exe"
@@ -105,8 +119,8 @@ try {
     $snapBefore = Get-OsSnapshot $InstallDir $DataDir
 
     # 1. Fresh silent install (NSIS /S + opt-in /DESKTOP=1)
-    $p1 = Start-Process -FilePath $resolvedInstaller -ArgumentList "/S", "/DESKTOP=1" -Wait -PassThru
-    Assert ($p1.ExitCode -eq 0) "Fresh silent install exited 0 (got $($p1.ExitCode))"
+    $rc1 = Invoke-InstallerWithTimeout $resolvedInstaller @("/S", "/DESKTOP=1") 60 "Fresh silent install"
+    Assert ($rc1 -eq 0) "Fresh silent install exited 0 (got $rc1)"
     Assert (Test-Path -LiteralPath $exePath) "Installed binary exists at $exePath"
     Assert (Test-Path -LiteralPath $uninstPath) "Uninstaller exists at $uninstPath"
     Assert (Test-Path -LiteralPath $startMenuLnk) "Start Menu shortcut created"
@@ -139,8 +153,8 @@ try {
 
     # 5. In-place silent upgrade while the app is running
     $snapPreUpgrade = Get-OsSnapshot $InstallDir $DataDir
-    $p2 = Start-Process -FilePath $resolvedInstaller -ArgumentList "/S" -Wait -PassThru
-    Assert ($p2.ExitCode -eq 0) "In-place silent upgrade while running exited 0 (got $($p2.ExitCode))"
+    $rc2 = Invoke-InstallerWithTimeout $resolvedInstaller @("/S") 60 "In-place silent upgrade while running"
+    Assert ($rc2 -eq 0) "In-place silent upgrade while running exited 0 (got $rc2)"
 
     # Wait briefly for installer-triggered relaunch and verify mutex comes back.
     $relaunched = $false
@@ -177,8 +191,8 @@ try {
     $snapPostUpgrade = Get-OsSnapshot $InstallDir $DataDir
 
     # 7. Silent uninstall (NSIS _?= waits cleanly for uninstaller exit in-place)
-    $p3 = Start-Process -FilePath $uninstPath -ArgumentList "/S", "_?=$InstallDir" -Wait -PassThru
-    Assert ($p3.ExitCode -eq 0) "Silent uninstall exited 0 (got $($p3.ExitCode))"
+    $rc3 = Invoke-InstallerWithTimeout $uninstPath @("/S", "_?=$InstallDir") 60 "Silent uninstall"
+    Assert ($rc3 -eq 0) "Silent uninstall exited 0 (got $rc3)"
 
     # Wait briefly for uninstall completion and remove the in-place stub if _?= prevented self-delete.
     Start-Sleep -Milliseconds 300
@@ -213,6 +227,7 @@ try {
     Write-Host "`nInstaller lifecycle verification PASSED." -ForegroundColor Green
 }
 finally {
+    Get-Process -Name "scratchpad" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     # Clean up sentinel and restore prior Run value / data dir if this ran on a developer machine.
     $sentinel = Join-Path $DataDir "lifecycle-sentinel.md"
     if (Test-Path -LiteralPath $sentinel) {
