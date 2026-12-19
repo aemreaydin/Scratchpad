@@ -122,13 +122,11 @@ if ($Push) {
         throw "git push failed"
     }
 } else {
-    Write-Host "`nPrepared $tagName locally. Next commands:" -ForegroundColor Cyan
+    Write-Host "`nPrepared $tagName locally (no tag needed for develop -> master auto-release). Next commands:" -ForegroundColor Cyan
     if (-not $Commit) {
         Write-Host "  git add Cargo.toml Cargo.lock Packager.toml CHANGELOG.md"
         Write-Host "  git commit -m `"chore(release): prepare $tagName`""
     }
-    if (-not $Tag) {
-        Write-Host "  git tag -a $tagName -m `"Scratchpad $tagName`""
-    }
-    Write-Host "  git push --atomic origin HEAD $tagName"
+    Write-Host "  git push origin develop"
+    Write-Host "  gh pr create --base master --head develop --title `"Release $tagName`""
 }

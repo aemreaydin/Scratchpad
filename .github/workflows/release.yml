@@ -2,12 +2,12 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    branches:
+      - master
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Build, package, and verify artifacts without creating a GitHub Release"
+        description: "Build, package, and verify artifacts without tagging or publishing"
         required: false
         type: boolean
         default: true
@@ -20,18 +20,16 @@ concurrency:
 
 jobs:
   build-and-verify:
-    name: Build, Package & Verify Installer
+    name: Verify, Build & Package Release
     runs-on: windows-latest
     permissions:
       contents: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
-      numeric_version: ${{ steps.meta.outputs.numeric_version }}
-      display_version: ${{ steps.meta.outputs.display_version }}
       commit: ${{ steps.meta.outputs.commit }}
       tag: ${{ steps.meta.outputs.tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
-      is_tag_publish: ${{ steps.meta.outputs.is_tag_publish }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -39,53 +37,67 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve release metadata and fail fast on tag drift
+      - name: Resolve release metadata
         id: meta
         shell: pwsh
+        env:
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          BASE_SHA: ${{ github.event.before }}
         run: |
           $cargoToml = Get-Content -Raw -Path Cargo.toml
           if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"\r\n]+)"') {
             throw "Could not parse [workspace.package] version from Cargo.toml"
           }
           $ver = $Matches[1]
-          $core = ($ver -split '[-+]')[0]
-          $numeric = "$core.0"
           $sha = (git rev-parse HEAD).Trim().ToLowerInvariant()
-          $shortSha = $sha.Substring(0, 7)
-          $display = "$ver+$shortSha"
           $isPrerelease = $ver.Contains('-')
-          $isTag = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -like 'refs/tags/v*'
-          $tag = if ($isTag) { $env:GITHUB_REF_NAME } else { "v$ver" }
+          $isMasterPush = $env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF -eq 'refs/heads/master'
 
-          if ($isTag -and $tag -ne "v$ver") {
-            throw "Tag '$tag' does not match Cargo.toml version 'v$ver'"
+          if (-not $isMasterPush -and $env:INPUT_DRY_RUN -eq 'false') {
+            throw "workflow_dispatch only supports dry_run=true; merge develop into master to publish a release."
           }
 
-          $dryRun = ($env:INPUT_DRY_RUN -eq 'true')
-          if (-not $isTag -and $env:INPUT_DRY_RUN -eq 'false') {
-            throw "workflow_dispatch only supports dry_run=true; push a vX.Y.Z tag to create a draft release."
-          }
-          $publish = ($isTag -and -not $dryRun)
-
+          $publish = $isMasterPush
           "version=$ver" >> $env:GITHUB_OUTPUT
-          "numeric_version=$numeric" >> $env:GITHUB_OUTPUT
-          "display_version=$display" >> $env:GITHUB_OUTPUT
           "commit=$sha" >> $env:GITHUB_OUTPUT
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "tag=v$ver" >> $env:GITHUB_OUTPUT
           "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-          "is_tag_publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
-        env:
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          "should_publish=$($publish.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
-      - name: Verify schema changelog guard
+      - name: Enforce release readiness (version bump, Cargo.lock, Packager.toml, CHANGELOG, tag)
         shell: pwsh
-        run: .\scripts\check-schema-changelog.ps1
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
+        run: |
+          $checkArgs = @{}
+          if ($env:BASE_SHA -and $env:BASE_SHA -ne '0000000000000000000000000000000000000000') {
+            $checkArgs.BaseRef = $env:BASE_SHA
+          }
+          if ($env:SHOULD_PUBLISH -eq 'true') {
+            $checkArgs.CheckRemoteTag = $true
+            .\scripts\check-release-readiness.ps1 @checkArgs
+          } else {
+            .\scripts\check-schema-changelog.ps1 @checkArgs
+            .\scripts\verify-release-versions.ps1 -AllowUnreleased
+          }
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
 
       - name: Build release binary and PDB (locked)
         env:
@@ -128,7 +140,7 @@ jobs:
             Move-Item -LiteralPath $built[0].FullName -Destination $canonical -Force
           }
 
-      - name: Package portable zip and archive PDB
+      - name: Package portable zip, archive PDB, and extract reviewed release notes
         shell: pwsh
         env:
           APP_VER: ${{ steps.meta.outputs.version }}
@@ -143,6 +155,21 @@ jobs:
           Remove-Item -Path $stageDir -Recurse -Force
 
           Copy-Item "target\release\scratchpad.pdb" -Destination "dist\scratchpad-$ver-windows-x86_64.pdb"
+
+          $changelog = Get-Content -Raw -Path "CHANGELOG.md"
+          $sections = [regex]::Matches($changelog, '(?m)^## \[([^\]]+)\]')
+          if ($sections.Count -eq 0) {
+            throw "CHANGELOG.md contains no '## [version]' sections"
+          }
+          $targetSec = $sections | Where-Object { $_.Groups[1].Value -eq $ver } | Select-Object -First 1
+          if (-not $targetSec) {
+            throw "CHANGELOG.md missing section '## [$ver]'"
+          }
+          $targetIdx = [Array]::IndexOf(@($sections), $targetSec)
+          $start = $targetSec.Index
+          $end = if ($targetIdx + 1 -lt $sections.Count) { $sections[$targetIdx + 1].Index } else { $changelog.Length }
+          $notes = $changelog.Substring($start, $end - $start).Trim()
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist").Path "RELEASE_NOTES.md"), $notes + "`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Generate SHA256SUMS.txt
         shell: pwsh
@@ -161,7 +188,7 @@ jobs:
           APP_VER: ${{ steps.meta.outputs.version }}
           APP_COMMIT: ${{ steps.meta.outputs.commit }}
           APP_TAG: ${{ steps.meta.outputs.tag }}
-          IS_TAG: ${{ steps.meta.outputs.is_tag_publish }}
+          SHOULD_PUBLISH: ${{ steps.meta.outputs.should_publish }}
         run: |
           $installer = "dist\Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe"
           $verifyArgs = @{
@@ -169,7 +196,7 @@ jobs:
             InstallerPath  = $installer
             ExpectedCommit = $env:APP_COMMIT
           }
-          if ($env:IS_TAG -eq 'true') {
+          if ($env:SHOULD_PUBLISH -eq 'true') {
             $verifyArgs.Tag = $env:APP_TAG
             $verifyArgs.RequireClean = $true
           } else {
@@ -190,15 +217,6 @@ jobs:
             -ExpectedCommit $env:APP_COMMIT `
             -EmitStateDiff
 
-      - name: Generate release notes with git-cliff
-        uses: orhun/git-cliff-action@5948f44d10840fe2942302442a825512938ca72e # v4.4.0
-        with:
-          version: v2.14.2
-          config: cliff.toml
-          args: ${{ steps.meta.outputs.is_tag_publish == 'true' && format('--tag {0} --current --strip header', steps.meta.outputs.tag) || '--unreleased --strip header' }}
-        env:
-          OUTPUT: dist/RELEASE_NOTES.md
-
       - name: Upload verified release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -207,10 +225,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  sign-and-publish:
-    name: Sign, Attest & Draft GitHub Release
+  tag-sign-and-publish:
+    name: Tag, Sign, Attest & Publish Release
     needs: build-and-verify
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.build-and-verify.outputs.is_tag_publish == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.build-and-verify.outputs.should_publish == 'true'
     runs-on: windows-latest
     environment: release
     permissions:
@@ -218,7 +236,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - name: Checkout scripts only
+      - name: Checkout signing helper only
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
@@ -231,18 +249,22 @@ jobs:
           name: release-bundle
           path: dist
 
-      - name: Guard against overwriting an already published release
+      - name: Guard against duplicate tag or published release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ needs.build-and-verify.outputs.tag }}
         run: |
           $raw = gh release view $env:TAG_NAME --json isDraft 2>$null
           if ($LASTEXITCODE -eq 0 -and $raw) {
             $rel = $raw | ConvertFrom-Json
             if (-not $rel.isDraft) {
-              throw "Release '$($env:TAG_NAME)' is already published; refusing to revert to draft or overwrite assets."
+              throw "Release '$($env:TAG_NAME)' is already published; refusing to overwrite."
             }
+          }
+          $existingRef = gh api "repos/$($env:GITHUB_REPOSITORY)/git/ref/tags/$($env:TAG_NAME)" --jq .object.sha 2>$null
+          if ($LASTEXITCODE -eq 0 -and $existingRef) {
+            throw "Tag '$($env:TAG_NAME)' already exists on GitHub; refusing to move or overwrite."
           }
 
       - name: Verify downloaded bundle integrity against SHA256SUMS.txt
@@ -297,12 +319,35 @@ jobs:
             dist/scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64.pdb
             dist/SHA256SUMS.txt
 
-      - name: Create draft GitHub Release
+      - name: Create annotated git tag at verified commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.build-and-verify.outputs.tag }}
+          COMMIT_SHA: ${{ needs.build-and-verify.outputs.commit }}
+        run: |
+          $tagObjSha = (gh api -X POST "repos/$($env:GITHUB_REPOSITORY)/git/tags" `
+            -f "tag=$($env:TAG_NAME)" `
+            -f "message=Scratchpad $($env:TAG_NAME)" `
+            -f "object=$($env:COMMIT_SHA)" `
+            -f "type=commit" `
+            --jq .sha).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $tagObjSha) {
+            throw "Failed to create annotated tag object for $($env:TAG_NAME)"
+          }
+          gh api -X POST "repos/$($env:GITHUB_REPOSITORY)/git/refs" `
+            -f "ref=refs/tags/$($env:TAG_NAME)" `
+            -f "sha=$tagObjSha" | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create tag ref refs/tags/$($env:TAG_NAME)"
+          }
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@c95fe1489396fe8a9eb87c0abf8aa5b2ef267fda # v2.2.1
         with:
           tag_name: ${{ needs.build-and-verify.outputs.tag }}
           name: Scratchpad ${{ needs.build-and-verify.outputs.tag }}
-          draft: true
+          draft: false
           prerelease: ${{ needs.build-and-verify.outputs.is_prerelease }}
           generate_release_notes: false
           body_path: dist/RELEASE_NOTES.md

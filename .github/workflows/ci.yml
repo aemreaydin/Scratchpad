@@ -2,10 +2,12 @@ name: CI
 
 on:
   pull_request:
+    branches:
+      - master
+      - develop
   push:
     branches:
-      - main
-      - master
+      - develop
 
 permissions: {}
 
@@ -15,7 +17,7 @@ concurrency:
 
 jobs:
   check:
-    name: Format, Clippy, Test & Schema Guard
+    name: Format, Clippy, Test & Release Gates
     runs-on: windows-latest
     permissions:
       contents: read
@@ -54,6 +56,14 @@ jobs:
             .\scripts\check-schema-changelog.ps1
           }
 
-      - name: Verify version surfaces (Cargo.toml & CHANGELOG.md)
+      - name: Verify version surfaces (develop)
+        if: github.event_name != 'pull_request' || github.base_ref != 'master'
         shell: pwsh
         run: .\scripts\verify-release-versions.ps1 -AllowUnreleased
+
+      - name: Verify release readiness (PR to master)
+        if: github.event_name == 'pull_request' && github.base_ref == 'master'
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: .\scripts\check-release-readiness.ps1 -BaseRef $env:BASE_SHA -CheckRemoteTag
