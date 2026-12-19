@@ -1,8 +1,10 @@
 use crate::{
-    AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, PhysicalRect, PlatformError,
-    ProcessMemorySnapshot, StartupRegistrar, VisibilityState, WindowAnchor, WindowController,
-    clamp_drag_monitor_rect, clamp_manual_monitor_rect, compute_clamped_monitor_rect,
-    format_startup_command, is_allowed_external_url, startup_command_matches_exe,
+    AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, MIN_POPUP_HEIGHT_LOGICAL,
+    MIN_POPUP_WIDTH_LOGICAL, PhysicalRect, PlatformError, ProcessMemorySnapshot, ResizeCommitEvent,
+    ResizeEdge, ResizeHit, StartupRegistrar, VisibilityState, WindowAnchor, WindowController,
+    clamp_drag_monitor_rect, clamp_manual_monitor_rect, clamp_resize_monitor_rect,
+    compute_clamped_monitor_rect, compute_resize_hit_test, format_startup_command,
+    is_allowed_external_url, startup_command_matches_exe,
 };
 use async_channel::{Receiver, Sender};
 use std::path::Path;
@@ -15,8 +17,8 @@ use windows::Win32::Foundation::{
     FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmGetWindowAttribute, DwmSetWindowAttribute,
+    DWM_CLOAKED_SHELL, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -50,26 +52,30 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    IVirtualDesktopManager, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, Shell_NotifyIconW, ShellExecuteW, VirtualDesktopManager,
+    DefSubclassProc, IVirtualDesktopManager, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
+    VirtualDesktopManager,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
-    GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GWL_STYLE, GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
-    HWND_NOTOPMOST,
-    HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LoadIconW,
-    LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SMTO_BLOCK,
-    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_NULL,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow,
+    IsWindowVisible, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CXVIRTUALSCREEN,
+    SM_CYSMICON, SM_CYVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONUP,
+    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
+    WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+    WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -903,7 +909,7 @@ impl Win32WindowController {
         }
         true
     }
-    unsafe fn apply_rect_with_dpi_reassert(hwnd: HWND, rect: PhysicalRect, target_dpi: u32) {
+    unsafe fn apply_rect_with_dpi_reassert(hwnd: HWND, rect: PhysicalRect, _target_dpi: u32) {
         unsafe {
             let old_dpi = GetDpiForWindow(hwnd);
             let _ = SetWindowPos(
@@ -915,9 +921,9 @@ impl Win32WindowController {
                 rect.height,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
-            // Moving across monitors with different DPIs fires WM_DPICHANGED synchronously,
-            // where GPUI applies Windows' suggested rect; enforce exact clamped rcWork bounds once more.
-            if old_dpi != 0 && old_dpi != target_dpi {
+            // Re-assert only if WM_DPICHANGED actually changed the window's DPI mid-move.
+            let post_dpi = GetDpiForWindow(hwnd);
+            if old_dpi != 0 && post_dpi != 0 && old_dpi != post_dpi {
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -1034,9 +1040,20 @@ impl WindowController for Win32WindowController {
             if !IsWindow(Some(hwnd)).as_bool() {
                 return None;
             }
+            let origin_mon = MonitorFromPoint(
+                POINT {
+                    x: origin_x,
+                    y: origin_y,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let initial_dpi = Self::monitor_work_and_dpi(origin_mon)
+                .map(|(_, d)| d)
+                .unwrap_or_else(|| GetDpiForWindow(hwnd).max(96));
+            let init_scale = (initial_dpi as f32 / 96.0).clamp(0.5, 4.0);
             let probe = POINT {
-                x: origin_x + (logical_size.width * 0.5).round() as i32,
-                y: origin_y + 16,
+                x: origin_x.saturating_add((logical_size.width * 0.5 * init_scale).round() as i32),
+                y: origin_y.saturating_add((16.0 * init_scale).round() as i32),
             };
             let hmon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
             let (work, dpi_x) = Self::monitor_work_and_dpi(hmon)?;
@@ -1059,7 +1076,7 @@ impl WindowController for Win32WindowController {
         raw_handle: isize,
         logical_size: LogicalSize,
         grab_frac_x: f32,
-        grab_offset_y: i32,
+        grab_offset_y_logical: f32,
     ) -> Option<PhysicalRect> {
         let hwnd = HWND(raw_handle as *mut _);
         unsafe {
@@ -1073,10 +1090,19 @@ impl WindowController for Win32WindowController {
             let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
             let (work, dpi_x) = Self::monitor_work_and_dpi(hmon)?;
             let scale = (dpi_x as f32 / 96.0).clamp(0.5, 4.0);
-            let work_w = (work.right - work.left).max(1);
-            let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
+            let work_w = work.right.saturating_sub(work.left).max(1);
+            let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
+                .max(1)
+                .min(work_w);
+            let lw = if logical_size.width.is_finite() && logical_size.width > 0.0 {
+                logical_size.width.max(MIN_POPUP_WIDTH_LOGICAL)
+            } else {
+                crate::DEFAULT_POPUP_WIDTH_LOGICAL
+            };
+            let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
+            let grab_y_px = (grab_offset_y_logical.max(0.0) * scale).round() as i32;
             let raw_x = pt.x - (grab_frac_x.clamp(0.0, 1.0) * w as f32).round() as i32;
-            let raw_y = pt.y - grab_offset_y;
+            let raw_y = pt.y - grab_y_px;
             let rect = clamp_drag_monitor_rect(
                 work.left,
                 work.top,
@@ -1163,6 +1189,11 @@ impl WindowController for Win32WindowController {
     fn configure_popup_chrome(&self, raw_handle: isize, exclude_from_capture: bool) {
         let hwnd = HWND(raw_handle as *mut _);
         unsafe {
+            // Enable native 8-direction resize loop without caption/taskbar styles.
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if (style & WS_THICKFRAME.0 as isize) == 0 {
+                let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME.0 as isize);
+            }
             let corner = DWMWCP_ROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1170,12 +1201,28 @@ impl WindowController for Win32WindowController {
                 std::ptr::from_ref(&corner).cast(),
                 std::mem::size_of_val(&corner) as u32,
             );
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                std::ptr::from_ref(&border_none).cast(),
+                std::mem::size_of_val(&border_none) as u32,
+            );
             let affinity = if exclude_from_capture {
                 WDA_EXCLUDEFROMCAPTURE
             } else {
                 WDA_NONE
             };
             let _ = SetWindowDisplayAffinity(hwnd, affinity);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
         }
     }
 
@@ -1471,5 +1518,232 @@ impl StartupRegistrar for WindowsStartupRegistrar {
             }
         }
         Ok(())
+    }
+}
+
+const POPUP_RESIZE_SUBCLASS_ID: usize = 0x5350_525A;
+
+struct PopupResizeState {
+    commit_tx: Sender<ResizeCommitEvent>,
+    in_size_move: Arc<AtomicBool>,
+    entry_rect: Option<RECT>,
+}
+
+/// Installs an 8-direction borderless resize subclass on the popup HWND.
+/// Call BEFORE `configure_popup_chrome` so `SWP_FRAMECHANGED` routes through `WM_NCCALCSIZE`.
+pub fn install_popup_resize_subclass(
+    raw_handle: isize,
+    commit_tx: Sender<ResizeCommitEvent>,
+    in_size_move: Arc<AtomicBool>,
+) -> bool {
+    let hwnd = HWND(raw_handle as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let state = Box::new(PopupResizeState {
+            commit_tx,
+            in_size_move,
+            entry_rect: None,
+        });
+        let raw_ptr = Box::into_raw(state);
+        if SetWindowSubclass(
+            hwnd,
+            Some(popup_resize_subclass_proc),
+            POPUP_RESIZE_SUBCLASS_ID,
+            raw_ptr as usize,
+        )
+        .as_bool()
+        {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            true
+        } else {
+            drop(Box::from_raw(raw_ptr));
+            false
+        }
+    }
+}
+
+fn wmsz_to_edge(wparam: WPARAM) -> Option<ResizeEdge> {
+    match wparam.0 as u32 {
+        WMSZ_LEFT => Some(ResizeEdge::Left),
+        WMSZ_RIGHT => Some(ResizeEdge::Right),
+        WMSZ_TOP => Some(ResizeEdge::Top),
+        WMSZ_BOTTOM => Some(ResizeEdge::Bottom),
+        WMSZ_TOPLEFT => Some(ResizeEdge::TopLeft),
+        WMSZ_TOPRIGHT => Some(ResizeEdge::TopRight),
+        WMSZ_BOTTOMLEFT => Some(ResizeEdge::BottomLeft),
+        WMSZ_BOTTOMRIGHT => Some(ResizeEdge::BottomRight),
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn popup_resize_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid_subclass: usize,
+    ref_data: usize,
+) -> LRESULT {
+    let state_ptr = ref_data as *mut PopupResizeState;
+    match msg {
+        // Keep the full window rect as client area so WS_THICKFRAME adds zero visible chrome or inset.
+        WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
+        WM_NCHITTEST => {
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                let scale = dpi as f32 / 96.0;
+                // Sign-extend 16-bit screen coords for negative virtual-screen monitors.
+                let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let hit = compute_resize_hit_test(
+                    PhysicalRect {
+                        x: r.left,
+                        y: r.top,
+                        width: r.right - r.left,
+                        height: r.bottom - r.top,
+                    },
+                    (cx, cy),
+                    scale,
+                );
+                let code = match hit {
+                    ResizeHit::Left => HTLEFT,
+                    ResizeHit::Right => HTRIGHT,
+                    ResizeHit::Top => HTTOP,
+                    ResizeHit::Bottom => HTBOTTOM,
+                    ResizeHit::TopLeft => HTTOPLEFT,
+                    ResizeHit::TopRight => HTTOPRIGHT,
+                    ResizeHit::BottomLeft => HTBOTTOMLEFT,
+                    ResizeHit::BottomRight => HTBOTTOMRIGHT,
+                    // Return HTCLIENT directly so GPUI's hide_title_bar hit-test cannot hijack top tabs/grip.
+                    ResizeHit::None => HTCLIENT,
+                };
+                if cx >= r.left && cx < r.right && cy >= r.top && cy < r.bottom {
+                    return LRESULT(code as isize);
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_GETMINMAXINFO if lparam.0 != 0 => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            let scale = dpi as f32 / 96.0;
+            let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+            let min_w = (MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32;
+            let min_h = (MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32;
+            info.ptMinTrackSize.x = min_w;
+            info.ptMinTrackSize.y = min_h;
+            let vscreen_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+            let vscreen_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+            if vscreen_w > 0 && vscreen_h > 0 {
+                info.ptMaxTrackSize.x = vscreen_w.max(min_w);
+                info.ptMaxTrackSize.y = vscreen_h.max(min_h);
+            }
+            res
+        }
+        WM_ENTERSIZEMOVE => {
+            if !state_ptr.is_null() {
+                let mut entry = RECT::default();
+                let got = unsafe { GetWindowRect(hwnd, &mut entry) }.is_ok();
+                unsafe {
+                    (*state_ptr).in_size_move.store(true, Ordering::Release);
+                    (*state_ptr).entry_rect = got.then_some(entry);
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+        }
+        WM_SIZING if lparam.0 != 0 => {
+            if let Some(edge) = wmsz_to_edge(wparam) {
+                let r = unsafe { &mut *(lparam.0 as *mut RECT) };
+                let probe = POINT {
+                    x: r.left.saturating_add(r.right.saturating_sub(r.left) / 2),
+                    y: r.top.saturating_add(r.bottom.saturating_sub(r.top) / 2),
+                };
+                let hmon = unsafe { MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST) };
+                if let Some((work, dpi_x)) =
+                    unsafe { Win32WindowController::monitor_work_and_dpi(hmon) }
+                {
+                    let clamped = clamp_resize_monitor_rect(
+                        work.left,
+                        work.top,
+                        work.right,
+                        work.bottom,
+                        dpi_x as f32 / 96.0,
+                        PhysicalRect {
+                            x: r.left,
+                            y: r.top,
+                            width: r.right.saturating_sub(r.left),
+                            height: r.bottom.saturating_sub(r.top),
+                        },
+                        edge,
+                    );
+                    r.left = clamped.x;
+                    r.top = clamped.y;
+                    r.right = clamped.x.saturating_add(clamped.width);
+                    r.bottom = clamped.y.saturating_add(clamped.height);
+                }
+            }
+            LRESULT(1)
+        }
+        WM_EXITSIZEMOVE => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if !state_ptr.is_null() {
+                let entry_rect = unsafe { (*state_ptr).entry_rect.take() };
+                unsafe { (*state_ptr).in_size_move.store(false, Ordering::Release) };
+                let mut r = RECT::default();
+                if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
+                    let unchanged = entry_rect.is_some_and(|e| {
+                        e.left == r.left
+                            && e.top == r.top
+                            && e.right == r.right
+                            && e.bottom == r.bottom
+                    });
+                    if !unchanged {
+                        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+                        let scale = dpi as f32 / 96.0;
+                        let width_px = r.right.saturating_sub(r.left).max(1);
+                        let height_px = r.bottom.saturating_sub(r.top).max(1);
+                        let logical_size = LogicalSize {
+                            width: (width_px as f32 / scale).max(MIN_POPUP_WIDTH_LOGICAL),
+                            height: (height_px as f32 / scale).max(MIN_POPUP_HEIGHT_LOGICAL),
+                        };
+                        let evt = ResizeCommitEvent {
+                            rect: PhysicalRect {
+                                x: r.left,
+                                y: r.top,
+                                width: width_px,
+                                height: height_px,
+                            },
+                            logical_size,
+                            dpi,
+                        };
+                        let _ = unsafe { (*state_ptr).commit_tx.try_send(evt) };
+                    }
+                }
+            }
+            res
+        }
+        WM_NCDESTROY => {
+            let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            if !state_ptr.is_null() {
+                unsafe {
+                    (*state_ptr).in_size_move.store(false, Ordering::Release);
+                    let _ = RemoveWindowSubclass(hwnd, Some(popup_resize_subclass_proc), uid_subclass);
+                    drop(Box::from_raw(state_ptr));
+                }
+            }
+            res
+        }
+        _ => unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) },
     }
 }

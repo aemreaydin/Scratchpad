@@ -307,3 +307,93 @@ fn hard_kill_100_iterations_zero_data_loss() {
         }
     }
 }
+
+#[test]
+#[ignore]
+fn __migration_crash_worker() {
+    let dir = PathBuf::from(std::env::var("SP_MIGRATE_DIR").expect("SP_MIGRATE_DIR missing"));
+    let _ = scratchpad_storage::WorkspaceStorage::open(&dir);
+}
+
+#[test]
+fn hard_kill_during_legacy_migration_never_loses_data() {
+    use scratchpad_storage::{StorageBackend, WorkspaceStorage};
+
+    let exe = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let payload_a = "# Alpha Project\n- [x] keep every byte\n- café 日本語 🚀";
+    let payload_b = "beta uncheckpointed wal payload";
+
+    for i in 0..12usize {
+        let dir = root.path().join(format!("mig_{i}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut s1 = DurableDocStore::open_with_config(
+                &dir,
+                "slot-1",
+                StoreConfig {
+                    acquire_instance_lock: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s1.commit(payload_a).unwrap();
+            s1.checkpoint().unwrap();
+
+            let mut s2 = DurableDocStore::open_with_config(
+                &dir,
+                "slot-2",
+                StoreConfig {
+                    acquire_instance_lock: false,
+                    checkpoint_every_n_commits: 99,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            s2.commit(payload_b).unwrap();
+
+            for n in 3..=5 {
+                let mut e = DurableDocStore::open_with_config(
+                    &dir,
+                    format!("slot-{n}"),
+                    StoreConfig {
+                        acquire_instance_lock: false,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                e.commit("").unwrap();
+                e.checkpoint().unwrap();
+            }
+        }
+
+        let mut child = Command::new(&exe)
+            .args(["--ignored", "--exact", "__migration_crash_worker", "--nocapture"])
+            .env("SP_MIGRATE_DIR", &dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn migration worker");
+
+        spin_wait_us((i as u64) * 350 + 50);
+        let raw_handle = HANDLE(child.as_raw_handle());
+        unsafe {
+            let _ = TerminateProcess(raw_handle, 0xDEAD);
+            let _ = WaitForSingleObject(raw_handle, INFINITE);
+        }
+        let _ = child.wait();
+
+        let ws = WorkspaceStorage::open(&dir)
+            .unwrap_or_else(|e| panic!("iter {i} reopen after migration kill failed: {e}"));
+        let tabs = ws.load_tabs();
+        assert_eq!(tabs.len(), 2, "iter {i}: expected 2 surviving tabs");
+        assert_eq!(tabs[0].1, payload_a, "iter {i}: payload_a lost");
+        assert_eq!(tabs[1].1, payload_b, "iter {i}: payload_b lost");
+        for n in 1..=5 {
+            assert!(
+                !dir.join(format!("slot-{n}.md")).exists(),
+                "iter {i}: leftover slot-{n}.md"
+            );
+        }
+    }
+}

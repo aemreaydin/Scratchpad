@@ -409,14 +409,14 @@ fn startup_command_quoting_and_sandboxed_registry_roundtrip() {
 
     let subkey = format!(r"Software\ScratchpadTest_{}\Run", std::process::id());
     let reg = WindowsStartupRegistrar::new(&subkey, "ScratchpadUnit");
-    assert_eq!(reg.is_enabled(spaced).unwrap(), false);
+    assert!(!reg.is_enabled(spaced).unwrap());
 
     reg.set_enabled(true, spaced).unwrap();
-    assert_eq!(reg.is_enabled(spaced).unwrap(), true);
-    assert_eq!(reg.is_enabled(moved).unwrap(), false);
+    assert!(reg.is_enabled(spaced).unwrap());
+    assert!(!reg.is_enabled(moved).unwrap());
 
     reg.set_enabled(false, spaced).unwrap();
-    assert_eq!(reg.is_enabled(spaced).unwrap(), false);
+    assert!(!reg.is_enabled(spaced).unwrap());
     // Disabling twice is idempotent
     reg.set_enabled(false, spaced).unwrap();
 
@@ -425,5 +425,359 @@ fn startup_command_quoting_and_sandboxed_registry_roundtrip() {
     let root_u16: Vec<u16> = root_key.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, windows::core::PCWSTR(root_u16.as_ptr()));
+    }
+}
+
+#[test]
+fn popup_resize_hit_test_covers_all_8_directions_and_interior() {
+    use scratchpad_platform::{PhysicalRect, ResizeHit, compute_resize_hit_test};
+
+    // Negative virtual-screen origin (monitor left of primary) at 150% DPI.
+    let rect = PhysicalRect {
+        x: -1600,
+        y: -200,
+        width: 900,
+        height: 600,
+    };
+    let s = 1.5;
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1600, -200), s),
+        ResizeHit::TopLeft
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-701, -200), s),
+        ResizeHit::TopRight
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1600, 399), s),
+        ResizeHit::BottomLeft
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-701, 399), s),
+        ResizeHit::BottomRight
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1598, 100), s),
+        ResizeHit::Left
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-703, 100), s),
+        ResizeHit::Right
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1150, -198), s),
+        ResizeHit::Top
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1150, 397), s),
+        ResizeHit::Bottom
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1150, 100), s),
+        ResizeHit::None
+    );
+    assert_eq!(
+        compute_resize_hit_test(rect, (-1601, 100), s),
+        ResizeHit::None
+    );
+}
+
+#[test]
+fn proptest_resize_drag_manual_and_anchor_clamping_invariants() {
+    use proptest::prelude::*;
+    use scratchpad_platform::{
+        MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL, PhysicalRect, ResizeEdge,
+        clamp_resize_monitor_rect,
+    };
+
+    let edges = [
+        ResizeEdge::Left,
+        ResizeEdge::Right,
+        ResizeEdge::Top,
+        ResizeEdge::Bottom,
+        ResizeEdge::TopLeft,
+        ResizeEdge::TopRight,
+        ResizeEdge::BottomLeft,
+        ResizeEdge::BottomRight,
+    ];
+    let anchors = [
+        WindowAnchor::BottomLeft,
+        WindowAnchor::BottomRight,
+        WindowAnchor::TopLeft,
+        WindowAnchor::TopRight,
+        WindowAnchor::Center,
+    ];
+
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 512,
+        ..Default::default()
+    });
+    let strat = (
+        -7680i32..=7680i32,
+        -4320i32..=4320i32,
+        240i32..=5120i32,
+        180i32..=2880i32,
+        prop_oneof![Just(0.75f32), Just(1.0), Just(1.25), Just(1.5), Just(2.0), Just(2.5), Just(3.0)],
+        100.0f32..=6000.0f32,
+        100.0f32..=4000.0f32,
+        -9000i32..=9000i32,
+        -6000i32..=6000i32,
+        0usize..8usize,
+        0usize..5usize,
+    );
+
+    runner
+        .run(
+            &strat,
+            |(wl, wt, ww, wh, scale, lw, lh, ox, oy, edge_idx, anchor_idx)| {
+                let wr = wl + ww;
+                let wb = wt + wh;
+                let sz = LogicalSize {
+                    width: lw,
+                    height: lh,
+                };
+
+                let anchored = compute_clamped_monitor_rect(wl, wt, wr, wb, scale, sz, anchors[anchor_idx]);
+                prop_assert!(anchored.width >= 1 && anchored.height >= 1);
+                prop_assert!(anchored.x >= wl && anchored.x + anchored.width <= wr);
+                prop_assert!(anchored.y >= wt && anchored.y + anchored.height <= wb);
+
+                let manual = clamp_manual_monitor_rect(wl, wt, wr, wb, scale, sz, (ox, oy));
+                prop_assert!(manual.width >= 1 && manual.height >= 1);
+                prop_assert!(manual.x >= wl && manual.x + manual.width <= wr);
+                prop_assert!(manual.y >= wt && manual.y + manual.height <= wb);
+
+                let drag = clamp_drag_monitor_rect(wl, wt, wr, wb, scale, sz, (ox, oy));
+                let bar_h = ((DRAG_BAR_HEIGHT_LOGICAL * scale).round() as i32).clamp(1, wh);
+                prop_assert!(drag.y >= wt && drag.y + bar_h <= wb);
+                prop_assert!(drag.x < wr && drag.x + drag.width > wl);
+
+                let cand = PhysicalRect {
+                    x: ox,
+                    y: oy,
+                    width: (lw * scale).round() as i32,
+                    height: (lh * scale).round() as i32,
+                };
+                let resized =
+                    clamp_resize_monitor_rect(wl, wt, wr, wb, scale, cand, edges[edge_idx]);
+                let expected_min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32).min(ww);
+                let expected_min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32).min(wh);
+                prop_assert!(resized.width >= expected_min_w && resized.width <= ww);
+                prop_assert!(resized.height >= expected_min_h && resized.height <= wh);
+                prop_assert!(resized.x >= wl && resized.x + resized.width <= wr);
+                prop_assert!(resized.y >= wt && resized.y + resized.height <= wb);
+                Ok(())
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn large_monitor_resize_is_not_artificially_capped_at_1600x1200() {
+    use scratchpad_platform::{PhysicalRect, ResizeEdge, clamp_resize_monitor_rect};
+
+    let work_w = 3840;
+    let work_h = 2112;
+    let r = clamp_resize_monitor_rect(
+        0,
+        0,
+        work_w,
+        work_h,
+        1.0,
+        PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2112,
+        },
+        ResizeEdge::BottomRight,
+    );
+    assert_eq!(r.width, 3840);
+    assert_eq!(r.height, 2112);
+
+    let manual = clamp_manual_monitor_rect(
+        0,
+        0,
+        work_w,
+        work_h,
+        1.0,
+        LogicalSize {
+            width: 3400.0,
+            height: 1900.0,
+        },
+        (100, 100),
+    );
+    assert_eq!(manual.width, 3400);
+    assert_eq!(manual.height, 1900);
+}
+
+#[test]
+fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit() {
+    use scratchpad_platform::windows_adapter::install_popup_resize_subclass;
+    use scratchpad_platform::{MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetWindowLongPtrW, GetWindowRect, HTBOTTOM,
+        HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO,
+        NCCALCSIZE_PARAMS, SendMessageW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+        WM_NCCALCSIZE, WM_NCHITTEST, WS_CAPTION, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    };
+
+    unsafe extern "system" fn test_wnd_proc(
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    init_process_windows();
+    unsafe {
+        let hinst = GetModuleHandleW(None).unwrap();
+        let cls = w!("Scratchpad.Test.ResizePopup");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(test_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            cls,
+            w!("TestResizePopup"),
+            WS_POPUP,
+            100,
+            100,
+            600,
+            440,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .unwrap();
+
+        let (tx, rx) = async_channel::bounded(4);
+        let in_sm = Arc::new(AtomicBool::new(false));
+        // Install subclass BEFORE configure_popup_chrome so SWP_FRAMECHANGED routes through WM_NCCALCSIZE.
+        assert!(install_popup_resize_subclass(hwnd.0 as isize, tx, in_sm.clone()));
+
+        let ctrl = Win32WindowController;
+        ctrl.configure_popup_chrome(hwnd.0 as isize, false);
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        assert_ne!(style & WS_THICKFRAME.0, 0, "WS_THICKFRAME must be set");
+        assert_eq!(style & WS_CAPTION.0, 0, "WS_CAPTION must stay absent");
+        assert_ne!(
+            ex_style & WS_EX_TOOLWINDOW.0,
+            0,
+            "WS_EX_TOOLWINDOW must stay set (no taskbar button)"
+        );
+
+        // WM_NCCALCSIZE(TRUE) must preserve the entire window rect (zero chrome/inset).
+        let mut wr = RECT::default();
+        GetWindowRect(hwnd, &mut wr).unwrap();
+        let mut ncc = NCCALCSIZE_PARAMS {
+            rgrc: [wr, wr, wr],
+            ..Default::default()
+        };
+        let nc_res = SendMessageW(
+            hwnd,
+            WM_NCCALCSIZE,
+            Some(WPARAM(1)),
+            Some(LPARAM((&mut ncc as *mut NCCALCSIZE_PARAMS) as isize)),
+        );
+        assert_eq!(nc_res.0, 0);
+        assert_eq!(ncc.rgrc[0].left, wr.left);
+        assert_eq!(ncc.rgrc[0].top, wr.top);
+        assert_eq!(ncc.rgrc[0].right, wr.right);
+        assert_eq!(ncc.rgrc[0].bottom, wr.bottom);
+
+        let mut cr = RECT::default();
+        GetClientRect(hwnd, &mut cr).unwrap();
+        assert_eq!(cr.right - cr.left, wr.right - wr.left);
+        assert_eq!(cr.bottom - cr.top, wr.bottom - wr.top);
+
+        let pack = |x: i32, y: i32| LPARAM(((y as u16 as usize) << 16 | (x as u16 as usize)) as isize);
+        let mid_x = (wr.left + wr.right) / 2;
+        let mid_y = (wr.top + wr.bottom) / 2;
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left, wr.top))).0 as u32,
+            HTTOPLEFT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 1, wr.top))).0 as u32,
+            HTTOPRIGHT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left, wr.bottom - 1))).0 as u32,
+            HTBOTTOMLEFT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 1, wr.bottom - 1))).0 as u32,
+            HTBOTTOMRIGHT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.left + 1, mid_y))).0 as u32,
+            HTLEFT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(wr.right - 2, mid_y))).0 as u32,
+            HTRIGHT
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(mid_x, wr.top + 1))).0 as u32,
+            HTTOP
+        );
+        assert_eq!(
+            SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(mid_x, wr.bottom - 2))).0 as u32,
+            HTBOTTOM
+        );
+
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let scale = dpi as f32 / 96.0;
+        let mut mmi = MINMAXINFO::default();
+        let _ = SendMessageW(
+            hwnd,
+            WM_GETMINMAXINFO,
+            Some(WPARAM(0)),
+            Some(LPARAM((&mut mmi as *mut MINMAXINFO) as isize)),
+        );
+        assert_eq!(mmi.ptMinTrackSize.x, (MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32);
+        assert_eq!(mmi.ptMinTrackSize.y, (MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32);
+        assert!(mmi.ptMaxTrackSize.x >= mmi.ptMinTrackSize.x);
+        assert!(mmi.ptMaxTrackSize.y >= mmi.ptMinTrackSize.y);
+
+        let _ = SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+        assert!(in_sm.load(std::sync::atomic::Ordering::Acquire));
+        // Unchanged rect (e.g. click-without-drag or Esc cancel) must NOT emit ResizeCommitEvent.
+        let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+        assert!(!in_sm.load(std::sync::atomic::Ordering::Acquire));
+        assert!(rx.try_recv().is_err());
+
+        // Real size/pos change between enter and exit MUST emit ResizeCommitEvent.
+        let _ = SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            None,
+            wr.left,
+            wr.top,
+            wr.right - wr.left + 40,
+            wr.bottom - wr.top + 20,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+        );
+        let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+        let evt = rx.try_recv().expect("WM_EXITSIZEMOVE must emit ResizeCommitEvent");
+        assert_eq!(evt.rect.width, wr.right - wr.left + 40);
+        assert_eq!(evt.rect.height, wr.bottom - wr.top + 20);
+
+        let _ = DestroyWindow(hwnd);
     }
 }

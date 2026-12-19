@@ -31,6 +31,9 @@ pub enum StorageError {
         source: io::Error,
     },
 
+    #[error("invalid storage data: {detail}")]
+    InvalidData { detail: String },
+
     #[error("i/o error during {op}: {source}")]
     Io {
         op: &'static str,

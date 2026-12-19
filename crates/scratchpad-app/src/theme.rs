@@ -107,7 +107,7 @@ impl Theme {
             find_active_text: rgb(0x111114),
             link_color: rgb(0x1d4ed8),
             quote_bar: rgb(0x7e7e8f),
-            hr_color: rgb(0xdcdcE4),
+            hr_color: rgb(0xdcdce4),
             dot_empty: rgb(0x7a7a8a),
             dot_filled: rgb(0x52525e),
             caret: rgb(0x1d4ed8),
@@ -178,10 +178,12 @@ impl Theme {
         }
     }
 
+    #[cfg(test)]
     pub fn body_contrast(self) -> f32 {
         contrast_ratio(self.text_primary, self.bg)
     }
 
+    #[cfg(test)]
     pub fn muted_contrast(self) -> f32 {
         contrast_ratio(self.text_muted, self.bg)
     }
@@ -201,6 +203,7 @@ pub fn as_hsla(c: Rgba) -> Hsla {
     c.into()
 }
 
+#[cfg(test)]
 pub fn relative_luminance(c: Rgba) -> f32 {
     fn channel(v: f32) -> f32 {
         let v = v.clamp(0.0, 1.0);
@@ -213,6 +216,7 @@ pub fn relative_luminance(c: Rgba) -> f32 {
     0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
 }
 
+#[cfg(test)]
 pub fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
     let l1 = relative_luminance(fg);
     let l2 = relative_luminance(bg);

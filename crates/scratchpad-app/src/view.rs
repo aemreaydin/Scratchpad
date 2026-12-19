@@ -4,16 +4,17 @@ use async_channel::Sender;
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, KeyBinding,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, SharedString, UTF16Selection, Window, accesskit, actions, div, prelude::*, px,
+    ScrollEvent, ScrollHandle, SharedString, UTF16Selection, Window, accesskit, actions, div,
+    prelude::*, px,
 };
 use parking_lot::Mutex;
-use scratchpad_core::{
-    BlockKind, InlineMarks, LineAffinity, MatchSpan, SLOT_COUNT, WorkspaceState,
+use scratchpad_core::{BlockKind, InlineMarks, LineAffinity, MatchSpan, TabId, WorkspaceState};
+use scratchpad_platform::{
+    APP_BAR_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, DRAG_GRIP_WIDTH_LOGICAL, EDITOR_PAD_BOTTOM_LOGICAL,
+    EDITOR_PAD_TOP_LOGICAL, LogicalSize, MICRO_FOOTER_HEIGHT_LOGICAL,
+    NEW_TAB_BUTTON_WIDTH_LOGICAL, WindowController,
 };
-use scratchpad_platform::WindowController;
-use scratchpad_storage::{
-    AppMetadata, AppSettings, SavedWindowPos, StorageBackend, ThemeId, WindowCorner,
-};
+use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, ThemeId, WindowCorner};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
@@ -74,20 +75,29 @@ actions!(
         PasteRaw,
         CopyAllMarkdown,
         CopyAllPlain,
-        ClearSlot,
+        ClearTab,
         OpenFind,
         OpenLinkPill,
         OpenSettings,
         EscapeAction,
         DismissWindow,
         TogglePin,
-        Slot1,
-        Slot2,
-        Slot3,
-        Slot4,
-        Slot5,
-        NextSlot,
-        PrevSlot,
+        NewTab,
+        CloseTab,
+        RenameTab,
+        MoveTabLeft,
+        MoveTabRight,
+        Tab1,
+        Tab2,
+        Tab3,
+        Tab4,
+        Tab5,
+        Tab6,
+        Tab7,
+        Tab8,
+        Tab9,
+        NextTab,
+        PrevTab,
         QuitApp,
     ]
 );
@@ -148,7 +158,7 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-v", PasteRaw, Some("Scratchpad")),
         KeyBinding::new("ctrl-shift-c", CopyAllMarkdown, Some("Scratchpad")),
         KeyBinding::new("ctrl-alt-c", CopyAllPlain, Some("Scratchpad")),
-        KeyBinding::new("ctrl-shift-delete", ClearSlot, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-delete", ClearTab, Some("Scratchpad")),
         KeyBinding::new("ctrl-f", OpenFind, Some("Scratchpad")),
         KeyBinding::new("ctrl-k", OpenLinkPill, Some("Scratchpad")),
         KeyBinding::new("ctrl-,", OpenSettings, Some("Scratchpad")),
@@ -156,13 +166,31 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("ctrl-w", DismissWindow, Some("Scratchpad")),
         KeyBinding::new("alt-f4", DismissWindow, Some("Scratchpad")),
         KeyBinding::new("ctrl-shift-p", TogglePin, Some("Scratchpad")),
-        KeyBinding::new("ctrl-1", Slot1, Some("Scratchpad")),
-        KeyBinding::new("ctrl-2", Slot2, Some("Scratchpad")),
-        KeyBinding::new("ctrl-3", Slot3, Some("Scratchpad")),
-        KeyBinding::new("ctrl-4", Slot4, Some("Scratchpad")),
-        KeyBinding::new("ctrl-5", Slot5, Some("Scratchpad")),
-        KeyBinding::new("ctrl-tab", NextSlot, Some("Scratchpad")),
-        KeyBinding::new("ctrl-shift-tab", PrevSlot, Some("Scratchpad")),
+        KeyBinding::new("ctrl-t", NewTab, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-w", CloseTab, Some("Scratchpad")),
+        KeyBinding::new("f2", RenameTab, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-pageup", MoveTabLeft, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-pagedown", MoveTabRight, Some("Scratchpad")),
+        KeyBinding::new("ctrl-1", Tab1, Some("Scratchpad")),
+        KeyBinding::new("ctrl-2", Tab2, Some("Scratchpad")),
+        KeyBinding::new("ctrl-3", Tab3, Some("Scratchpad")),
+        KeyBinding::new("ctrl-4", Tab4, Some("Scratchpad")),
+        KeyBinding::new("ctrl-5", Tab5, Some("Scratchpad")),
+        KeyBinding::new("ctrl-6", Tab6, Some("Scratchpad")),
+        KeyBinding::new("ctrl-7", Tab7, Some("Scratchpad")),
+        KeyBinding::new("ctrl-8", Tab8, Some("Scratchpad")),
+        KeyBinding::new("ctrl-9", Tab9, Some("Scratchpad")),
+        KeyBinding::new("alt-1", Tab1, Some("Scratchpad")),
+        KeyBinding::new("alt-2", Tab2, Some("Scratchpad")),
+        KeyBinding::new("alt-3", Tab3, Some("Scratchpad")),
+        KeyBinding::new("alt-4", Tab4, Some("Scratchpad")),
+        KeyBinding::new("alt-5", Tab5, Some("Scratchpad")),
+        KeyBinding::new("alt-6", Tab6, Some("Scratchpad")),
+        KeyBinding::new("alt-7", Tab7, Some("Scratchpad")),
+        KeyBinding::new("alt-8", Tab8, Some("Scratchpad")),
+        KeyBinding::new("alt-9", Tab9, Some("Scratchpad")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Scratchpad")),
         KeyBinding::new("ctrl-shift-q", QuitApp, Some("Scratchpad")),
     ]);
 }
@@ -172,11 +200,15 @@ pub enum PopoverMode {
     None,
     Find,
     Link,
+    RenameTab,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum PositionCommand {
-    DragMove { grab_frac_x: f32, grab_offset_y: i32 },
+    DragMove {
+        grab_frac_x: f32,
+        grab_offset_y_logical: f32,
+    },
     DragEnd,
     ApplyCorner(WindowCorner),
 }
@@ -186,12 +218,14 @@ pub struct SharedAppState {
     pub controller: Arc<dyn WindowController>,
     pub raw_hwnd: AtomicIsize,
     pub prev_foreground: AtomicIsize,
-    pub active_slot: AtomicUsize,
+    pub active_tab_id: Mutex<String>,
     pub pinned: Mutex<bool>,
+    pub window_size: Mutex<LogicalSize>,
     pub manual_window_pos: Mutex<Option<SavedWindowPos>>,
     pub settings: Mutex<AppSettings>,
     pub settings_open: AtomicBool,
     pub is_dragging: AtomicBool,
+    pub in_size_move: Mutex<Arc<AtomicBool>>,
     pub pending_pos_cmd: Mutex<Option<PositionCommand>>,
     pub pos_wake_tx: Sender<()>,
     pub open_settings_tx: Sender<()>,
@@ -201,8 +235,25 @@ pub struct SharedAppState {
     pub last_render_qpc: AtomicI64,
 }
 
+impl SharedAppState {
+    pub fn snapshot_metadata(&self) -> AppMetadata {
+        let size = *self.window_size.lock();
+        AppMetadata {
+            active_slot: None,
+            active_tab_id: Some(self.active_tab_id.lock().clone()),
+            pinned: *self.pinned.lock(),
+            window_width: size.width,
+            window_height: size.height,
+            manual_window_pos: *self.manual_window_pos.lock(),
+            settings: self.settings.lock().clone().sanitized(),
+        }
+        .sanitized()
+    }
+}
+
 pub struct ScratchpadView {
     pub focus_handle: FocusHandle,
+    pub tab_strip_scroll: ScrollHandle,
     pub workspace: WorkspaceState,
     pub shared: Arc<SharedAppState>,
     pub metadata: AppMetadata,
@@ -210,7 +261,7 @@ pub struct ScratchpadView {
     pub high_contrast: bool,
     pub last_layout: EditorLayoutSnapshot,
     pub is_selecting: bool,
-    pub drag_grab: Option<(f32, i32)>,
+    pub drag_grab: Option<(f32, f32)>,
     pub pending_scroll_to_caret: bool,
     pub scroll_y: f32,
     pub popover: PopoverMode,
@@ -227,33 +278,29 @@ impl ScratchpadView {
         shared: Arc<SharedAppState>,
         theme: Theme,
         high_contrast: bool,
-        hotkey_hint: String,
+        hotkey_error: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let slots: Vec<String> = {
+        let (tabs, active_id) = {
             let store = shared.storage.lock();
-            (0..SLOT_COUNT)
-                .map(|i| store.load_slot(i).to_owned())
-                .collect()
+            let loaded = store
+                .load_tabs()
+                .into_iter()
+                .map(|(rec, md)| (TabId(rec.id), rec.title, md))
+                .collect();
+            let active = TabId(store.active_tab_id().to_owned());
+            (loaded, active)
         };
-        let meta = AppMetadata {
-            active_slot: shared.active_slot.load(Ordering::Acquire).min(SLOT_COUNT - 1),
-            pinned: *shared.pinned.lock(),
-            window_width: 580.0,
-            window_height: 440.0,
-            manual_window_pos: *shared.manual_window_pos.lock(),
-            settings: shared.settings.lock().clone().sanitized(),
-        };
+        let workspace = WorkspaceState::from_tabs(tabs, Some(&active_id));
+        *shared.active_tab_id.lock() = workspace.active_tab_id().as_str().to_owned();
+        let meta = shared.snapshot_metadata();
 
-        let initial_status = if hotkey_hint.starts_with("Hotkey conflict:") {
-            Some((hotkey_hint, Instant::now()))
-        } else {
-            None
-        };
+        let initial_status = hotkey_error.map(|msg| (msg, Instant::now()));
 
         Self {
             focus_handle: cx.focus_handle(),
-            workspace: WorkspaceState::from_markdown_slots(&slots, meta.active_slot),
+            tab_strip_scroll: ScrollHandle::new(),
+            workspace,
             shared,
             pinned: meta.pinned,
             metadata: meta,
@@ -273,14 +320,31 @@ impl ScratchpadView {
         }
     }
 
-    pub fn apply_settings(&mut self, settings: AppSettings, os_high_contrast: bool, cx: &mut Context<Self>) {
+    pub fn apply_settings(
+        &mut self,
+        settings: AppSettings,
+        os_high_contrast: bool,
+        cx: &mut Context<Self>,
+    ) {
         let clean = settings.sanitized();
         self.high_contrast = os_high_contrast;
         self.theme = Theme::effective(clean.theme_id, os_high_contrast);
         self.metadata.settings = clean;
         self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
+        let sz = *self.shared.window_size.lock();
+        self.metadata.window_width = sz.width;
+        self.metadata.window_height = sz.height;
         self.workspace.active_mut().clear_preferred_x();
         cx.notify();
+    }
+
+    pub fn sync_window_geometry(&mut self, size: LogicalSize, pos: Option<SavedWindowPos>) {
+        self.metadata.window_width = size.width;
+        self.metadata.window_height = size.height;
+        self.metadata.manual_window_pos = pos;
+        if pos.is_some() {
+            self.metadata.settings.window_corner = WindowCorner::Free;
+        }
     }
 
     pub fn has_open_popover(&self) -> bool {
@@ -307,21 +371,48 @@ impl ScratchpadView {
     }
 
     pub fn flush_sync_all(&mut self) {
-        let exported = self.workspace.export_all_markdown();
-        self.metadata.active_slot = self.workspace.active_slot_index();
-        self.metadata.pinned = self.pinned;
-        self.metadata.settings = self.shared.settings.lock().clone().sanitized();
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let exported: Vec<(String, String)> = self
+            .workspace
+            .export_all_tabs()
+            .into_iter()
+            .map(|(id, md)| (id.0, md))
+            .collect();
+        let active_id = self.workspace.active_tab_id().as_str().to_owned();
+        *self.shared.active_tab_id.lock() = active_id.clone();
+        *self.shared.pinned.lock() = self.pinned;
+        self.metadata = self.shared.snapshot_metadata();
         let meta = self.metadata.clone();
         let mut store = self.shared.storage.lock();
-        let _ = store.flush_all_urgent(&exported);
-        let _ = store.save_metadata(&meta);
-        self.workspace.clear_all_dirty();
+        if let Ok(flushed_ids) = store.flush_all_urgent(&exported, &active_id, Some(&meta)) {
+            for idx in 0..self.workspace.tab_count() {
+                if let Some(tab) = self.workspace.tab_mut(idx)
+                    && flushed_ids.iter().any(|id| id == tab.id.as_str())
+                {
+                    tab.doc.clear_dirty();
+                }
+            }
+        }
+    }
+
+    fn persist_metadata_bg(&mut self, cx: &mut Context<Self>) {
+        *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
+        *self.shared.pinned.lock() = self.pinned;
+        self.metadata = self.shared.snapshot_metadata();
+        let meta = self.metadata.clone();
+        let storage = self.shared.storage.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut guard = storage.lock();
+                let _ = guard.save_metadata(&meta);
+            })
+            .detach();
     }
 
     fn schedule_debounced_save(&mut self, cx: &mut Context<Self>) {
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let save_gen = self.pending_save_generation;
-        let slot_idx = self.workspace.active_slot_index();
+        let tab_id = self.workspace.active_tab_id().as_str().to_owned();
         let snapshot = self.workspace.active().to_markdown();
         let storage = self.shared.storage.clone();
 
@@ -341,12 +432,12 @@ impl ScratchpadView {
                 .background_executor()
                 .spawn(async move {
                     let mut guard = storage_bg.lock();
-                    guard.commit_slot(slot_idx, &snapshot)
+                    guard.commit_tab(&tab_id, &snapshot)
                 })
                 .await;
             if let Err(err) = res {
                 let _ = this.update(cx, |view, cx| {
-                    view.set_status(format!("Save warning: {err}"), cx);
+                    view.set_status(format!("Couldn't save: {err}"), cx);
                 });
             }
         })
@@ -386,15 +477,14 @@ impl ScratchpadView {
     }
 
     fn dismiss_self(&mut self, cx: &mut Context<Self>) {
-        // Persist active edits before hiding and trimming working set.
-        let slot_idx = self.workspace.active_slot_index();
+        let tab_id = self.workspace.active_tab_id().as_str().to_owned();
         let md = self.workspace.active().to_markdown();
         let storage = self.shared.storage.clone();
         let shared = self.shared.clone();
         cx.background_executor()
             .spawn(async move {
                 let mut guard = storage.lock();
-                let _ = guard.commit_slot(slot_idx, &md);
+                let _ = guard.commit_tab(&tab_id, &md);
             })
             .detach();
 
@@ -410,33 +500,144 @@ impl ScratchpadView {
         }
     }
 
-    fn switch_to_slot(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
-        // Flush departing slot asynchronously
-        let old_idx = self.workspace.active_slot_index();
+    fn switch_to_tab(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
+        if idx >= self.workspace.tab_count() {
+            return;
+        }
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let old_id = self.workspace.active_tab_id().as_str().to_owned();
         let old_md = self.workspace.active().to_markdown();
-        if self.workspace.switch_slot(idx) {
+        if self.workspace.switch_tab(idx) {
             self.scroll_y = 0.0;
             self.popover = PopoverMode::None;
+            self.popover_input.clear();
             self.find_matches.clear();
+            let new_id = self.workspace.active_tab_id().as_str().to_owned();
             let storage = self.shared.storage.clone();
-            let new_idx = self.workspace.active_slot_index();
-            self.shared.active_slot.store(new_idx, Ordering::Release);
-            self.metadata.active_slot = new_idx;
-            self.metadata.pinned = self.pinned;
-            self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
-            self.metadata.settings = self.shared.settings.lock().clone().sanitized();
+            *self.shared.active_tab_id.lock() = new_id.clone();
+            self.metadata = self.shared.snapshot_metadata();
             let meta = self.metadata.clone();
             cx.background_executor()
                 .spawn(async move {
                     let mut guard = storage.lock();
-                    let _ = guard.commit_slot(old_idx, &old_md);
+                    let _ = guard.commit_tab(&old_id, &old_md);
+                    let _ = guard.set_active_tab(&new_id);
                     let _ = guard.save_metadata(&meta);
                 })
                 .detach();
-            self.set_status(self.workspace.slot_tab_title(new_idx), cx);
+            self.tab_strip_scroll.scroll_to_item(idx);
+            self.set_status(self.workspace.tab_title(idx), cx);
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
+    }
+
+    fn create_new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let old_id = self.workspace.active_tab_id().as_str().to_owned();
+        let old_md = self.workspace.active().to_markdown();
+        let rec = {
+            let mut store = self.shared.storage.lock();
+            let _ = store.commit_tab(&old_id, &old_md);
+            store.create_tab(None, "", true)
+        };
+        match rec {
+            Ok(new_rec) => {
+                if let Some(new_idx) = self
+                    .workspace
+                    .create_tab(TabId(new_rec.id), new_rec.title, "", true)
+                {
+                    self.scroll_y = 0.0;
+                    self.popover = PopoverMode::None;
+                    self.popover_input.clear();
+                    self.find_matches.clear();
+                    self.persist_metadata_bg(cx);
+                    self.tab_strip_scroll.scroll_to_item(new_idx);
+                    window.notify_text_input_changed(&self.focus_handle);
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.set_status(format!("Couldn't create tab: {err}"), cx);
+            }
+        }
+    }
+
+    fn close_tab_at(&mut self, idx: usize, window: &Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.workspace.tab(idx) else {
+            return;
+        };
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let closing_id = entry.id.as_str().to_owned();
+        let res = {
+            let mut store = self.shared.storage.lock();
+            store.close_tab(&closing_id, true)
+        };
+        match res {
+            Ok((_next_active, replacement)) => {
+                let repl_id = replacement
+                    .as_ref()
+                    .map(|r| TabId(r.id.clone()))
+                    .unwrap_or_else(|| TabId::from_seq(1));
+                if self.workspace.close_tab(idx, repl_id).is_some() {
+                    self.scroll_y = 0.0;
+                    self.popover = PopoverMode::None;
+                    self.popover_input.clear();
+                    self.find_matches.clear();
+                    self.persist_metadata_bg(cx);
+                    let active_idx = self.workspace.active_tab_index();
+                    self.tab_strip_scroll.scroll_to_item(active_idx);
+                    window.notify_text_input_changed(&self.focus_handle);
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                self.set_status(format!("Couldn't close tab: {err}"), cx);
+            }
+        }
+    }
+
+    fn move_active_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.workspace.tab_count();
+        if len <= 1 {
+            return;
+        }
+        let from = self.workspace.active_tab_index();
+        let to = (from as isize + delta).clamp(0, len as isize - 1) as usize;
+        if self.workspace.move_tab(from, to) {
+            let ordered: Vec<String> = self
+                .workspace
+                .ordered_ids()
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
+            let active_id = self.workspace.active_tab_id().as_str().to_owned();
+            let storage = self.shared.storage.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let mut guard = storage.lock();
+                    let _ = guard.reorder_tabs(&ordered, &active_id);
+                })
+                .detach();
+            self.tab_strip_scroll.scroll_to_item(to);
+            cx.notify();
+        }
+    }
+
+    fn commit_rename_tab(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let idx = self.workspace.active_tab_index();
+        let title_opt = (!raw.trim().is_empty()).then(|| raw.trim().to_owned());
+        self.workspace.rename_tab(idx, title_opt.clone());
+        let id = self.workspace.active_tab_id().as_str().to_owned();
+        let storage = self.shared.storage.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut guard = storage.lock();
+                let _ = guard.rename_tab(&id, title_opt);
+            })
+            .detach();
+        self.set_status(self.workspace.tab_title(idx), cx);
+        cx.notify();
     }
 
     // --- Window drag handlers ---
@@ -444,7 +645,7 @@ impl ScratchpadView {
     fn on_start_window_drag(
         &mut self,
         _event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
         let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
@@ -457,10 +658,11 @@ impl ScratchpadView {
         ) else {
             return;
         };
+        let scale = window.scale_factor().max(0.5);
         let w = rect.width.max(1) as f32;
         let grab_frac_x = ((cx_px - rect.x) as f32 / w).clamp(0.0, 1.0);
-        let grab_offset_y = (cy_px - rect.y).max(0);
-        self.drag_grab = Some((grab_frac_x, grab_offset_y));
+        let grab_offset_y_logical = ((cy_px - rect.y).max(0) as f32) / scale;
+        self.drag_grab = Some((grab_frac_x, grab_offset_y_logical));
         self.shared.is_dragging.store(true, Ordering::Release);
     }
 
@@ -470,13 +672,13 @@ impl ScratchpadView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        if let Some((grab_frac_x, grab_offset_y)) = self.drag_grab {
+        if let Some((grab_frac_x, grab_offset_y_logical)) = self.drag_grab {
             if event.pressed_button != Some(MouseButton::Left) {
                 self.finish_window_drag();
             } else {
                 *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragMove {
                     grab_frac_x,
-                    grab_offset_y,
+                    grab_offset_y_logical,
                 });
                 let _ = self.shared.pos_wake_tx.try_send(());
             }
@@ -502,7 +704,12 @@ impl ScratchpadView {
 
     // --- Mouse handlers ---
 
-    fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         window.focus(&self.focus_handle, cx);
         if let Some(block_idx) = self.last_layout.hit_test_checkbox(event.position) {
             if self.workspace.active_mut().toggle_checklist_at_block(block_idx) {
@@ -525,7 +732,12 @@ impl ScratchpadView {
         self.on_selection_changed(window, cx);
     }
 
-    fn on_mouse_move(&mut self, event: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.is_selecting {
             return;
         }
@@ -544,7 +756,12 @@ impl ScratchpadView {
         self.is_selecting = false;
     }
 
-    fn on_scroll_wheel(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll_wheel(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let delta_y = match event.delta {
             ScrollDelta::Lines(p) => -p.y * 28.0,
             ScrollDelta::Pixels(p) => -f32::from(p.y),
@@ -586,8 +803,15 @@ impl ScratchpadView {
                 if self.workspace.active_mut().apply_link(&url) {
                     self.on_mutated(window, cx);
                 } else {
-                    self.set_status("Invalid URL (use http/https/mailto)", cx);
+                    self.set_status("Use an http://, https://, or mailto: link", cx);
                 }
+                return;
+            }
+            PopoverMode::RenameTab => {
+                let next_title = self.popover_input.clone();
+                self.popover = PopoverMode::None;
+                self.popover_input.clear();
+                self.commit_rename_tab(&next_title, cx);
                 return;
             }
             PopoverMode::None => {}
@@ -598,7 +822,6 @@ impl ScratchpadView {
     }
 
     fn handle_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
-        // Tier 1: close transient popover
         if self.has_open_popover() {
             self.popover = PopoverMode::None;
             self.popover_input.clear();
@@ -606,19 +829,16 @@ impl ScratchpadView {
             cx.notify();
             return;
         }
-        // Tier 2: unmark active IME composition
         if self.workspace.active().marked_range().is_some() {
             self.workspace.active_mut().unmark_text();
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
             return;
         }
-        // Tier 3: collapse non-empty selection
         if self.workspace.active_mut().collapse_selection() {
             self.on_selection_changed(window, cx);
             return;
         }
-        // Tier 4: dismiss scratchpad & restore previous foreground window
         self.dismiss_self(cx);
     }
 
@@ -860,19 +1080,17 @@ impl Render for ScratchpadView {
 
         let is_focused = self.focus_handle.is_focused(window);
         let theme = self.theme;
+        let is_hc = self.high_contrast || theme.id == ThemeId::HighContrast;
         let border_color = if is_focused {
             theme.border_focused
         } else {
             theme.border_idle
         };
-        let border_width = if self.high_contrast || theme.id == ThemeId::HighContrast {
-            px(2.0)
-        } else {
-            px(1.0)
-        };
+        let border_width = if is_hc { px(2.0) } else { px(1.0) };
         let typography = EditorTypography::from(&self.metadata.settings);
 
-        let active_slot = self.workspace.active_slot_index();
+        let active_idx = self.workspace.active_tab_index();
+        let tab_count = self.workspace.tab_count();
         let words = self.workspace.active().word_count();
         let chars = self.workspace.active().char_count();
         let pinned = self.pinned;
@@ -882,43 +1100,36 @@ impl Render for ScratchpadView {
             .map(|(s, _)| s.clone())
             .unwrap_or_else(|| {
                 if pinned {
-                    format!("PIN · {words}w · {chars}c")
+                    format!("Pinned · {words}w · {chars}c")
                 } else {
                     format!("{words}w · {chars}c")
                 }
             });
 
-        let is_hc = self.high_contrast || theme.id == ThemeId::HighContrast;
-        let slot_tabs = (0..SLOT_COUNT).map(|idx| {
-            let is_active = idx == active_slot;
-            let occupied = self.workspace.slot_occupied(idx);
-            let full_title = self.workspace.slot_tab_title(idx);
-            let tab_label = self.workspace.slot_tab_label(idx, 32);
+        let tab_items = (0..tab_count).map(|idx| {
+            let is_active = idx == active_idx;
+            let occupied = self.workspace.tab_occupied(idx);
+            let full_title = self.workspace.tab_title(idx);
+            let tab_label = self.workspace.tab_label(idx, 24);
             let a11y_label = if occupied {
-                format!("{full_title} (slot {})", idx + 1)
+                full_title.clone()
             } else {
-                format!("{full_title} (empty)")
+                format!("{full_title}, empty")
             };
             let ent_click = cx.entity().clone();
+            let ent_mid = ent_click.clone();
+            let ent_close = ent_click.clone();
             let ent_a11y = ent_click.clone();
+            let ent_close_a11y = ent_click.clone();
+
             div()
-                .id(SharedString::from(format!("slot-tab-{idx}")))
-                .role(accesskit::Role::Tab)
-                .aria_label(a11y_label)
-                .aria_keyshortcuts(format!("Control+{}", idx + 1))
-                .aria_selected(is_active)
-                .aria_position_in_set(idx + 1)
-                .aria_size_of_set(SLOT_COUNT)
-                .flex_1()
-                .min_w_0()
+                .flex_none()
                 .h(px(24.0))
-                .px(px(6.0))
                 .relative()
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .rounded(px(4.0))
+                .rounded(px(5.0))
                 .bg(if is_active && !is_hc {
                     as_hsla(theme.surface_elevated)
                 } else {
@@ -932,46 +1143,124 @@ impl Render for ScratchpadView {
                 } else {
                     gpui::transparent_black()
                 })
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_click(move |_, window, cx| {
-                    ent_click.update(cx, |view, cx| {
-                        view.switch_to_slot(idx, window, cx);
-                    });
-                })
-                .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
-                    ent_a11y.update(cx, |view, cx| {
-                        view.switch_to_slot(idx, window, cx);
-                    });
-                })
                 .child(
                     div()
-                        .w_full()
-                        .min_w_0()
-                        .text_center()
-                        .text_size(px(11.5))
-                        .font_weight(if is_active {
-                            gpui::FontWeight::SEMIBOLD
+                        .id(SharedString::from(format!("workspace-tab-{idx}")))
+                        .role(accesskit::Role::Tab)
+                        .aria_label(a11y_label)
+                        .when(idx < 9, |el| el.aria_keyshortcuts(format!("Control+{}", idx + 1)))
+                        .aria_selected(is_active)
+                        .aria_position_in_set(idx + 1)
+                        .aria_size_of_set(tab_count)
+                        .max_w(px(136.0))
+                        .min_w(if is_active && tab_count > 1 {
+                            px(52.0)
                         } else {
-                            gpui::FontWeight::NORMAL
+                            px(44.0)
                         })
-                        .text_color(if is_active {
-                            theme.text_primary
+                        .h_full()
+                        .pl(px(8.0))
+                        .pr(if is_active && tab_count > 1 {
+                            px(4.0)
                         } else {
-                            theme.text_muted
+                            px(8.0)
                         })
-                        .truncate()
-                        .child(tab_label),
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                            cx.stop_propagation();
+                            ent_mid.update(cx, |view, cx| {
+                                view.close_tab_at(idx, window, cx);
+                            });
+                        })
+                        .on_click(move |event, window, cx| {
+                            ent_click.update(cx, |view, cx| {
+                                if event.click_count() >= 2
+                                    && idx == view.workspace.active_tab_index()
+                                {
+                                    view.popover = PopoverMode::RenameTab;
+                                    view.popover_input = view
+                                        .workspace
+                                        .custom_title(idx)
+                                        .map(str::to_owned)
+                                        .unwrap_or_else(|| view.workspace.tab_title(idx));
+                                    cx.notify();
+                                } else {
+                                    view.switch_to_tab(idx, window, cx);
+                                }
+                            });
+                        })
+                        .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                            ent_a11y.update(cx, |view, cx| {
+                                view.switch_to_tab(idx, window, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .font_weight(if is_active {
+                                    gpui::FontWeight::SEMIBOLD
+                                } else {
+                                    gpui::FontWeight::NORMAL
+                                })
+                                .text_color(if is_active {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                })
+                                .truncate()
+                                .child(tab_label),
+                        ),
                 )
+                .when(is_active && tab_count > 1, |this| {
+                    // Sibling of Role::Tab for valid ARIA semantics and >= 24x24 px hit target.
+                    this.child(
+                        div()
+                            .id(SharedString::from(format!("close-tab-{idx}")))
+                            .role(accesskit::Role::Button)
+                            .aria_label(format!("Close {full_title}"))
+                            .aria_keyshortcuts("Control+Shift+W")
+                            .flex_none()
+                            .size(px(24.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.code_bg).text_color(theme.text_primary))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                ent_close.update(cx, |view, cx| {
+                                    view.close_tab_at(idx, window, cx);
+                                });
+                            })
+                            .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                                ent_close_a11y.update(cx, |view, cx| {
+                                    view.close_tab_at(idx, window, cx);
+                                });
+                            })
+                            .child("×"),
+                    )
+                })
                 .when(is_active, |this| {
                     this.child(
                         div()
                             .absolute()
                             .bottom(px(0.0))
-                            .left(px(4.0))
-                            .right(px(4.0))
+                            .left(px(5.0))
+                            .right(px(5.0))
                             .h(px(2.0))
                             .rounded_full()
                             .bg(theme.accent),
@@ -979,17 +1268,44 @@ impl Render for ScratchpadView {
                 })
         });
 
-        let grip_dot = || {
-            div()
-                .size(px(2.5))
-                .rounded_full()
-                .bg(theme.text_muted)
-        };
+        let ent_new = cx.entity().clone();
+        let ent_new_a11y = ent_new.clone();
+        let new_tab_btn = div()
+            .id("new-tab-btn")
+            .role(accesskit::Role::Button)
+            .aria_label("New tab")
+            .aria_keyshortcuts("Control+T")
+            .flex_none()
+            .size(px(NEW_TAB_BUTTON_WIDTH_LOGICAL))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(theme.text_muted)
+            .hover(|s| s.bg(theme.surface_elevated).text_color(theme.text_primary))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                ent_new.update(cx, |view, cx| {
+                    view.create_new_tab(window, cx);
+                });
+            })
+            .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                ent_new_a11y.update(cx, |view, cx| {
+                    view.create_new_tab(window, cx);
+                });
+            })
+            .child("+");
+
+        let grip_dot = || div().size(px(2.5)).rounded_full().bg(theme.text_muted);
         let drag_handle = div()
             .id("window-drag-handle")
             .aria_label("Move window")
             .flex_none()
-            .w(px(28.0))
+            .w(px(DRAG_GRIP_WIDTH_LOGICAL))
             .h_full()
             .flex()
             .items_center()
@@ -1010,6 +1326,11 @@ impl Render for ScratchpadView {
             PopoverMode::None => None,
             PopoverMode::Find => Some(
                 div()
+                    .id("popover-find")
+                    .role(accesskit::Role::Search)
+                    .aria_label("Find in tab")
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1021,7 +1342,7 @@ impl Render for ScratchpadView {
                     .rounded_md()
                     .text_xs()
                     .text_color(theme.text_primary)
-                    .child(format!(
+                    .child(div().min_w_0().truncate().child(format!(
                         "Find: {} ({}/{})",
                         if self.popover_input.is_empty() {
                             "type to search…"
@@ -1034,10 +1355,15 @@ impl Render for ScratchpadView {
                             self.active_find_index + 1
                         },
                         self.find_matches.len()
-                    )),
+                    ))),
             ),
             PopoverMode::Link => Some(
                 div()
+                    .id("popover-link")
+                    .role(accesskit::Role::TextInput)
+                    .aria_label("Link URL")
+                    .max_w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1049,14 +1375,41 @@ impl Render for ScratchpadView {
                     .rounded_md()
                     .text_xs()
                     .text_color(theme.text_primary)
-                    .child(format!(
-                        "Link URL: {}",
+                    .child(div().min_w_0().truncate().child(format!(
+                        "Link: {}",
                         if self.popover_input.is_empty() {
                             "https://…"
                         } else {
                             &self.popover_input
                         }
-                    )),
+                    ))),
+            ),
+            PopoverMode::RenameTab => Some(
+                div()
+                    .id("popover-rename-tab")
+                    .role(accesskit::Role::TextInput)
+                    .aria_label("Rename tab")
+                    .max_w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1()
+                    .bg(theme.surface_elevated)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(theme.text_primary)
+                    .child(div().min_w_0().truncate().child(format!(
+                        "Rename: {}",
+                        if self.popover_input.is_empty() {
+                            "Blank uses heading"
+                        } else {
+                            &self.popover_input
+                        }
+                    ))),
             ),
         };
 
@@ -1076,7 +1429,6 @@ impl Render for ScratchpadView {
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
-            // Action bindings
             .on_action(cx.listener(Self::handle_backspace))
             .on_action(cx.listener(|v, _: &Delete, w, cx| {
                 if v.workspace.active_mut().delete().mutated {
@@ -1198,7 +1550,10 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleStrike, w, cx| {
-                if v.workspace.active_mut().toggle_mark(InlineMarks::STRIKETHROUGH) {
+                if v.workspace
+                    .active_mut()
+                    .toggle_mark(InlineMarks::STRIKETHROUGH)
+                {
                     v.on_mutated(w, cx);
                 } else {
                     cx.notify();
@@ -1217,34 +1572,48 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Heading1, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Heading(1));
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Heading(1));
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading2, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Heading(2));
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Heading(2));
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading3, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Heading(3));
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Heading(3));
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &Paragraph, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Paragraph);
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Paragraph);
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &BulletList, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::BulletList { indent: 0 });
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::BulletList { indent: 0 });
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &NumberedList, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::NumberedList { indent: 0 });
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::NumberedList { indent: 0 });
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &Checklist, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Checklist {
-                    indent: 0,
-                    checked: false,
-                });
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Checklist {
+                        indent: 0,
+                        checked: false,
+                    });
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleChecklistOrOpenLink, w, cx| {
@@ -1259,7 +1628,9 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Blockquote, w, cx| {
-                v.workspace.active_mut().toggle_block_kind(BlockKind::Blockquote);
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::Blockquote);
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &Indent, w, cx| {
@@ -1311,7 +1682,7 @@ impl Render for ScratchpadView {
                 v.write_clipboard(&plain, cx);
                 v.set_status("Copied plain text", cx);
             }))
-            .on_action(cx.listener(|v, _: &ClearSlot, w, cx| {
+            .on_action(cx.listener(|v, _: &ClearTab, w, cx| {
                 if v.workspace.active_mut().clear_slot() {
                     v.on_mutated(w, cx);
                     v.set_status("Cleared — Ctrl+Z to undo", cx);
@@ -1342,48 +1713,64 @@ impl Render for ScratchpadView {
                 if hwnd != 0 {
                     v.shared.controller.set_always_on_top(hwnd, v.pinned);
                 }
-                let storage = v.shared.storage.clone();
-                v.metadata.active_slot = v.workspace.active_slot_index();
-                v.metadata.pinned = v.pinned;
-                v.metadata.manual_window_pos = *v.shared.manual_window_pos.lock();
-                v.metadata.settings = v.shared.settings.lock().clone().sanitized();
-                let meta = v.metadata.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        let mut guard = storage.lock();
-                        let _ = guard.save_metadata(&meta);
-                    })
-                    .detach();
+                v.persist_metadata_bg(cx);
                 v.set_status(if v.pinned { "Pinned on top" } else { "Unpinned" }, cx);
             }))
-            .on_action(cx.listener(|v, _: &Slot1, w, cx| v.switch_to_slot(0, w, cx)))
-            .on_action(cx.listener(|v, _: &Slot2, w, cx| v.switch_to_slot(1, w, cx)))
-            .on_action(cx.listener(|v, _: &Slot3, w, cx| v.switch_to_slot(2, w, cx)))
-            .on_action(cx.listener(|v, _: &Slot4, w, cx| v.switch_to_slot(3, w, cx)))
-            .on_action(cx.listener(|v, _: &Slot5, w, cx| v.switch_to_slot(4, w, cx)))
-            .on_action(cx.listener(|v, _: &NextSlot, w, cx| {
-                let next = (v.workspace.active_slot_index() + 1) % SLOT_COUNT;
-                v.switch_to_slot(next, w, cx);
+            .on_action(cx.listener(|v, _: &NewTab, w, cx| v.create_new_tab(w, cx)))
+            .on_action(cx.listener(|v, _: &CloseTab, w, cx| {
+                let idx = v.workspace.active_tab_index();
+                v.close_tab_at(idx, w, cx);
             }))
-            .on_action(cx.listener(|v, _: &PrevSlot, w, cx| {
-                let prev = (v.workspace.active_slot_index() + SLOT_COUNT - 1) % SLOT_COUNT;
-                v.switch_to_slot(prev, w, cx);
+            .on_action(cx.listener(|v, _: &RenameTab, _, cx| {
+                let idx = v.workspace.active_tab_index();
+                v.popover = PopoverMode::RenameTab;
+                v.popover_input = v
+                    .workspace
+                    .custom_title(idx)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.workspace.tab_title(idx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|v, _: &MoveTabLeft, _, cx| v.move_active_tab(-1, cx)))
+            .on_action(cx.listener(|v, _: &MoveTabRight, _, cx| v.move_active_tab(1, cx)))
+            .on_action(cx.listener(|v, _: &Tab1, w, cx| v.switch_to_tab(0, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab2, w, cx| v.switch_to_tab(1, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab3, w, cx| v.switch_to_tab(2, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab4, w, cx| v.switch_to_tab(3, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab5, w, cx| v.switch_to_tab(4, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab6, w, cx| v.switch_to_tab(5, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab7, w, cx| v.switch_to_tab(6, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab8, w, cx| v.switch_to_tab(7, w, cx)))
+            .on_action(cx.listener(|v, _: &Tab9, w, cx| v.switch_to_tab(8, w, cx)))
+            .on_action(cx.listener(|v, _: &NextTab, w, cx| {
+                let count = v.workspace.tab_count();
+                if count > 1 {
+                    let next = (v.workspace.active_tab_index() + 1) % count;
+                    v.switch_to_tab(next, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &PrevTab, w, cx| {
+                let count = v.workspace.tab_count();
+                if count > 1 {
+                    let prev = (v.workspace.active_tab_index() + count - 1) % count;
+                    v.switch_to_tab(prev, w, cx);
+                }
             }))
             .on_action(cx.listener(|v, _: &QuitApp, _, cx| {
                 v.flush_sync_all();
                 cx.quit();
             }))
-            // Slim draggable app bar with heading-aware slot tabs + guaranteed grip handle
+            // Slim draggable app bar with scrollable dynamic tabs, + button, and drag grip
             .child(
                 div()
                     .id("scratchpad-app-bar")
-                    .h(px(32.0))
+                    .h(px(DRAG_BAR_HEIGHT_LOGICAL))
                     .w_full()
                     .px(px(8.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(APP_BAR_GAP_LOGICAL))
                     .bg(theme.bg)
                     .border_b_1()
                     .border_color(if is_hc {
@@ -1394,30 +1781,34 @@ impl Render for ScratchpadView {
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_start_window_drag))
                     .child(
                         div()
-                            .id("slot-tab-list")
+                            .id("workspace-tab-list")
                             .role(accesskit::Role::TabList)
                             .aria_orientation(accesskit::Orientation::Horizontal)
-                            .aria_label("Scratchpad slots")
+                            .aria_label("Open tabs")
                             .flex_1()
                             .min_w_0()
                             .h_full()
+                            .pr(px(4.0))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(4.0))
-                            .overflow_hidden()
-                            .children(slot_tabs),
+                            .gap(px(3.0))
+                            .overflow_x_scroll()
+                            .track_scroll(&self.tab_strip_scroll)
+                            .children(tab_items),
                     )
+                    .child(new_tab_btn)
                     .child(drag_handle),
             )
             // Main distraction-free writing canvas
             .child(
                 div()
                     .flex_1()
+                    .min_h_0()
                     .relative()
                     .px(px(20.0))
-                    .pt(px(14.0))
-                    .pb(px(6.0))
+                    .pt(px(EDITOR_PAD_TOP_LOGICAL))
+                    .pb(px(EDITOR_PAD_BOTTOM_LOGICAL))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1429,23 +1820,35 @@ impl Render for ScratchpadView {
                         typography,
                     })
                     .when_some(popover_el, |this, pill| {
-                        this.child(div().absolute().top(px(8.0)).right(px(12.0)).child(pill))
+                        this.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left(px(12.0))
+                                .right(px(12.0))
+                                .flex()
+                                .justify_end()
+                                .child(pill),
+                        )
                     }),
             )
-            // Non-interactive micro-footer (status / word & char count only)
+            // Non-interactive 22 px micro-footer (status / word & char count only)
             .child(
                 div()
-                    .h(px(20.0))
+                    .id("scratchpad-footer")
+                    .role(accesskit::Role::Status)
+                    .h(px(MICRO_FOOTER_HEIGHT_LOGICAL))
+                    .w_full()
+                    .min_w_0()
                     .px(px(18.0))
-                    .pb(px(4.0))
                     .flex()
                     .items_center()
                     .justify_end()
+                    .overflow_hidden()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child(status_text),

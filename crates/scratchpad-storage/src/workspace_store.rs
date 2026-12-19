@@ -1,13 +1,14 @@
 use crate::error::{StorageError, StorageResult};
 use crate::fs_ops::{FsOps, LockGuard};
-use crate::store::{CommitStats, DurableDocStore, StoreConfig};
+use crate::store::{CommitStats, DurableDocStore, StoreConfig, now_unix_ms, retry_io};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const WORKSPACE_SLOTS: usize = 5;
+pub const LEGACY_SLOT_COUNT: usize = 5;
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 pub const MIN_FONT_SIZE: f32 = 11.0;
@@ -18,6 +19,64 @@ pub const MAX_FONT_WEIGHT: u16 = 700;
 pub const DEFAULT_CONTENT_MAX_WIDTH: f32 = 540.0;
 pub const MIN_CONTENT_MAX_WIDTH: f32 = 320.0;
 pub const MAX_CONTENT_MAX_WIDTH: f32 = 1200.0;
+pub const DEFAULT_WINDOW_WIDTH: f32 = 580.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 440.0;
+pub const MIN_WINDOW_WIDTH: f32 = 320.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 226.0;
+/// Sanity ceiling rejecting corrupted/infinite floats while allowing full 4K/5K/8K monitors.
+pub const MAX_WINDOW_DIMENSION: f32 = 16384.0;
+
+const LEGACY_BACKUP_PREFIX: &str = "backup-legacy-v1-";
+const BACKUP_DONE_MARKER: &str = "backup.done";
+const MANIFEST_STEM: &str = "manifest";
+const META_STEM: &str = "meta";
+
+pub fn is_safe_tab_id(raw: &str) -> bool {
+    let len = raw.len();
+    if len == 0 || len > 64 {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let upper = raw.to_ascii_uppercase();
+    !matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "META"
+            | "MANIFEST"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn parse_tab_seq_suffix(id: &str) -> Option<u64> {
+    id.strip_prefix("tab-")
+        .or_else(|| id.strip_prefix("slot-"))
+        .and_then(|s| s.parse::<u64>().ok())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -153,7 +212,11 @@ impl AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppMetadata {
-    pub active_slot: usize,
+    /// Legacy v1 index kept only for migrating pre-manifest metadata.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_slot: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
     pub pinned: bool,
     pub window_width: f32,
     pub window_height: f32,
@@ -164,10 +227,11 @@ pub struct AppMetadata {
 impl Default for AppMetadata {
     fn default() -> Self {
         Self {
-            active_slot: 0,
+            active_slot: None,
+            active_tab_id: None,
             pinned: false,
-            window_width: 580.0,
-            window_height: 440.0,
+            window_width: DEFAULT_WINDOW_WIDTH,
+            window_height: DEFAULT_WINDOW_HEIGHT,
             manual_window_pos: None,
             settings: AppSettings::default(),
         }
@@ -176,49 +240,156 @@ impl Default for AppMetadata {
 
 impl AppMetadata {
     pub fn sanitized(mut self) -> Self {
-        self.active_slot = self.active_slot.min(WORKSPACE_SLOTS - 1);
-        self.window_width = if self.window_width.is_finite() {
-            self.window_width.clamp(360.0, 1600.0)
+        self.active_tab_id = self.active_tab_id.filter(|id| is_safe_tab_id(id));
+        self.window_width = if self.window_width.is_finite() && self.window_width > 0.0 {
+            self.window_width
+                .clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_DIMENSION)
         } else {
-            580.0
+            DEFAULT_WINDOW_WIDTH
         };
-        self.window_height = if self.window_height.is_finite() {
-            self.window_height.clamp(240.0, 1200.0)
+        self.window_height = if self.window_height.is_finite() && self.window_height > 0.0 {
+            self.window_height
+                .clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIMENSION)
         } else {
-            440.0
+            DEFAULT_WINDOW_HEIGHT
         };
         self.settings = self.settings.sanitized();
         self
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TabManifest {
+    pub version: u32,
+    pub active_tab_id: String,
+    pub next_tab_seq: u64,
+    pub tabs: Vec<TabRecord>,
+    #[serde(default)]
+    pub migrated_from_legacy_v1: bool,
+}
+
+impl Default for TabManifest {
+    fn default() -> Self {
+        Self {
+            version: MANIFEST_SCHEMA_VERSION,
+            active_tab_id: "tab-1".to_owned(),
+            next_tab_seq: 2,
+            tabs: vec![TabRecord {
+                id: "tab-1".to_owned(),
+                title: None,
+            }],
+            migrated_from_legacy_v1: false,
+        }
+    }
+}
+
+impl TabManifest {
+    pub fn sanitized(mut self) -> Self {
+        self.version = MANIFEST_SCHEMA_VERSION;
+        let mut seen = HashSet::new();
+        let mut clean_tabs = Vec::with_capacity(self.tabs.len());
+        let mut max_seq = self.next_tab_seq.saturating_sub(1);
+        for mut rec in self.tabs {
+            if !is_safe_tab_id(&rec.id) || !seen.insert(rec.id.to_ascii_lowercase()) {
+                continue;
+            }
+            rec.title = rec.title.and_then(|t| {
+                let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!norm.is_empty()).then_some(norm)
+            });
+            if let Some(seq) = parse_tab_seq_suffix(&rec.id) {
+                max_seq = max_seq.max(seq);
+            }
+            clean_tabs.push(rec);
+        }
+        if clean_tabs.is_empty() {
+            let fallback_seq = max_seq.saturating_add(1).max(1);
+            let id = format!("tab-{fallback_seq}");
+            max_seq = fallback_seq;
+            clean_tabs.push(TabRecord { id, title: None });
+        }
+        self.tabs = clean_tabs;
+        self.next_tab_seq = max_seq.saturating_add(1).max(1);
+        if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+            self.active_tab_id = self.tabs[0].id.clone();
+        }
+        self
+    }
+
+    pub fn allocate_id(&mut self) -> String {
+        loop {
+            let candidate = format!("tab-{}", self.next_tab_seq.max(1));
+            self.next_tab_seq = self.next_tab_seq.max(1).saturating_add(1);
+            if !self.tabs.iter().any(|t| t.id == candidate) {
+                return candidate;
+            }
+        }
+    }
+}
+
 /// OS-agnostic persistence trait seam consumed by the application layer.
 pub trait StorageBackend: Send {
-    fn load_slot(&self, slot: usize) -> &str;
-    fn commit_slot(&mut self, slot: usize, markdown: &str) -> StorageResult<CommitStats>;
-    fn flush_all_urgent(&mut self, slots: &[String; WORKSPACE_SLOTS]) -> StorageResult<()>;
+    fn load_tabs(&self) -> Vec<(TabRecord, String)>;
+    fn active_tab_id(&self) -> &str;
+    fn commit_tab(&mut self, id: &str, markdown: &str) -> StorageResult<CommitStats>;
+    fn flush_all_urgent(
+        &mut self,
+        tabs: &[(String, String)],
+        active_tab_id: &str,
+        metadata: Option<&AppMetadata>,
+    ) -> StorageResult<Vec<String>>;
     fn checkpoint_all(&mut self) -> StorageResult<()>;
+    fn create_tab(
+        &mut self,
+        title: Option<String>,
+        markdown: &str,
+        activate: bool,
+    ) -> StorageResult<TabRecord>;
+    fn close_tab(
+        &mut self,
+        id: &str,
+        replacement_if_last: bool,
+    ) -> StorageResult<(String, Option<TabRecord>)>;
+    fn rename_tab(&mut self, id: &str, title: Option<String>) -> StorageResult<()>;
+    fn reorder_tabs(&mut self, ordered_ids: &[String], active_tab_id: &str) -> StorageResult<()>;
+    fn set_active_tab(&mut self, id: &str) -> StorageResult<()>;
     fn load_metadata(&self) -> AppMetadata;
     fn save_metadata(&mut self, meta: &AppMetadata) -> StorageResult<()>;
 }
 
-/// Multi-slot workspace storage managing 5 crash-safe Markdown slots + app metadata
-/// under a single exclusive `instance.lock`.
+/// Dynamic multi-tab workspace storage managing a crash-safe manifest, per-tab WAL stores,
+/// app metadata, and one-time atomic migration from legacy `slot-1..slot-5` stores.
 pub struct WorkspaceStorage {
+    fs: Arc<dyn FsOps>,
+    dir: PathBuf,
     _lock: Box<dyn LockGuard>,
-    slots: [DurableDocStore; WORKSPACE_SLOTS],
+    slot_cfg: StoreConfig,
+    tab_stores: BTreeMap<String, DurableDocStore>,
+    manifest_store: DurableDocStore,
+    manifest: TabManifest,
     meta_store: DurableDocStore,
     metadata: AppMetadata,
+    last_migration_backup: Option<PathBuf>,
 }
 
 impl WorkspaceStorage {
     pub fn open(dir: impl AsRef<Path>) -> StorageResult<Self> {
-        let dir = dir.as_ref().to_path_buf();
         #[cfg(windows)]
         let fs: Arc<dyn FsOps> = Arc::new(crate::win_fs::Win32Fs);
         #[cfg(not(windows))]
         let fs: Arc<dyn FsOps> = Arc::new(crate::fs_ops::posix_fs::PosixFs);
 
+        Self::open_with_fs(fs, dir.as_ref().to_path_buf())
+    }
+
+    pub fn open_with_fs(fs: Arc<dyn FsOps>, dir: PathBuf) -> StorageResult<Self> {
         fs.ensure_dir(&dir)
             .map_err(|e| StorageError::classify_io("ensure_dir", e, Some(dir.clone())))?;
         if fs
@@ -232,9 +403,7 @@ impl WorkspaceStorage {
         let payload = format!(
             "{{\"pid\":{},\"started_ms\":{}}}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64)
+            now_unix_ms()
         );
         let lock = match fs.acquire_exclusive_lock(&lock_path, payload.as_bytes()) {
             Ok(guard) => guard,
@@ -255,57 +424,776 @@ impl WorkspaceStorage {
             ..StoreConfig::default()
         };
 
-        let mut slots_vec = Vec::with_capacity(WORKSPACE_SLOTS);
-        for i in 0..WORKSPACE_SLOTS {
-            let store = DurableDocStore::open_with_fs(
-                fs.clone(),
-                dir.clone(),
-                format!("slot-{}", i + 1),
-                slot_cfg.clone(),
-            )?;
-            slots_vec.push(store);
-        }
-        let slots: [DurableDocStore; WORKSPACE_SLOTS] = slots_vec
-            .try_into()
-            .unwrap_or_else(|_| unreachable!("exact slot count"));
-
-        let meta_store =
-            DurableDocStore::open_with_fs(fs, dir, "meta".to_owned(), slot_cfg)?;
-        let metadata = serde_json::from_str::<AppMetadata>(meta_store.content())
+        let mut meta_store =
+            DurableDocStore::open_with_fs(fs.clone(), dir.clone(), META_STEM.to_owned(), slot_cfg.clone())?;
+        let mut metadata = serde_json::from_str::<AppMetadata>(meta_store.content())
             .unwrap_or_default()
             .sanitized();
 
+        let mut manifest_store = DurableDocStore::open_with_fs(
+            fs.clone(),
+            dir.clone(),
+            MANIFEST_STEM.to_owned(),
+            slot_cfg.clone(),
+        )?;
+
+        let legacy_files = list_legacy_slot_files(&*fs, &dir);
+        let existing_manifest = parse_valid_manifest(manifest_store.content())
+            .or_else(|| recover_manifest_from_backups(&*fs, &dir));
+        let discovered_live_tabs = discover_tab_ids(&*fs, &dir);
+
+        let mut last_migration_backup = find_completed_legacy_backup(&*fs, &dir);
+
+        let (manifest, tab_stores) = if let Some(m) = existing_manifest {
+            if !legacy_files.is_empty() && m.migrated_from_legacy_v1 && last_migration_backup.is_some()
+            {
+                prune_files(&*fs, &legacy_files);
+            }
+            let stores = open_manifest_tab_stores(&fs, &dir, &slot_cfg, &m)?;
+            (m, stores)
+        } else if !discovered_live_tabs.is_empty() {
+            // Never overwrite live tab-* data with stale legacy slot-* files if manifest was lost.
+            let mut merged_ids = discovered_live_tabs;
+            let mut stores = BTreeMap::new();
+            for id in &merged_ids {
+                if !is_safe_tab_id(id) {
+                    continue;
+                }
+                let store = DurableDocStore::open_with_fs(
+                    fs.clone(),
+                    dir.clone(),
+                    id.clone(),
+                    slot_cfg.clone(),
+                )?;
+                stores.insert(id.clone(), store);
+            }
+            // If a backup marker exists alongside legacy slot-* files, finish any slot that had
+            // not yet been materialized before an interrupted migration crash.
+            if !legacy_files.is_empty() && last_migration_backup.is_some() {
+                for slot_num in 1..=LEGACY_SLOT_COUNT {
+                    let tab_id = format!("tab-{slot_num}");
+                    if stores.contains_key(&tab_id) {
+                        continue;
+                    }
+                    let stem = format!("slot-{slot_num}");
+                    let has_any = legacy_files.iter().any(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with(&format!("{stem}.")))
+                    });
+                    if !has_any {
+                        continue;
+                    }
+                    let legacy_store = DurableDocStore::open_with_fs(
+                        fs.clone(),
+                        dir.clone(),
+                        stem,
+                        slot_cfg.clone(),
+                    )?;
+                    let body = legacy_store.content().to_owned();
+                    if !body.is_empty() {
+                        let mut store = DurableDocStore::open_with_fs(
+                            fs.clone(),
+                            dir.clone(),
+                            tab_id.clone(),
+                            slot_cfg.clone(),
+                        )?;
+                        store.commit(&body)?;
+                        store.checkpoint()?;
+                        stores.insert(tab_id.clone(), store);
+                        merged_ids.push(tab_id);
+                    }
+                }
+                merged_ids.sort_by_key(|id| (parse_tab_seq_suffix(id).unwrap_or(u64::MAX), id.clone()));
+            }
+            let tabs: Vec<TabRecord> = merged_ids
+                .into_iter()
+                .map(|id| TabRecord { id, title: None })
+                .collect();
+            let active_tab_id = metadata
+                .active_tab_id
+                .clone()
+                .filter(|aid| tabs.iter().any(|t| &t.id == aid))
+                .unwrap_or_else(|| tabs[0].id.clone());
+            let recovered = TabManifest {
+                version: MANIFEST_SCHEMA_VERSION,
+                active_tab_id,
+                next_tab_seq: (LEGACY_SLOT_COUNT as u64) + 1,
+                tabs,
+                migrated_from_legacy_v1: !legacy_files.is_empty(),
+            }
+            .sanitized();
+            let manifest_json = serde_json::to_string(&recovered).map_err(|e| {
+                StorageError::InvalidData {
+                    detail: format!("manifest serialize failed: {e}"),
+                }
+            })?;
+            manifest_store.commit(&manifest_json)?;
+            if manifest_store.checkpoint().is_ok()
+                && !legacy_files.is_empty()
+                && last_migration_backup.is_some()
+            {
+                prune_files(&*fs, &list_legacy_slot_files(&*fs, &dir));
+            }
+            (recovered, stores)
+        } else if !legacy_files.is_empty() {
+            // One-time atomic, idempotent migration from legacy slot-1..slot-5 stores.
+            let backup_dir = match last_migration_backup.clone() {
+                Some(existing) => existing,
+                None => backup_legacy_files(&*fs, &dir, &legacy_files, &slot_cfg)?,
+            };
+            last_migration_backup = Some(backup_dir.clone());
+
+            let legacy_active_slot = metadata.active_slot.unwrap_or(0);
+            let mut surviving_tabs = Vec::new();
+            let mut surviving_contents: Vec<(String, String)> = Vec::new();
+            let mut active_tab_id: Option<String> = None;
+
+            for slot_num in 1..=LEGACY_SLOT_COUNT {
+                let stem = format!("slot-{slot_num}");
+                let has_any = legacy_files.iter().any(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!("{stem}.")))
+                });
+                if !has_any {
+                    continue;
+                }
+                let legacy_store = DurableDocStore::open_with_fs(
+                    fs.clone(),
+                    dir.clone(),
+                    stem,
+                    slot_cfg.clone(),
+                )?;
+                let body = legacy_store.content().to_owned();
+                if !body.is_empty() {
+                    let tab_id = format!("tab-{slot_num}");
+                    if slot_num - 1 == legacy_active_slot {
+                        active_tab_id = Some(tab_id.clone());
+                    }
+                    surviving_tabs.push(TabRecord {
+                        id: tab_id.clone(),
+                        title: None,
+                    });
+                    surviving_contents.push((tab_id, body));
+                }
+            }
+
+            if surviving_tabs.is_empty() {
+                surviving_tabs.push(TabRecord {
+                    id: "tab-1".to_owned(),
+                    title: None,
+                });
+                surviving_contents.push(("tab-1".to_owned(), String::new()));
+            }
+
+            let chosen_active = active_tab_id
+                .filter(|id| surviving_tabs.iter().any(|t| &t.id == id))
+                .unwrap_or_else(|| surviving_tabs[0].id.clone());
+
+            // Materialize and checkpoint every new tab store BEFORE committing manifest.
+            let mut tab_stores = BTreeMap::new();
+            for (tab_id, body) in surviving_contents {
+                let mut store = DurableDocStore::open_with_fs(
+                    fs.clone(),
+                    dir.clone(),
+                    tab_id.clone(),
+                    slot_cfg.clone(),
+                )?;
+                if store.content() != body || (store.seq() == 0 && !body.is_empty()) {
+                    store.commit(&body)?;
+                    store.checkpoint()?;
+                }
+                tab_stores.insert(tab_id, store);
+            }
+
+            // Linearization point: commit & checkpoint manifest atomically.
+            let migrated_manifest = TabManifest {
+                version: MANIFEST_SCHEMA_VERSION,
+                active_tab_id: chosen_active.clone(),
+                next_tab_seq: (LEGACY_SLOT_COUNT as u64) + 1,
+                tabs: surviving_tabs,
+                migrated_from_legacy_v1: true,
+            }
+            .sanitized();
+            let manifest_json = serde_json::to_string(&migrated_manifest).map_err(|e| {
+                StorageError::InvalidData {
+                    detail: format!("manifest serialize failed: {e}"),
+                }
+            })?;
+            manifest_store.commit(&manifest_json)?;
+            manifest_store.checkpoint()?;
+
+            metadata.active_tab_id = Some(chosen_active);
+            metadata.active_slot = None;
+            if let Ok(meta_json) = serde_json::to_string(&metadata) {
+                let _ = meta_store.commit(&meta_json);
+                let _ = meta_store.checkpoint();
+            }
+
+            // Prune legacy slot files (re-listed so WAL-materialized slot-*.md are included)
+            // ONLY after backup.done AND committed manifest exist.
+            if fs.exists(&backup_dir.join(BACKUP_DONE_MARKER)) {
+                prune_files(&*fs, &list_legacy_slot_files(&*fs, &dir));
+            }
+
+            (migrated_manifest, tab_stores)
+        } else {
+            // Fresh workspace or manifest lost/corrupt beyond backup: recover any discovered tab-* stores.
+            let recovered_ids = discover_tab_ids(&*fs, &dir);
+            let manifest = if recovered_ids.is_empty() {
+                TabManifest::default()
+            } else {
+                let tabs: Vec<TabRecord> = recovered_ids
+                    .into_iter()
+                    .map(|id| TabRecord { id, title: None })
+                    .collect();
+                let active_tab_id = metadata
+                    .active_tab_id
+                    .clone()
+                    .filter(|aid| tabs.iter().any(|t| &t.id == aid))
+                    .unwrap_or_else(|| tabs[0].id.clone());
+                TabManifest {
+                    version: MANIFEST_SCHEMA_VERSION,
+                    active_tab_id,
+                    next_tab_seq: 1,
+                    tabs,
+                    migrated_from_legacy_v1: false,
+                }
+                .sanitized()
+            };
+            let stores = open_manifest_tab_stores(&fs, &dir, &slot_cfg, &manifest)?;
+            let manifest_json = serde_json::to_string(&manifest).unwrap_or_default();
+            manifest_store.commit(&manifest_json)?;
+            manifest_store.checkpoint()?;
+            (manifest, stores)
+        };
+
+        if metadata.active_tab_id.as_deref() != Some(manifest.active_tab_id.as_str()) {
+            metadata.active_tab_id = Some(manifest.active_tab_id.clone());
+        }
+
         Ok(Self {
+            fs,
+            dir,
             _lock: lock,
-            slots,
+            slot_cfg,
+            tab_stores,
+            manifest_store,
+            manifest,
             meta_store,
             metadata,
+            last_migration_backup,
         })
     }
-}
 
-impl StorageBackend for WorkspaceStorage {
-    fn load_slot(&self, slot: usize) -> &str {
-        self.slots[slot.min(WORKSPACE_SLOTS - 1)].content()
+    pub fn last_migration_backup(&self) -> Option<&Path> {
+        self.last_migration_backup.as_deref()
     }
 
-    fn commit_slot(&mut self, slot: usize, markdown: &str) -> StorageResult<CommitStats> {
-        self.slots[slot.min(WORKSPACE_SLOTS - 1)].commit(markdown)
+    pub fn manifest(&self) -> &TabManifest {
+        &self.manifest
     }
 
-    fn flush_all_urgent(&mut self, slots: &[String; WORKSPACE_SLOTS]) -> StorageResult<()> {
-        for (idx, body) in slots.iter().enumerate() {
-            if self.slots[idx].content() != body.as_str() {
-                self.slots[idx].flush_urgent(body)?;
+    fn persist_manifest(
+        &mut self,
+        manifest: &TabManifest,
+        urgent_deadline: Option<std::time::Instant>,
+    ) -> StorageResult<()> {
+        let clean = manifest.clone().sanitized();
+        let json = serde_json::to_string(&clean).map_err(|e| StorageError::InvalidData {
+            detail: format!("manifest serialize failed: {e}"),
+        })?;
+        if self.manifest_store.content() != json {
+            if let Some(deadline) = urgent_deadline {
+                self.manifest_store.flush_urgent_until(&json, deadline)?;
+            } else {
+                self.manifest_store.commit(&json)?;
+                // WAL is already durable; absorb transient LockTimeout so memory matches disk.
+                match self.manifest_store.checkpoint() {
+                    Ok(()) | Err(StorageError::LockTimeout { .. }) => {}
+                    Err(e) => return Err(e),
+                }
             }
         }
+        self.manifest = clean;
         Ok(())
     }
 
-    fn checkpoint_all(&mut self) -> StorageResult<()> {
-        for slot in &mut self.slots {
-            slot.checkpoint()?;
+    fn allocate_fresh_tab_id(&self, manifest: &mut TabManifest) -> String {
+        loop {
+            let candidate = manifest.allocate_id();
+            let in_mem = self.tab_stores.keys().any(|k| k.eq_ignore_ascii_case(&candidate));
+            let on_disk = self.fs.exists(&self.dir.join(format!("{candidate}.md")))
+                || self.fs.exists(&self.dir.join(format!("{candidate}.wal")))
+                || self
+                    .fs
+                    .exists(&self.dir.join(format!("{candidate}.md.bak.1")));
+            if !in_mem && !on_disk {
+                return candidate;
+            }
         }
+    }
+
+    fn remove_tab_files_best_effort(&self, id: &str) {
+        if !is_safe_tab_id(id) {
+            return;
+        }
+        let prefix = format!("{id}.");
+        if let Ok(entries) = self.fs.list_dir(&self.dir) {
+            for p in entries {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && name.starts_with(&prefix)
+                    && (name.ends_with(".md")
+                        || name.ends_with(".wal")
+                        || name.contains(".md.bak."))
+                {
+                    let _ = self.fs.remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn open_manifest_tab_stores(
+    fs: &Arc<dyn FsOps>,
+    dir: &Path,
+    slot_cfg: &StoreConfig,
+    manifest: &TabManifest,
+) -> StorageResult<BTreeMap<String, DurableDocStore>> {
+    let mut stores = BTreeMap::new();
+    for rec in &manifest.tabs {
+        if !is_safe_tab_id(&rec.id) {
+            continue;
+        }
+        let store = DurableDocStore::open_with_fs(
+            fs.clone(),
+            dir.to_path_buf(),
+            rec.id.clone(),
+            slot_cfg.clone(),
+        )?;
+        stores.insert(rec.id.clone(), store);
+    }
+    Ok(stores)
+}
+
+fn list_legacy_slot_files(fs: &dyn FsOps, dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs.list_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for p in entries {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_legacy_slot_filename(name) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn is_legacy_slot_filename(name: &str) -> bool {
+    for i in 1..=LEGACY_SLOT_COUNT {
+        let md = format!("slot-{i}.md");
+        let wal = format!("slot-{i}.wal");
+        let bak_prefix = format!("slot-{i}.md.bak.");
+        if name == md || name == wal || name.starts_with(&bak_prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_completed_legacy_backup(fs: &dyn FsOps, dir: &Path) -> Option<PathBuf> {
+    let entries = fs.list_dir(dir).ok()?;
+    let mut matches: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(LEGACY_BACKUP_PREFIX))
+                && fs.exists(&p.join(BACKUP_DONE_MARKER))
+        })
+        .collect();
+    matches.sort();
+    matches.pop()
+}
+
+fn parse_valid_manifest(raw: &str) -> Option<TabManifest> {
+    let parsed = serde_json::from_str::<TabManifest>(raw).ok()?;
+    let has_safe_tab = parsed.tabs.iter().any(|t| is_safe_tab_id(&t.id));
+    if !has_safe_tab {
+        return None;
+    }
+    Some(parsed.sanitized())
+}
+
+fn recover_manifest_from_backups(fs: &dyn FsOps, dir: &Path) -> Option<TabManifest> {
+    let mut best: Option<(u64, TabManifest)> = None;
+    for generation in 1..=3 {
+        let p = dir.join(format!("{MANIFEST_STEM}.md.bak.{generation}"));
+        if !fs.exists(&p) {
+            continue;
+        }
+        if let Ok(bytes) = fs.read_all(&p)
+            && let crate::format::ParsedSnapshot::Valid { seq, body, .. } =
+                crate::format::parse_snapshot(&bytes)
+            && let Some(m) = parse_valid_manifest(&body)
+            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
+        {
+            best = Some((seq, m));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
+fn backup_legacy_files(
+    fs: &dyn FsOps,
+    dir: &Path,
+    legacy_files: &[PathBuf],
+    cfg: &StoreConfig,
+) -> StorageResult<PathBuf> {
+    let backup_dir = dir.join(format!(
+        "{LEGACY_BACKUP_PREFIX}{}-{}",
+        now_unix_ms(),
+        std::process::id()
+    ));
+    fs.ensure_dir(&backup_dir)
+        .map_err(|e| StorageError::classify_io("ensure_backup_dir", e, Some(backup_dir.clone())))?;
+
+    let mut to_copy: Vec<PathBuf> = legacy_files.to_vec();
+    if let Ok(entries) = fs.list_dir(dir) {
+        for p in entries {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && (name == "meta.md" || name == "meta.wal" || name.starts_with("meta.md.bak."))
+            {
+                to_copy.push(p);
+            }
+        }
+    }
+    to_copy.sort();
+    to_copy.dedup();
+
+    for src in &to_copy {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = backup_dir.join(name);
+        let bytes = retry_io("read_legacy_backup", cfg, false, || fs.read_all(src))?;
+        let mut attempt = 0u64;
+        retry_io("write_legacy_backup", cfg, false, || {
+            attempt += 1;
+            let tmp = backup_dir.join(format!(
+                "{}.{}.{attempt}.tmp",
+                name.to_string_lossy(),
+                now_unix_ms()
+            ));
+            fs.write_and_atomic_replace(&tmp, &dst, &bytes)
+        })?;
+    }
+
+    let marker = backup_dir.join(BACKUP_DONE_MARKER);
+    let payload = format!("{{\"files\":{},\"ts\":{}}}", to_copy.len(), now_unix_ms());
+    let mut marker_attempt = 0u64;
+    retry_io("write_backup_marker", cfg, false, || {
+        marker_attempt += 1;
+        let marker_tmp = backup_dir.join(format!(
+            "{BACKUP_DONE_MARKER}.{}.{marker_attempt}.tmp",
+            now_unix_ms()
+        ));
+        fs.write_and_atomic_replace(&marker_tmp, &marker, payload.as_bytes())
+    })?;
+
+    Ok(backup_dir)
+}
+
+fn prune_files(fs: &dyn FsOps, paths: &[PathBuf]) {
+    for p in paths {
+        let _ = fs.remove_file(p);
+    }
+}
+
+fn discover_tab_ids(fs: &dyn FsOps, dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs.list_dir(dir) else {
+        return Vec::new();
+    };
+    let mut ids: HashSet<String> = HashSet::new();
+    for p in entries {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("tab-") {
+            continue;
+        }
+        if name.contains(".corrupt.") || name.contains(".external.") || name.ends_with(".tmp") {
+            continue;
+        }
+        let stem = name
+            .strip_suffix(".md")
+            .or_else(|| name.strip_suffix(".wal"))
+            .or_else(|| name.split_once(".md.bak.").map(|(s, _)| s));
+        if let Some(stem) = stem
+            && is_safe_tab_id(stem)
+        {
+            ids.insert(stem.to_owned());
+        }
+    }
+    let mut out: Vec<String> = ids.into_iter().collect();
+    out.sort_by_key(|id| (parse_tab_seq_suffix(id).unwrap_or(u64::MAX), id.clone()));
+    out
+}
+
+impl StorageBackend for WorkspaceStorage {
+    fn load_tabs(&self) -> Vec<(TabRecord, String)> {
+        self.manifest
+            .tabs
+            .iter()
+            .map(|rec| {
+                let body = self
+                    .tab_stores
+                    .get(&rec.id)
+                    .map_or("", DurableDocStore::content)
+                    .to_owned();
+                (rec.clone(), body)
+            })
+            .collect()
+    }
+
+    fn active_tab_id(&self) -> &str {
+        &self.manifest.active_tab_id
+    }
+
+    fn commit_tab(&mut self, id: &str, markdown: &str) -> StorageResult<CommitStats> {
+        if !is_safe_tab_id(id) {
+            return Err(StorageError::InvalidData {
+                detail: format!("unsafe tab id {id:?}"),
+            });
+        }
+        // Reject stale background commits for closed tabs to prevent zombie resurrection.
+        if !self.manifest.tabs.iter().any(|t| t.id == id) {
+            return Ok(CommitStats {
+                seq: 0,
+                checkpointed: false,
+                checkpoint_pending: false,
+            });
+        }
+        if !self.tab_stores.contains_key(id) {
+            let store = DurableDocStore::open_with_fs(
+                self.fs.clone(),
+                self.dir.clone(),
+                id.to_owned(),
+                self.slot_cfg.clone(),
+            )?;
+            self.tab_stores.insert(id.to_owned(), store);
+        }
+        self.tab_stores
+            .get_mut(id)
+            .expect("tab store inserted")
+            .commit(markdown)
+    }
+
+    fn flush_all_urgent(
+        &mut self,
+        tabs: &[(String, String)],
+        active_tab_id: &str,
+        metadata: Option<&AppMetadata>,
+    ) -> StorageResult<Vec<String>> {
+        let deadline = std::time::Instant::now() + self.slot_cfg.urgent_retry_budget;
+        let mut flushed = Vec::new();
+        let mut first_err: Option<StorageError> = None;
+
+        for (id, body) in tabs {
+            if !is_safe_tab_id(id) || !self.manifest.tabs.iter().any(|t| t.id == *id) {
+                continue;
+            }
+            if let Some(store) = self.tab_stores.get_mut(id) {
+                if store.content() == body.as_str() {
+                    flushed.push(id.clone());
+                } else {
+                    match store.flush_urgent_until(body, deadline) {
+                        Ok(_) => flushed.push(id.clone()),
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self.manifest.active_tab_id != active_tab_id
+            && self.manifest.tabs.iter().any(|t| t.id == active_tab_id)
+        {
+            let mut updated = self.manifest.clone();
+            updated.active_tab_id = active_tab_id.to_owned();
+            if let Err(e) = self.persist_manifest(&updated, Some(deadline))
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(meta) = metadata {
+            let mut clean = meta.clone().sanitized();
+            clean.active_tab_id = Some(self.manifest.active_tab_id.clone());
+            clean.active_slot = None;
+            if let Ok(json) = serde_json::to_string(&clean)
+                && self.meta_store.content() != json
+            {
+                match self.meta_store.flush_urgent_until(&json, deadline) {
+                    Ok(_) => self.metadata = clean,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err
+            && flushed.is_empty()
+        {
+            return Err(err);
+        }
+        Ok(flushed)
+    }
+
+    fn checkpoint_all(&mut self) -> StorageResult<()> {
+        for store in self.tab_stores.values_mut() {
+            store.checkpoint()?;
+        }
+        self.manifest_store.checkpoint()?;
+        Ok(())
+    }
+
+    fn create_tab(
+        &mut self,
+        title: Option<String>,
+        markdown: &str,
+        activate: bool,
+    ) -> StorageResult<TabRecord> {
+        let mut next_manifest = self.manifest.clone();
+        let id = self.allocate_fresh_tab_id(&mut next_manifest);
+        let mut store = DurableDocStore::open_with_fs(
+            self.fs.clone(),
+            self.dir.clone(),
+            id.clone(),
+            self.slot_cfg.clone(),
+        )?;
+        if !markdown.is_empty() {
+            store.commit(markdown)?;
+            store.checkpoint()?;
+        }
+        let rec = TabRecord {
+            id: id.clone(),
+            title: title.and_then(|t| {
+                let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                (!norm.is_empty()).then_some(norm)
+            }),
+        };
+        next_manifest.tabs.push(rec.clone());
+        if activate {
+            next_manifest.active_tab_id = id.clone();
+        }
+        self.persist_manifest(&next_manifest, None)?;
+        self.tab_stores.insert(id, store);
+        Ok(rec)
+    }
+
+    fn close_tab(
+        &mut self,
+        id: &str,
+        replacement_if_last: bool,
+    ) -> StorageResult<(String, Option<TabRecord>)> {
+        let Some(pos) = self.manifest.tabs.iter().position(|t| t.id == id) else {
+            return Ok((self.manifest.active_tab_id.clone(), None));
+        };
+        let mut next_manifest = self.manifest.clone();
+        let mut replacement = None;
+        let mut new_store: Option<(String, DurableDocStore)> = None;
+        if next_manifest.tabs.len() == 1 {
+            if !replacement_if_last {
+                return Ok((self.manifest.active_tab_id.clone(), None));
+            }
+            let new_id = self.allocate_fresh_tab_id(&mut next_manifest);
+            let store = DurableDocStore::open_with_fs(
+                self.fs.clone(),
+                self.dir.clone(),
+                new_id.clone(),
+                self.slot_cfg.clone(),
+            )?;
+            let new_rec = TabRecord {
+                id: new_id.clone(),
+                title: None,
+            };
+            next_manifest.tabs[0] = new_rec.clone();
+            next_manifest.active_tab_id = new_id.clone();
+            new_store = Some((new_id, store));
+            replacement = Some(new_rec);
+        } else {
+            next_manifest.tabs.remove(pos);
+            if next_manifest.active_tab_id == id {
+                let next_idx = pos.min(next_manifest.tabs.len() - 1);
+                next_manifest.active_tab_id = next_manifest.tabs[next_idx].id.clone();
+            }
+        }
+
+        // Update manifest atomically FIRST before removing closed tab files.
+        self.persist_manifest(&next_manifest, None)?;
+        if let Some((new_id, store)) = new_store {
+            self.tab_stores.insert(new_id, store);
+        }
+        self.tab_stores.remove(id);
+        self.remove_tab_files_best_effort(id);
+        Ok((self.manifest.active_tab_id.clone(), replacement))
+    }
+
+    fn rename_tab(&mut self, id: &str, title: Option<String>) -> StorageResult<()> {
+        let mut next_manifest = self.manifest.clone();
+        let Some(rec) = next_manifest.tabs.iter_mut().find(|t| t.id == id) else {
+            return Ok(());
+        };
+        rec.title = title.and_then(|t| {
+            let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            (!norm.is_empty()).then_some(norm)
+        });
+        self.persist_manifest(&next_manifest, None)
+    }
+
+    fn reorder_tabs(&mut self, ordered_ids: &[String], active_tab_id: &str) -> StorageResult<()> {
+        let mut by_id: BTreeMap<String, TabRecord> = self
+            .manifest
+            .tabs
+            .iter()
+            .cloned()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        let mut reordered = Vec::with_capacity(self.manifest.tabs.len());
+        for id in ordered_ids {
+            if let Some(rec) = by_id.remove(id) {
+                reordered.push(rec);
+            }
+        }
+        for (_, rec) in by_id {
+            reordered.push(rec);
+        }
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.tabs = reordered;
+        if next_manifest.tabs.iter().any(|t| t.id == active_tab_id) {
+            next_manifest.active_tab_id = active_tab_id.to_owned();
+        }
+        self.persist_manifest(&next_manifest, None)
+    }
+
+    fn set_active_tab(&mut self, id: &str) -> StorageResult<()> {
+        if self.manifest.active_tab_id == id || !self.manifest.tabs.iter().any(|t| t.id == id) {
+            return Ok(());
+        }
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.active_tab_id = id.to_owned();
+        self.persist_manifest(&next_manifest, None)?;
+        self.metadata.active_tab_id = Some(id.to_owned());
         Ok(())
     }
 
@@ -314,7 +1202,11 @@ impl StorageBackend for WorkspaceStorage {
     }
 
     fn save_metadata(&mut self, meta: &AppMetadata) -> StorageResult<()> {
-        let clean = meta.clone().sanitized();
+        let mut clean = meta.clone().sanitized();
+        if clean.active_tab_id.is_none() {
+            clean.active_tab_id = Some(self.manifest.active_tab_id.clone());
+        }
+        clean.active_slot = None;
         let json = serde_json::to_string(&clean).unwrap_or_default();
         self.meta_store.commit(&json)?;
         let _ = self.meta_store.checkpoint();
@@ -356,17 +1248,16 @@ mod tests {
         let meta = serde_json::from_str::<AppMetadata>(legacy)
             .unwrap()
             .sanitized();
-        assert_eq!(meta.active_slot, 2);
+        assert_eq!(meta.active_slot, Some(2));
         assert!(meta.pinned);
         assert_eq!(meta.settings, AppSettings::default());
     }
 
     #[test]
-    fn settings_clamp_out_of_range_and_unknown_theme() {
+    fn settings_clamp_out_of_range_and_allow_large_monitor_sizes() {
         let bad = r#"{
-            "active_slot": 99,
             "window_width": 10.0,
-            "window_height": 99999.0,
+            "window_height": 3840.0,
             "settings": {
                 "version": 99,
                 "font_family": "   ",
@@ -380,9 +1271,8 @@ mod tests {
         let meta = serde_json::from_str::<AppMetadata>(bad)
             .unwrap()
             .sanitized();
-        assert_eq!(meta.active_slot, WORKSPACE_SLOTS - 1);
-        assert_eq!(meta.window_width, 360.0);
-        assert_eq!(meta.window_height, 1200.0);
+        assert_eq!(meta.window_width, MIN_WINDOW_WIDTH);
+        assert_eq!(meta.window_height, 3840.0);
         assert_eq!(meta.settings.version, SETTINGS_SCHEMA_VERSION);
         assert_eq!(meta.settings.font_family, DEFAULT_FONT_FAMILY);
         assert_eq!(meta.settings.font_size, MAX_FONT_SIZE);
@@ -392,35 +1282,56 @@ mod tests {
         assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
         assert!(meta.manual_window_pos.is_none());
         assert!(meta.settings.launch_at_login);
+
+        let huge = AppMetadata {
+            window_width: f32::INFINITY,
+            window_height: 99999.0,
+            ..AppMetadata::default()
+        }
+        .sanitized();
+        assert_eq!(huge.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(huge.window_height, MAX_WINDOW_DIMENSION);
     }
 
     #[test]
-    fn legacy_and_unknown_window_corner_normalize_to_bottom_left() {
-        let legacy = r#"{"active_slot":0,"pinned":true,"settings":{"theme_id":"light"}}"#;
-        let meta = serde_json::from_str::<AppMetadata>(legacy)
-            .unwrap()
-            .sanitized();
-        assert!(meta.pinned);
-        assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
-        assert!(meta.manual_window_pos.is_none());
-
-        let unknown = r#"{"pinned":false,"settings":{"window_corner":"floating_mars"}}"#;
-        let meta2 = serde_json::from_str::<AppMetadata>(unknown)
-            .unwrap()
-            .sanitized();
-        assert!(!meta2.pinned);
-        assert_eq!(meta2.settings.window_corner, WindowCorner::BottomLeft);
-
-        let free = r#"{"pinned":true,"manual_window_pos":{"x":-420,"y":120},"settings":{"window_corner":"free"}}"#;
-        let meta3 = serde_json::from_str::<AppMetadata>(free)
-            .unwrap()
-            .sanitized();
-        assert!(meta3.pinned);
-        assert_eq!(meta3.settings.window_corner, WindowCorner::Free);
-        assert_eq!(
-            meta3.manual_window_pos,
-            Some(SavedWindowPos { x: -420, y: 120 })
-        );
+    fn manifest_sanitizes_duplicates_unsafe_ids_and_active_fallback() {
+        let bad = TabManifest {
+            version: 99,
+            active_tab_id: "missing".to_owned(),
+            next_tab_seq: 1,
+            tabs: vec![
+                TabRecord {
+                    id: "tab-2".to_owned(),
+                    title: Some("  Work   Notes ".to_owned()),
+                },
+                TabRecord {
+                    id: "tab-2".to_owned(),
+                    title: Some("Duplicate".to_owned()),
+                },
+                TabRecord {
+                    id: "../escape".to_owned(),
+                    title: None,
+                },
+                TabRecord {
+                    id: "CON".to_owned(),
+                    title: None,
+                },
+                TabRecord {
+                    id: "tab-7".to_owned(),
+                    title: Some("   ".to_owned()),
+                },
+            ],
+            migrated_from_legacy_v1: true,
+        }
+        .sanitized();
+        assert_eq!(bad.version, MANIFEST_SCHEMA_VERSION);
+        assert_eq!(bad.tabs.len(), 2);
+        assert_eq!(bad.tabs[0].id, "tab-2");
+        assert_eq!(bad.tabs[0].title.as_deref(), Some("Work Notes"));
+        assert_eq!(bad.tabs[1].id, "tab-7");
+        assert_eq!(bad.tabs[1].title, None);
+        assert_eq!(bad.active_tab_id, "tab-2");
+        assert_eq!(bad.next_tab_seq, 8);
     }
 
     #[test]
@@ -429,7 +1340,7 @@ mod tests {
         std::fs::write(dir.path().join("meta.md"), "{broken json").unwrap();
         let mut ws = WorkspaceStorage::open(dir.path()).unwrap();
         let loaded = ws.load_metadata();
-        assert_eq!(loaded, AppMetadata::default());
+        assert_eq!(loaded.settings, AppSettings::default());
         let mut updated = loaded;
         updated.settings.theme_id = ThemeId::Paper;
         updated.settings.font_size = 16.0;

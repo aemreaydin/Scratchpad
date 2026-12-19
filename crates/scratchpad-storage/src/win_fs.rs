@@ -10,7 +10,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_END,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
     FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FileRenameInfoEx, FlushFileBuffers, GetFileAttributesW, GetFileSizeEx,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, FlushFileBuffers, GetFileAttributesW, GetFileSizeEx,
     INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
     ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
@@ -256,7 +256,7 @@ impl FsOps for Win32Fs {
             CreateFileW(
                 PCWSTR(wide.as_ptr()),
                 FILE_GENERIC_READ.0,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 Some(&sa),
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
@@ -366,7 +366,7 @@ impl FsOps for Win32Fs {
             CreateFileW(
                 PCWSTR(tmp_wide.as_ptr()),
                 (FILE_GENERIC_WRITE | DELETE).0,
-                FILE_SHARE_READ | FILE_SHARE_DELETE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 Some(&sa),
                 CREATE_NEW,
                 FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,

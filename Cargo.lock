@@ -4095,6 +4095,7 @@ name = "scratchpad-platform"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "proptest",
  "thiserror",
  "windows 0.62.2",
 ]

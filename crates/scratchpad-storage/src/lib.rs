@@ -15,8 +15,9 @@ pub use format::{
 pub use store::{CommitStats, DurableDocStore, RecoveryReport, StoreConfig};
 pub use workspace_store::{
     AppMetadata, AppSettings, DEFAULT_CONTENT_MAX_WIDTH, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE,
-    DEFAULT_FONT_WEIGHT, MAX_CONTENT_MAX_WIDTH, MAX_FONT_SIZE, MAX_FONT_WEIGHT,
-    MIN_CONTENT_MAX_WIDTH, MIN_FONT_SIZE, MIN_FONT_WEIGHT, SETTINGS_SCHEMA_VERSION,
-    SavedWindowPos, StorageBackend, ThemeId, WORKSPACE_SLOTS, WindowCorner, WorkspaceStorage,
-    default_storage_dir,
+    DEFAULT_FONT_WEIGHT, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, LEGACY_SLOT_COUNT,
+    MANIFEST_SCHEMA_VERSION, MAX_CONTENT_MAX_WIDTH, MAX_FONT_SIZE, MAX_FONT_WEIGHT,
+    MAX_WINDOW_DIMENSION, MIN_CONTENT_MAX_WIDTH, MIN_FONT_SIZE, MIN_FONT_WEIGHT, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH, SETTINGS_SCHEMA_VERSION, SavedWindowPos, StorageBackend, TabManifest,
+    TabRecord, ThemeId, WindowCorner, WorkspaceStorage, default_storage_dir, is_safe_tab_id,
 };

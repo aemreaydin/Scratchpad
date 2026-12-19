@@ -160,6 +160,216 @@ pub struct ProcessMemorySnapshot {
 
 pub const DEFAULT_WORK_AREA_MARGIN_LOGICAL: f32 = 16.0;
 pub const DRAG_BAR_HEIGHT_LOGICAL: f32 = 32.0;
+pub const MICRO_FOOTER_HEIGHT_LOGICAL: f32 = 22.0;
+pub const EDITOR_PAD_TOP_LOGICAL: f32 = 14.0;
+pub const EDITOR_PAD_BOTTOM_LOGICAL: f32 = 6.0;
+pub const MIN_EDITOR_BODY_HEIGHT_LOGICAL: f32 = 152.0;
+pub const APP_BAR_PAD_X_LOGICAL: f32 = 16.0;
+pub const APP_BAR_GAP_LOGICAL: f32 = 4.0;
+pub const NEW_TAB_BUTTON_WIDTH_LOGICAL: f32 = 24.0;
+pub const DRAG_GRIP_WIDTH_LOGICAL: f32 = 28.0;
+pub const MIN_TAB_STRIP_WIDTH_LOGICAL: f32 = 244.0;
+pub const MIN_POPUP_WIDTH_LOGICAL: f32 = APP_BAR_PAD_X_LOGICAL
+    + MIN_TAB_STRIP_WIDTH_LOGICAL
+    + APP_BAR_GAP_LOGICAL
+    + NEW_TAB_BUTTON_WIDTH_LOGICAL
+    + APP_BAR_GAP_LOGICAL
+    + DRAG_GRIP_WIDTH_LOGICAL;
+pub const MIN_POPUP_HEIGHT_LOGICAL: f32 = DRAG_BAR_HEIGHT_LOGICAL
+    + EDITOR_PAD_TOP_LOGICAL
+    + MIN_EDITOR_BODY_HEIGHT_LOGICAL
+    + EDITOR_PAD_BOTTOM_LOGICAL
+    + MICRO_FOOTER_HEIGHT_LOGICAL;
+pub const DEFAULT_POPUP_WIDTH_LOGICAL: f32 = 580.0;
+pub const DEFAULT_POPUP_HEIGHT_LOGICAL: f32 = 440.0;
+pub const RESIZE_EDGE_HIT_LOGICAL: f32 = 4.5;
+pub const RESIZE_CORNER_HIT_LOGICAL: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeHit {
+    None,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResizeCommitEvent {
+    pub rect: PhysicalRect,
+    pub logical_size: LogicalSize,
+    pub dpi: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+fn sanitize_scale(dpi_scale: f32) -> f32 {
+    if dpi_scale.is_finite() {
+        dpi_scale.clamp(0.5, 4.0)
+    } else {
+        1.0
+    }
+}
+
+fn sanitize_logical_dim(val: f32, fallback: f32, min_val: f32) -> f32 {
+    if val.is_finite() && val > 0.0 {
+        val.max(min_val)
+    } else {
+        fallback.max(min_val)
+    }
+}
+
+/// Pure 8-direction resize hit-test against a window's physical outer rect.
+pub fn compute_resize_hit_test(
+    rect: PhysicalRect,
+    cursor: (i32, i32),
+    dpi_scale: f32,
+) -> ResizeHit {
+    if rect.width <= 0 || rect.height <= 0 {
+        return ResizeHit::None;
+    }
+    let right = rect.x.saturating_add(rect.width);
+    let bottom = rect.y.saturating_add(rect.height);
+    if cursor.0 < rect.x || cursor.0 >= right || cursor.1 < rect.y || cursor.1 >= bottom {
+        return ResizeHit::None;
+    }
+
+    let scale = sanitize_scale(dpi_scale);
+    let edge = ((RESIZE_EDGE_HIT_LOGICAL * scale).round() as i32)
+        .max(4)
+        .min((rect.width / 4).max(1))
+        .min((rect.height / 4).max(1));
+    let corner = ((RESIZE_CORNER_HIT_LOGICAL * scale).round() as i32)
+        .max(edge)
+        .min((rect.width / 3).max(edge))
+        .min((rect.height / 3).max(edge));
+
+    let dx_l = cursor.0 - rect.x;
+    let dx_r = right - 1 - cursor.0;
+    let dy_t = cursor.1 - rect.y;
+    let dy_b = bottom - 1 - cursor.1;
+
+    let near_left = dx_l < edge;
+    let near_right = dx_r < edge;
+    let near_top = dy_t < edge;
+    let near_bottom = dy_b < edge;
+
+    if (near_top && dx_l < corner) || (near_left && dy_t < corner) {
+        return ResizeHit::TopLeft;
+    }
+    if (near_top && dx_r < corner) || (near_right && dy_t < corner) {
+        return ResizeHit::TopRight;
+    }
+    if (near_bottom && dx_l < corner) || (near_left && dy_b < corner) {
+        return ResizeHit::BottomLeft;
+    }
+    if (near_bottom && dx_r < corner) || (near_right && dy_b < corner) {
+        return ResizeHit::BottomRight;
+    }
+    if near_left {
+        return ResizeHit::Left;
+    }
+    if near_right {
+        return ResizeHit::Right;
+    }
+    if near_top {
+        return ResizeHit::Top;
+    }
+    if near_bottom {
+        return ResizeHit::Bottom;
+    }
+    ResizeHit::None
+}
+
+/// Clamps an interactive resize rectangle (`WM_SIZING`) against `rcWork` and minimum logical size,
+/// anchoring the opposite edge so dragging past a boundary never pushes the window off-screen.
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_resize_monitor_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_scale: f32,
+    candidate: PhysicalRect,
+    edge: ResizeEdge,
+) -> PhysicalRect {
+    let work_w = work_right.saturating_sub(work_left).max(1);
+    let work_h = work_bottom.saturating_sub(work_top).max(1);
+    let scale = sanitize_scale(dpi_scale);
+    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_w);
+    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_h);
+
+    let mut left = candidate.x;
+    let mut top = candidate.y;
+    let mut right = candidate.x.saturating_add(candidate.width.max(1));
+    let mut bottom = candidate.y.saturating_add(candidate.height.max(1));
+
+    let moves_left = matches!(
+        edge,
+        ResizeEdge::Left | ResizeEdge::TopLeft | ResizeEdge::BottomLeft
+    );
+    let moves_right = matches!(
+        edge,
+        ResizeEdge::Right | ResizeEdge::TopRight | ResizeEdge::BottomRight
+    );
+    let moves_top = matches!(
+        edge,
+        ResizeEdge::Top | ResizeEdge::TopLeft | ResizeEdge::TopRight
+    );
+    let moves_bottom = matches!(
+        edge,
+        ResizeEdge::Bottom | ResizeEdge::BottomLeft | ResizeEdge::BottomRight
+    );
+
+    if moves_left {
+        let hi = right.saturating_sub(min_w).clamp(work_left, work_right);
+        left = left.clamp(work_left, hi);
+    }
+    if moves_right {
+        let lo = left.saturating_add(min_w).clamp(work_left, work_right);
+        right = right.clamp(lo, work_right);
+    }
+    if moves_top {
+        let hi = bottom.saturating_sub(min_h).clamp(work_top, work_bottom);
+        top = top.clamp(work_top, hi);
+    }
+    if moves_bottom {
+        let lo = top.saturating_add(min_h).clamp(work_top, work_bottom);
+        bottom = bottom.clamp(lo, work_bottom);
+    }
+
+    let w = right.saturating_sub(left).clamp(min_w, work_w);
+    let h = bottom.saturating_sub(top).clamp(min_h, work_h);
+    let max_x = work_right.saturating_sub(w).max(work_left);
+    let max_y = work_bottom.saturating_sub(h).max(work_top);
+    let x = left.clamp(work_left, max_x);
+    let y = top.clamp(work_top, max_y);
+
+    PhysicalRect {
+        x,
+        y,
+        width: w,
+        height: h,
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WindowAnchor {
@@ -198,7 +408,7 @@ pub trait WindowController: Send + Sync {
         raw_handle: isize,
         logical_size: LogicalSize,
         grab_frac_x: f32,
-        grab_offset_y: i32,
+        grab_offset_y_logical: f32,
     ) -> Option<PhysicalRect>;
     fn window_rect(&self, raw_handle: isize) -> Option<PhysicalRect>;
     fn cursor_screen_pos(&self) -> Option<(i32, i32)>;
@@ -220,11 +430,27 @@ pub fn compute_clamped_monitor_rect(
     logical_size: LogicalSize,
     anchor: WindowAnchor,
 ) -> PhysicalRect {
-    let work_w = (work_right - work_left).max(1);
-    let work_h = (work_bottom - work_top).max(1);
-    let scale = dpi_scale.clamp(0.5, 4.0);
-    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
-    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
+    let work_w = work_right.saturating_sub(work_left).max(1);
+    let work_h = work_bottom.saturating_sub(work_top).max(1);
+    let scale = sanitize_scale(dpi_scale);
+    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_w);
+    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_h);
+    let lw = sanitize_logical_dim(
+        logical_size.width,
+        DEFAULT_POPUP_WIDTH_LOGICAL,
+        MIN_POPUP_WIDTH_LOGICAL,
+    );
+    let lh = sanitize_logical_dim(
+        logical_size.height,
+        DEFAULT_POPUP_HEIGHT_LOGICAL,
+        MIN_POPUP_HEIGHT_LOGICAL,
+    );
+    let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
+    let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
 
     let margin = (DEFAULT_WORK_AREA_MARGIN_LOGICAL * scale).round() as i32;
     let margin_x = margin.min((work_w - w).max(0) / 2);
@@ -238,8 +464,8 @@ pub fn compute_clamped_monitor_rect(
         WindowAnchor::Center => (work_left + (work_w - w) / 2, work_top + (work_h - h) / 2),
     };
 
-    let max_x = (work_right - w).max(work_left);
-    let max_y = (work_bottom - h).max(work_top);
+    let max_x = work_right.saturating_sub(w).max(work_left);
+    let max_y = work_bottom.saturating_sub(h).max(work_top);
     PhysicalRect {
         x: raw_x.clamp(work_left, max_x),
         y: raw_y.clamp(work_top, max_y),
@@ -248,7 +474,7 @@ pub fn compute_clamped_monitor_rect(
     }
 }
 
-/// Clamps a manually dragged origin so the full window stays inside the target monitor's `rcWork`.
+/// Clamps a manually dragged/resized origin so the full window stays inside the target monitor's `rcWork`.
 pub fn clamp_manual_monitor_rect(
     work_left: i32,
     work_top: i32,
@@ -258,13 +484,29 @@ pub fn clamp_manual_monitor_rect(
     logical_size: LogicalSize,
     origin: (i32, i32),
 ) -> PhysicalRect {
-    let work_w = (work_right - work_left).max(1);
-    let work_h = (work_bottom - work_top).max(1);
-    let scale = dpi_scale.clamp(0.5, 4.0);
-    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
-    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
-    let max_x = (work_right - w).max(work_left);
-    let max_y = (work_bottom - h).max(work_top);
+    let work_w = work_right.saturating_sub(work_left).max(1);
+    let work_h = work_bottom.saturating_sub(work_top).max(1);
+    let scale = sanitize_scale(dpi_scale);
+    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_w);
+    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_h);
+    let lw = sanitize_logical_dim(
+        logical_size.width,
+        DEFAULT_POPUP_WIDTH_LOGICAL,
+        MIN_POPUP_WIDTH_LOGICAL,
+    );
+    let lh = sanitize_logical_dim(
+        logical_size.height,
+        DEFAULT_POPUP_HEIGHT_LOGICAL,
+        MIN_POPUP_HEIGHT_LOGICAL,
+    );
+    let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
+    let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
+    let max_x = work_right.saturating_sub(w).max(work_left);
+    let max_y = work_bottom.saturating_sub(h).max(work_top);
     PhysicalRect {
         x: origin.0.clamp(work_left, max_x),
         y: origin.1.clamp(work_top, max_y),
@@ -283,18 +525,34 @@ pub fn clamp_drag_monitor_rect(
     logical_size: LogicalSize,
     origin: (i32, i32),
 ) -> PhysicalRect {
-    let work_w = (work_right - work_left).max(1);
-    let work_h = (work_bottom - work_top).max(1);
-    let scale = dpi_scale.clamp(0.5, 4.0);
-    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
-    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
+    let work_w = work_right.saturating_sub(work_left).max(1);
+    let work_h = work_bottom.saturating_sub(work_top).max(1);
+    let scale = sanitize_scale(dpi_scale);
+    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_w);
+    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
+        .max(1)
+        .min(work_h);
+    let lw = sanitize_logical_dim(
+        logical_size.width,
+        DEFAULT_POPUP_WIDTH_LOGICAL,
+        MIN_POPUP_WIDTH_LOGICAL,
+    );
+    let lh = sanitize_logical_dim(
+        logical_size.height,
+        DEFAULT_POPUP_HEIGHT_LOGICAL,
+        MIN_POPUP_HEIGHT_LOGICAL,
+    );
+    let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
+    let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
     let bar_h = ((DRAG_BAR_HEIGHT_LOGICAL * scale).round() as i32).clamp(1, work_h);
     let min_visible_x = ((80.0 * scale).round() as i32).min(w).min(work_w);
-    let min_x = work_left - (w - min_visible_x);
-    let max_x = work_right - min_visible_x;
-    let max_y = (work_bottom - bar_h).max(work_top);
+    let min_x = work_left.saturating_sub(w.saturating_sub(min_visible_x));
+    let max_x = work_right.saturating_sub(min_visible_x);
+    let max_y = work_bottom.saturating_sub(bar_h).max(work_top);
     PhysicalRect {
-        x: origin.0.clamp(min_x, max_x),
+        x: origin.0.clamp(min_x, max_x.max(min_x)),
         y: origin.1.clamp(work_top, max_y),
         width: w,
         height: h,

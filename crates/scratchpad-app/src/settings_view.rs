@@ -1,11 +1,12 @@
 use crate::theme::{Theme, as_hsla};
 use gpui::{
     App, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, KeyBinding, KeyDownEvent,
-    MouseButton, ScrollDelta, ScrollEvent, SharedString, Window, accesskit, actions, div,
-    prelude::*, px,
+    MouseButton, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, accesskit, actions,
+    div, prelude::*, px,
 };
 use scratchpad_platform::StartupRegistrar;
 use scratchpad_storage::{AppSettings, ThemeId, WindowCorner};
+use std::sync::Arc;
 
 const WINDOW_CORNER_OPTIONS: [WindowCorner; 5] = [
     WindowCorner::BottomLeft,
@@ -14,7 +15,13 @@ const WINDOW_CORNER_OPTIONS: [WindowCorner; 5] = [
     WindowCorner::TopRight,
     WindowCorner::Center,
 ];
-use std::sync::Arc;
+
+const RAIL_WIDTH: f32 = 184.0;
+const SECTION_GAP: f32 = 16.0;
+const CARD_PAD: f32 = 16.0;
+const DROPDOWN_MAX_HEIGHT: f32 = 196.0;
+const DROPDOWN_MAX_WIDTH: f32 = 248.0;
+const DROPDOWN_LIST_WIDTH: f32 = 220.0;
 
 actions!(
     scratchpad_settings,
@@ -75,6 +82,10 @@ impl SettingsSection {
         }
     }
 
+    pub fn window_title(self) -> String {
+        format!("Scratchpad Settings — {}", self.label())
+    }
+
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|&s| s == self).unwrap_or(0)
     }
@@ -95,18 +106,18 @@ pub enum OpenDropdown {
 
 const FONT_SIZE_OPTIONS: [f32; 10] = [11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0];
 const FONT_WEIGHT_OPTIONS: [(u16, &str); 5] = [
-    (300, "Light (300)"),
-    (400, "Regular (400)"),
-    (500, "Medium (500)"),
-    (600, "Semibold (600)"),
-    (700, "Bold (700)"),
+    (300, "Light"),
+    (400, "Regular"),
+    (500, "Medium"),
+    (600, "Semibold"),
+    (700, "Bold"),
 ];
 const CONTENT_WIDTH_OPTIONS: [(f32, &str); 6] = [
-    (0.0, "Auto (Full)"),
+    (0.0, "Auto"),
     (360.0, "Compact (360 px)"),
     (420.0, "Narrow (420 px)"),
     (480.0, "Medium (480 px)"),
-    (540.0, "Comfort (540 px)"),
+    (540.0, "Comfortable (540 px)"),
     (680.0, "Wide (680 px)"),
 ];
 
@@ -137,18 +148,19 @@ pub type CloseSettingsFn = Arc<dyn Fn() + Send + Sync>;
 
 pub struct SettingsView {
     pub focus_handle: FocusHandle,
+    dropdown_scroll: ScrollHandle,
+    content_scroll: ScrollHandle,
     pub section: SettingsSection,
     focus_zone: FocusZone,
     pub settings: AppSettings,
     pub os_high_contrast: bool,
-    pub reduced_motion: bool,
     pub font_families: Vec<String>,
     pub open_dropdown: OpenDropdown,
     pub focused_control: usize,
     pub dropdown_cursor: usize,
     pub typeahead: String,
     pub startup_error: Option<String>,
-    pub tray_active: bool,
+    pub hotkey_error: Option<String>,
     pub hotkey_label: String,
     pub startup_registrar: Arc<dyn StartupRegistrar>,
     pub on_apply: ApplySettingsFn,
@@ -160,9 +172,8 @@ impl SettingsView {
     pub fn new(
         initial_settings: AppSettings,
         os_high_contrast: bool,
-        reduced_motion: bool,
-        tray_active: bool,
         hotkey_label: String,
+        hotkey_error: Option<String>,
         startup_registrar: Arc<dyn StartupRegistrar>,
         on_apply: ApplySettingsFn,
         on_close: CloseSettingsFn,
@@ -173,7 +184,7 @@ impl SettingsView {
         if let Ok(exe) = std::env::current_exe() {
             match startup_registrar.is_enabled(&exe) {
                 Ok(enabled) => settings.launch_at_login = enabled,
-                Err(err) => startup_error = Some(format!("Startup check unavailable: {err}")),
+                Err(err) => startup_error = Some(format!("Couldn't check startup setting: {err}")),
             }
         }
 
@@ -181,18 +192,19 @@ impl SettingsView {
 
         Self {
             focus_handle: cx.focus_handle(),
+            dropdown_scroll: ScrollHandle::new(),
+            content_scroll: ScrollHandle::new(),
             section: SettingsSection::Typography,
             focus_zone: FocusZone::Rail,
             settings,
             os_high_contrast,
-            reduced_motion,
             font_families,
             open_dropdown: OpenDropdown::None,
             focused_control: 0,
             dropdown_cursor: 0,
             typeahead: String::new(),
             startup_error,
-            tray_active,
+            hotkey_error,
             hotkey_label,
             startup_registrar,
             on_apply,
@@ -202,6 +214,17 @@ impl SettingsView {
 
     pub fn effective_theme(&self) -> Theme {
         Theme::effective(self.settings.theme_id, self.os_high_contrast)
+    }
+
+    fn set_section(&mut self, next: SettingsSection, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != next {
+            self.section = next;
+            self.focused_control = 0;
+            self.close_dropdown();
+            self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            window.set_window_title(&next.window_title());
+            cx.notify();
+        }
     }
 
     fn control_count(&self) -> usize {
@@ -244,11 +267,11 @@ impl SettingsView {
                     self.emit_change(cx);
                 }
                 Err(err) => {
-                    self.startup_error = Some(format!("Could not update startup key: {err}"));
+                    self.startup_error = Some(format!("Couldn't update startup setting: {err}"));
                 }
             },
             Err(err) => {
-                self.startup_error = Some(format!("Could not locate executable: {err}"));
+                self.startup_error = Some(format!("Couldn't find Scratchpad: {err}"));
             }
         }
         cx.notify();
@@ -282,6 +305,7 @@ impl SettingsView {
                 .unwrap_or(4),
             OpenDropdown::None => 0,
         };
+        self.dropdown_scroll.scroll_to_item(self.dropdown_cursor);
         cx.notify();
     }
 
@@ -375,13 +399,15 @@ impl SettingsView {
                 .position(|f| f.to_lowercase().starts_with(&self.typeahead))
         {
             self.dropdown_cursor = pos;
+            self.dropdown_scroll.scroll_to_item(pos);
         }
     }
 
-    fn on_nav_up(&mut self, _: &NavUp, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_nav_up(&mut self, _: &NavUp, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             if self.dropdown_cursor > 0 {
                 self.dropdown_cursor -= 1;
+                self.dropdown_scroll.scroll_to_item(self.dropdown_cursor);
             }
             cx.notify();
             return;
@@ -390,25 +416,27 @@ impl SettingsView {
             FocusZone::Rail => {
                 let idx = self.section.index();
                 if idx > 0 {
-                    self.section = SettingsSection::from_index(idx - 1);
-                    self.focused_control = 0;
-                    self.close_dropdown();
+                    self.set_section(SettingsSection::from_index(idx - 1), w, cx);
                 }
             }
             FocusZone::Content => {
-                if self.focused_control > 0 {
+                if self.section == SettingsSection::ShortcutsPrivacy {
+                    self.scroll_content_by(48.0);
+                    cx.notify();
+                } else if self.focused_control > 0 {
                     self.focused_control -= 1;
+                    cx.notify();
                 }
             }
         }
-        cx.notify();
     }
 
-    fn on_nav_down(&mut self, _: &NavDown, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_nav_down(&mut self, _: &NavDown, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             let len = self.dropdown_len(self.open_dropdown);
             if len > 0 && self.dropdown_cursor + 1 < len {
                 self.dropdown_cursor += 1;
+                self.dropdown_scroll.scroll_to_item(self.dropdown_cursor);
             }
             cx.notify();
             return;
@@ -417,44 +445,72 @@ impl SettingsView {
             FocusZone::Rail => {
                 let idx = self.section.index();
                 if idx + 1 < SettingsSection::ALL.len() {
-                    self.section = SettingsSection::from_index(idx + 1);
-                    self.focused_control = 0;
-                    self.close_dropdown();
+                    self.set_section(SettingsSection::from_index(idx + 1), w, cx);
                 }
             }
             FocusZone::Content => {
-                let max = self.control_count();
-                if max > 0 && self.focused_control + 1 < max {
-                    self.focused_control += 1;
+                if self.section == SettingsSection::ShortcutsPrivacy {
+                    self.scroll_content_by(-48.0);
+                    cx.notify();
+                } else {
+                    let max = self.control_count();
+                    if max > 0 && self.focused_control + 1 < max {
+                        self.focused_control += 1;
+                        cx.notify();
+                    }
                 }
             }
         }
-        cx.notify();
     }
 
-    fn on_nav_home(&mut self, _: &NavHome, _w: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_content_by(&self, dy: f32) {
+        let cur = self.content_scroll.offset();
+        let max_y = f32::from(self.content_scroll.max_offset().y).max(0.0);
+        let next_y = (f32::from(cur.y) + dy).clamp(-max_y, 0.0);
+        self.content_scroll.set_offset(gpui::point(cur.x, px(next_y)));
+    }
+
+    fn on_nav_home(&mut self, _: &NavHome, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             self.dropdown_cursor = 0;
+            self.dropdown_scroll.scroll_to_item(0);
             cx.notify();
-        } else if self.section == SettingsSection::General
-            && self.focus_zone == FocusZone::Content
-            && self.focused_control >= 1
-        {
+        } else if self.focus_zone == FocusZone::Rail {
+            self.set_section(SettingsSection::from_index(0), w, cx);
+        } else if self.section == SettingsSection::General && self.focused_control >= 1 {
             self.focused_control = 1;
+            cx.notify();
+        } else if self.section == SettingsSection::Appearance {
+            self.focused_control = 0;
+            cx.notify();
+        } else if self.section == SettingsSection::ShortcutsPrivacy {
+            self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
             cx.notify();
         }
     }
 
-    fn on_nav_end(&mut self, _: &NavEnd, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_nav_end(&mut self, _: &NavEnd, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             let len = self.dropdown_len(self.open_dropdown);
             self.dropdown_cursor = len.saturating_sub(1);
+            self.dropdown_scroll.scroll_to_item(self.dropdown_cursor);
             cx.notify();
-        } else if self.section == SettingsSection::General
-            && self.focus_zone == FocusZone::Content
-            && self.focused_control >= 1
-        {
+        } else if self.focus_zone == FocusZone::Rail {
+            self.set_section(
+                SettingsSection::from_index(SettingsSection::ALL.len() - 1),
+                w,
+                cx,
+            );
+        } else if self.section == SettingsSection::General && self.focused_control >= 1 {
             self.focused_control = WINDOW_CORNER_OPTIONS.len();
+            cx.notify();
+        } else if self.section == SettingsSection::Appearance {
+            self.focused_control = THEME_OPTIONS.len() - 1;
+            cx.notify();
+        } else if self.section == SettingsSection::ShortcutsPrivacy {
+            let max_y = f32::from(self.content_scroll.max_offset().y).max(0.0);
+            self.content_scroll
+                .set_offset(gpui::point(px(0.0), px(-max_y)));
             cx.notify();
         }
     }
@@ -497,7 +553,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn on_focus_next(&mut self, _: &FocusNext, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_focus_next(&mut self, _: &FocusNext, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             self.close_dropdown();
         }
@@ -506,39 +562,39 @@ impl SettingsView {
             FocusZone::Rail if count > 0 => {
                 self.focus_zone = FocusZone::Content;
                 self.focused_control = 0;
+                cx.notify();
             }
             FocusZone::Content if self.focused_control + 1 < count => {
                 self.focused_control += 1;
+                cx.notify();
             }
             _ => {
                 let next = (self.section.index() + 1) % SettingsSection::ALL.len();
-                self.section = SettingsSection::from_index(next);
                 self.focus_zone = FocusZone::Rail;
-                self.focused_control = 0;
+                self.set_section(SettingsSection::from_index(next), w, cx);
             }
         }
-        cx.notify();
     }
 
-    fn on_focus_prev(&mut self, _: &FocusPrev, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_focus_prev(&mut self, _: &FocusPrev, w: &mut Window, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             self.close_dropdown();
         }
         match self.focus_zone {
             FocusZone::Content if self.focused_control > 0 => {
                 self.focused_control -= 1;
+                cx.notify();
             }
             FocusZone::Content => {
                 self.focus_zone = FocusZone::Rail;
+                cx.notify();
             }
             FocusZone::Rail => {
                 let prev = (self.section.index() + SettingsSection::ALL.len() - 1)
                     % SettingsSection::ALL.len();
-                self.section = SettingsSection::from_index(prev);
-                self.focused_control = 0;
+                self.set_section(SettingsSection::from_index(prev), w, cx);
             }
         }
-        cx.notify();
     }
 
     fn on_activate(&mut self, _: &ActivateControl, _w: &mut Window, cx: &mut Context<Self>) {
@@ -546,7 +602,6 @@ impl SettingsView {
     }
 
     fn on_activate_space(&mut self, _: &ActivateSpace, _w: &mut Window, cx: &mut Context<Self>) {
-        // Space appends to font family search instead of committing/closing the dropdown.
         if self.open_dropdown == OpenDropdown::FontFamily {
             self.typeahead.push(' ');
             self.apply_typeahead_match();
@@ -562,7 +617,6 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        // Run shared close cleanup before remove_window() (which bypasses on_window_should_close).
         (self.on_close)();
         window.remove_window();
     }
@@ -598,7 +652,7 @@ impl SettingsView {
         }
     }
 
-    fn on_dropdown_scroll(
+    fn on_dropdown_wheel(
         &mut self,
         event: &ScrollEvent,
         _window: &mut Window,
@@ -610,11 +664,13 @@ impl SettingsView {
         }
         let step = match event.delta {
             ScrollDelta::Lines(p) => -p.y.round() as isize,
-            ScrollDelta::Pixels(p) => (-f32::from(p.y) / 22.0).round() as isize,
+            ScrollDelta::Pixels(p) => (-f32::from(p.y) / 26.0).round() as isize,
         };
         if step != 0 {
             let next = (self.dropdown_cursor as isize + step).clamp(0, (len - 1) as isize);
             self.dropdown_cursor = next as usize;
+            self.dropdown_scroll.scroll_to_item(self.dropdown_cursor);
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -624,7 +680,7 @@ impl SettingsView {
             .iter()
             .find(|&&(val, _)| val == w)
             .map(|&(_, label)| label)
-            .unwrap_or("Regular (400)")
+            .unwrap_or("Regular")
     }
 
     fn width_label(w: f32) -> String {
@@ -634,19 +690,20 @@ impl SettingsView {
             .map(|&(_, label)| label.to_owned())
             .unwrap_or_else(|| {
                 if w <= 0.0 {
-                    "Auto (Full)".to_owned()
+                    "Auto".to_owned()
                 } else {
                     format!("{} px", w.round() as i32)
                 }
             })
     }
 
-    fn render_dropdown_list(
+    fn render_dropdown_overlay(
         &self,
         dd: OpenDropdown,
+        anchor_up: bool,
         theme: Theme,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let items: Vec<String> = match dd {
             OpenDropdown::FontFamily => self.font_families.clone(),
             OpenDropdown::FontSize => FONT_SIZE_OPTIONS
@@ -665,74 +722,224 @@ impl SettingsView {
         };
         let total = items.len();
         let cursor = self.dropdown_cursor.min(total.saturating_sub(1));
-        let window_size = 7usize;
-        let start = cursor
-            .saturating_sub(window_size / 2)
-            .min(total.saturating_sub(window_size));
-        let end = (start + window_size).min(total);
-        let typeahead_label = if dd == OpenDropdown::FontFamily && !self.typeahead.is_empty() {
-            format!("Filter: \"{}\" · {}/{}", self.typeahead, cursor + 1, total)
+        let filter_bar = if dd == OpenDropdown::FontFamily && !self.typeahead.is_empty() {
+            let matched = self
+                .font_families
+                .iter()
+                .any(|f| f.to_lowercase().starts_with(&self.typeahead));
+            Some(if matched {
+                format!("Filter: {}", self.typeahead)
+            } else {
+                format!("No matches for \"{}\"", self.typeahead)
+            })
         } else {
-            format!("{}/{}", cursor + 1, total)
+            None
         };
 
-        div()
-            .id("settings-dropdown-list")
-            .role(accesskit::Role::ListBox)
-            .mt_1()
-            .p_1()
+        let mut panel = div()
+            .id("settings-dropdown-popover")
+            .absolute()
+            .right(px(2.0))
+            .w(px(DROPDOWN_LIST_WIDTH))
             .bg(theme.surface_elevated)
             .border_1()
             .border_color(theme.border_focused)
             .rounded_md()
+            .p_1()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .on_scroll(cx.listener(Self::on_dropdown_scroll))
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        if anchor_up {
+            panel = panel.bottom(px(40.0));
+        } else {
+            panel = panel.top(px(40.0));
+        }
+
+        let popover = panel
+            .when_some(filter_bar, |this, text| {
+                this.child(
+                    div()
+                        .px_2()
+                        .py(px(3.0))
+                        .border_b_1()
+                        .border_color(theme.border_idle)
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .truncate()
+                        .child(text),
+                )
+            })
             .child(
                 div()
-                    .px_2()
-                    .pb(px(2.0))
-                    .text_size(px(10.5))
-                    .text_color(theme.text_muted)
-                    .child(typeahead_label),
-            )
-            .children((start..end).map(|idx| {
-                let label = items[idx].clone();
-                let selected = idx == cursor;
-                let ent = cx.entity().clone();
-                let ent_a11y = ent.clone();
+                    .id("settings-dropdown-list")
+                    .role(accesskit::Role::ListBox)
+                    .aria_label(match dd {
+                        OpenDropdown::FontFamily => "Font options",
+                        OpenDropdown::FontSize => "Font size options",
+                        OpenDropdown::FontWeight => "Font weight options",
+                        OpenDropdown::ContentWidth => "Line width options",
+                        OpenDropdown::None => "Options",
+                    })
+                    .max_h(px(DROPDOWN_MAX_HEIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.dropdown_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_scroll(cx.listener(Self::on_dropdown_wheel))
+                    .children((0..total).map(|idx| {
+                        let label = items[idx].clone();
+                        let selected = idx == cursor;
+                        let ent = cx.entity().clone();
+                        let ent_a11y = ent.clone();
+                        div()
+                            .id(SharedString::from(format!("dd-opt-{idx}")))
+                            .role(accesskit::Role::ListBoxOption)
+                            .aria_label(label.clone())
+                            .aria_selected(selected)
+                            .aria_position_in_set(idx + 1)
+                            .aria_size_of_set(total)
+                            .when(selected, |el| el.aria_active_descendant())
+                            .w_full()
+                            .min_w_0()
+                            .px_2()
+                            .py(px(5.0))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_size(px(12.5))
+                            .bg(if selected {
+                                theme.accent
+                            } else {
+                                theme.surface_elevated
+                            })
+                            .text_color(if selected {
+                                theme.accent_text
+                            } else {
+                                theme.text_primary
+                            })
+                            .hover(|s| if selected { s } else { s.bg(theme.bg) })
+                            .child(div().w_full().min_w_0().truncate().child(label))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                ent.update(cx, |view, cx| view.commit_dropdown(dd, idx, cx));
+                            })
+                            .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                ent_a11y.update(cx, |view, cx| view.commit_dropdown(dd, idx, cx));
+                            })
+                    })),
+            );
+        gpui::deferred(popover).with_priority(1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_dropdown_field(
+        &self,
+        id: &'static str,
+        title: &str,
+        value: &str,
+        dd: OpenDropdown,
+        ctrl_idx: usize,
+        anchor_up: bool,
+        focused: bool,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let expanded = self.open_dropdown == dd;
+        let chevron = if expanded { "▴" } else { "▾" };
+        let ent_click = cx.entity().clone();
+        let ent_a11y = ent_click.clone();
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py(px(2.0))
+            .child(
                 div()
-                    .id(SharedString::from(format!("dd-opt-{idx}")))
-                    .role(accesskit::Role::ListBoxOption)
-                    .aria_label(label.clone())
-                    .aria_selected(selected)
-                    .aria_position_in_set(idx + 1)
-                    .aria_size_of_set(total)
-                    .when(selected, |el| el.aria_active_descendant())
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .text_size(px(12.0))
-                    .bg(if selected {
-                        theme.accent
+                    .flex_none()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .p(px(2.0))
+                    .rounded(px(8.0))
+                    .border(px(2.0))
+                    .border_color(if focused {
+                        as_hsla(theme.border_focused)
                     } else {
-                        theme.surface_elevated
+                        gpui::transparent_black()
                     })
-                    .text_color(if selected {
-                        theme.accent_text
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(label)
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        ent.update(cx, |view, cx| view.commit_dropdown(dd, idx, cx));
-                    })
-                    .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
-                        ent_a11y.update(cx, |view, cx| view.commit_dropdown(dd, idx, cx));
-                    })
-            }))
+                    .child(
+                        div()
+                            .id(SharedString::from(id))
+                            .role(accesskit::Role::ComboBox)
+                            .aria_label(title.to_owned())
+                            .aria_value(value.to_owned())
+                            .aria_expanded(expanded)
+                            // Avoid duplicate active descendant claim when the open ListBoxOption holds it.
+                            .when(focused && !expanded, |el| el.aria_active_descendant())
+                            .w(px(220.0))
+                            .max_w(px(DROPDOWN_MAX_WIDTH))
+                            .h(px(28.0))
+                            .px_3()
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .bg(theme.bg)
+                            .border_1()
+                            .border_color(if expanded || focused {
+                                theme.border_focused
+                            } else {
+                                theme.border_control
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_primary)
+                            .child(div().min_w_0().flex_1().truncate().child(value.to_owned()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(chevron),
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                ent_click.update(cx, |view, cx| {
+                                    view.focus_zone = FocusZone::Content;
+                                    view.focused_control = ctrl_idx;
+                                    view.open_dd(dd, cx);
+                                });
+                            })
+                            .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                ent_a11y.update(cx, |view, cx| {
+                                    view.focus_zone = FocusZone::Content;
+                                    view.focused_control = ctrl_idx;
+                                    view.open_dd(dd, cx);
+                                });
+                            }),
+                    ),
+            )
+            .when(expanded, |this| {
+                this.child(self.render_dropdown_overlay(dd, anchor_up, theme, cx))
+            })
     }
 }
 
@@ -769,13 +976,13 @@ impl Render for SettingsView {
         let section = self.section;
         let focus_zone = self.focus_zone;
         let focused_ctrl = self.focused_control;
-        let open_dd = self.open_dropdown;
 
         let rail = div()
             .id("settings-rail-tabs")
             .role(accesskit::Role::TabList)
             .aria_orientation(accesskit::Orientation::Vertical)
-            .w(px(192.0))
+            .flex_none()
+            .w(px(RAIL_WIDTH))
             .h_full()
             .bg(theme.rail_bg)
             .when(is_hc, |el| el.border_r_2())
@@ -788,18 +995,11 @@ impl Render for SettingsView {
             .justify_between()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .px_2()
-                            .pb_1()
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_muted)
-                            .child("SCRATCHPAD"),
-                    )
                     .child(
                         div()
                             .id("settings-heading")
@@ -825,8 +1025,10 @@ impl Render for SettingsView {
                             .aria_position_in_set(sec.index() + 1)
                             .aria_size_of_set(SettingsSection::ALL.len())
                             .when(rail_focus, |el| el.aria_active_descendant())
+                            .w_full()
+                            .min_w_0()
                             .px_3()
-                            .py(px(6.0))
+                            .py(px(7.0))
                             .rounded_md()
                             .cursor_pointer()
                             .text_size(px(13.0))
@@ -842,34 +1044,28 @@ impl Render for SettingsView {
                             })
                             .border(px(2.0))
                             .border_color(if rail_focus {
-                                theme.border_focused
+                                as_hsla(theme.border_focused)
                             } else if active {
-                                theme.border_idle
+                                as_hsla(theme.border_idle)
                             } else {
-                                theme.rail_bg
+                                gpui::transparent_black()
                             })
                             .text_color(if active {
                                 theme.text_primary
                             } else {
                                 theme.text_muted
                             })
-                            .child(sec.label())
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .child(div().min_w_0().truncate().child(sec.label()))
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 ent.update(cx, |view, cx| {
-                                    view.section = sec;
                                     view.focus_zone = FocusZone::Rail;
-                                    view.focused_control = 0;
-                                    view.close_dropdown();
-                                    cx.notify();
+                                    view.set_section(sec, window, cx);
                                 });
                             })
-                            .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                            .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
                                 ent_a11y.update(cx, |view, cx| {
-                                    view.section = sec;
                                     view.focus_zone = FocusZone::Rail;
-                                    view.focused_control = 0;
-                                    view.close_dropdown();
-                                    cx.notify();
+                                    view.set_section(sec, window, cx);
                                 });
                             })
                     })),
@@ -879,7 +1075,7 @@ impl Render for SettingsView {
                     .px_2()
                     .text_size(px(11.0))
                     .text_color(theme.text_muted)
-                    .child("Esc closes · Live apply"),
+                    .child("Esc to close"),
             );
 
         let right_content = match section {
@@ -888,17 +1084,17 @@ impl Render for SettingsView {
                 let ctrl_focused =
                     win_focused && focus_zone == FocusZone::Content && focused_ctrl == 0;
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .child(section_header(
-                        "General",
-                        "Resident tray presence and Windows startup behavior.",
-                        theme,
-                    ))
+                    .gap(px(SECTION_GAP))
+                    .child(section_header("General", theme))
                     .child(
                         div()
-                            .p_4()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(CARD_PAD))
                             .bg(theme.surface_elevated)
                             .border_1()
                             .border_color(theme.border_idle)
@@ -908,34 +1104,25 @@ impl Render for SettingsView {
                             .gap_4()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
                                     .gap_3()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text_primary)
-                                                    .child("Launch at login"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(theme.text_muted)
-                                                    .child("Registers HKCU Run with --start-hidden"),
-                                            ),
+                                            .min_w_0()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.text_primary)
+                                            .child("Launch at login"),
                                     )
                                     .child({
                                         let ent_tog = cx.entity().clone();
                                         let ent_tog_a11y = ent_tog.clone();
-                                        // Outer wrapper creates a 2px gap so focus ring stays distinct when ON.
                                         div()
+                                            .flex_none()
                                             .p(px(2.0))
                                             .rounded_full()
                                             .border(px(2.0))
@@ -949,7 +1136,6 @@ impl Render for SettingsView {
                                                     .id("toggle-launch-login")
                                                     .role(accesskit::Role::Switch)
                                                     .aria_label("Launch at login")
-                                                    .aria_description("Registers HKCU Run with --start-hidden")
                                                     .aria_toggled(if launch {
                                                         accesskit::Toggled::True
                                                     } else {
@@ -1009,7 +1195,16 @@ impl Render for SettingsView {
                             .when_some(self.startup_error.clone(), |this, err| {
                                 this.child(
                                     div()
-                                        .text_size(px(11.5))
+                                        .id("startup-error-banner")
+                                        .role(accesskit::Role::Alert)
+                                        .w_full()
+                                        .min_w_0()
+                                        .p_3()
+                                        .rounded_md()
+                                        .bg(theme.bg)
+                                        .border(border_w)
+                                        .border_color(theme.error_text)
+                                        .text_size(px(12.0))
                                         .text_color(theme.error_text)
                                         .child(err),
                                 )
@@ -1017,6 +1212,8 @@ impl Render for SettingsView {
                             .child(div().h(px(1.0)).bg(theme.border_idle))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_2()
@@ -1029,7 +1226,7 @@ impl Render for SettingsView {
                                             .child(
                                                 div()
                                                     .text_size(px(13.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(theme.text_primary)
                                                     .child("Opening position"),
                                             )
@@ -1038,19 +1235,17 @@ impl Render for SettingsView {
                                                 |this| {
                                                     this.child(
                                                         div()
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded_sm()
+                                                            .bg(theme.bg)
+                                                            .border_1()
+                                                            .border_color(theme.border_idle)
                                                             .text_size(px(11.0))
                                                             .text_color(theme.text_muted)
-                                                            .child("Manually placed (dragged)"),
+                                                            .child("Custom"),
                                                     )
                                                 },
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(theme.text_muted)
-                                            .child(
-                                                "Monitor corner where the popup appears when summoned. Independent of Always on top (Ctrl+Shift+P).",
                                             ),
                                     )
                                     .child(
@@ -1060,14 +1255,14 @@ impl Render for SettingsView {
                                             .aria_label("Opening position")
                                             .flex()
                                             .flex_wrap()
-                                            .gap_2()
+                                            .gap(px(6.0))
                                             .children(WINDOW_CORNER_OPTIONS.iter().enumerate().map(
                                                 |(idx, &corner)| {
                                                     let selected =
                                                         self.settings.window_corner == corner;
-                                                    let item_focused =
-                                                        self.focus_zone == FocusZone::Content
-                                                            && self.focused_control == idx + 1;
+                                                    let item_focused = win_focused
+                                                        && self.focus_zone == FocusZone::Content
+                                                        && self.focused_control == idx + 1;
                                                     let ent_click = cx.entity().clone();
                                                     let ent_a11y = ent_click.clone();
                                                     div()
@@ -1086,6 +1281,10 @@ impl Render for SettingsView {
                                                                 )))
                                                                 .role(accesskit::Role::RadioButton)
                                                                 .aria_label(corner.label())
+                                                                .aria_position_in_set(idx + 1)
+                                                                .aria_size_of_set(
+                                                                    WINDOW_CORNER_OPTIONS.len(),
+                                                                )
                                                                 .aria_toggled(if selected {
                                                                     accesskit::Toggled::True
                                                                 } else {
@@ -1094,8 +1293,8 @@ impl Render for SettingsView {
                                                                 .when(item_focused, |el| {
                                                                     el.aria_active_descendant()
                                                                 })
-                                                                .px_3()
-                                                                .py_1p5()
+                                                                .px(px(10.0))
+                                                                .py(px(5.0))
                                                                 .rounded(px(6.0))
                                                                 .cursor_pointer()
                                                                 .bg(if selected {
@@ -1159,30 +1358,11 @@ impl Render for SettingsView {
                                                 },
                                             )),
                                     ),
-                            )
-                            .child(div().h(px(1.0)).bg(theme.border_idle))
-                            .child(info_row(
-                                "Background tray icon",
-                                if self.tray_active {
-                                    "Active in notification area (Shell_NotifyIconW v4)"
-                                } else {
-                                    "Unavailable"
-                                },
-                                theme,
-                            ))
-                            .child(info_row(
-                                "Reduced motion",
-                                if self.reduced_motion {
-                                    "System reduced motion active (static transitions)"
-                                } else {
-                                    "Static zero-wakeup UI (0.00 ms idle CPU)"
-                                },
-                                theme,
-                            )),
+                            ),
                     )
             }
             SettingsSection::Typography => {
-                let s = &self.settings;
+                let s = self.settings.clone();
                 let preview_font = Font {
                     family: SharedString::from(s.font_family.clone()),
                     weight: FontWeight(s.font_weight as f32),
@@ -1197,358 +1377,370 @@ impl Render for SettingsView {
                 };
                 let lh = (s.font_size * 1.57).round();
                 let h2_sz = (s.font_size * 1.21).round();
-                let body_ratio = theme.body_contrast();
-                let muted_ratio = theme.muted_contrast();
+                let ff_row = self.render_dropdown_field(
+                    "ctrl-font-family",
+                    "Font",
+                    &s.font_family,
+                    OpenDropdown::FontFamily,
+                    0,
+                    false,
+                    win_focused && focus_zone == FocusZone::Content && focused_ctrl == 0,
+                    theme,
+                    cx,
+                );
+                let sz_row = self.render_dropdown_field(
+                    "ctrl-font-size",
+                    "Size",
+                    &format!("{} px", s.font_size.round() as i32),
+                    OpenDropdown::FontSize,
+                    1,
+                    false,
+                    win_focused && focus_zone == FocusZone::Content && focused_ctrl == 1,
+                    theme,
+                    cx,
+                );
+                let wt_row = self.render_dropdown_field(
+                    "ctrl-font-weight",
+                    "Weight",
+                    Self::weight_label(s.font_weight),
+                    OpenDropdown::FontWeight,
+                    2,
+                    true,
+                    win_focused && focus_zone == FocusZone::Content && focused_ctrl == 2,
+                    theme,
+                    cx,
+                );
+                let cw_row = self.render_dropdown_field(
+                    "ctrl-content-width",
+                    "Line width",
+                    &Self::width_label(s.content_max_width),
+                    OpenDropdown::ContentWidth,
+                    3,
+                    true,
+                    win_focused && focus_zone == FocusZone::Content && focused_ctrl == 3,
+                    theme,
+                    cx,
+                );
 
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(px(SECTION_GAP))
                     .pb_4()
-                    .child(section_header(
-                        "Typography",
-                        "Applies live to the editor and persists atomically.",
-                        theme,
-                    ))
+                    .child(section_header("Typography", theme))
                     .child(
                         div()
-                            .p_4()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(CARD_PAD))
                             .bg(theme.surface_elevated)
                             .border_1()
                             .border_color(theme.border_idle)
                             .rounded_lg()
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .child(dropdown_row(
-                                "ctrl-font-family",
-                                "Font family",
-                                "Installed DirectWrite families (typeahead when open)",
-                                &s.font_family,
-                                open_dd == OpenDropdown::FontFamily,
-                                win_focused && focus_zone == FocusZone::Content && focused_ctrl == 0,
-                                theme,
-                                cx.entity().clone(),
-                                0,
-                                OpenDropdown::FontFamily,
-                            ))
-                            .when(open_dd == OpenDropdown::FontFamily, |this| {
-                                this.child(self.render_dropdown_list(
-                                    OpenDropdown::FontFamily,
-                                    theme,
-                                    cx,
-                                ))
-                            })
+                            .gap(px(10.0))
+                            .child(ff_row)
                             .child(div().h(px(1.0)).bg(theme.border_idle))
-                            .child(dropdown_row(
-                                "ctrl-font-size",
-                                "Font size",
-                                "Clamped 11–24 px",
-                                &format!("{} px", s.font_size.round() as i32),
-                                open_dd == OpenDropdown::FontSize,
-                                win_focused && focus_zone == FocusZone::Content && focused_ctrl == 1,
-                                theme,
-                                cx.entity().clone(),
-                                1,
-                                OpenDropdown::FontSize,
-                            ))
-                            .when(open_dd == OpenDropdown::FontSize, |this| {
-                                this.child(self.render_dropdown_list(
-                                    OpenDropdown::FontSize,
-                                    theme,
-                                    cx,
-                                ))
-                            })
+                            .child(sz_row)
                             .child(div().h(px(1.0)).bg(theme.border_idle))
-                            .child(dropdown_row(
-                                "ctrl-font-weight",
-                                "Font weight",
-                                "Clamped 300–700",
-                                Self::weight_label(s.font_weight),
-                                open_dd == OpenDropdown::FontWeight,
-                                win_focused && focus_zone == FocusZone::Content && focused_ctrl == 2,
-                                theme,
-                                cx.entity().clone(),
-                                2,
-                                OpenDropdown::FontWeight,
-                            ))
-                            .when(open_dd == OpenDropdown::FontWeight, |this| {
-                                this.child(self.render_dropdown_list(
-                                    OpenDropdown::FontWeight,
-                                    theme,
-                                    cx,
-                                ))
-                            })
+                            .child(wt_row)
                             .child(div().h(px(1.0)).bg(theme.border_idle))
-                            .child(dropdown_row(
-                                "ctrl-content-width",
-                                "Editor measure",
-                                "Maximum text line width inside editor canvas",
-                                &Self::width_label(s.content_max_width),
-                                open_dd == OpenDropdown::ContentWidth,
-                                win_focused && focus_zone == FocusZone::Content && focused_ctrl == 3,
-                                theme,
-                                cx.entity().clone(),
-                                3,
-                                OpenDropdown::ContentWidth,
-                            ))
-                            .when(open_dd == OpenDropdown::ContentWidth, |this| {
-                                this.child(self.render_dropdown_list(
-                                    OpenDropdown::ContentWidth,
-                                    theme,
-                                    cx,
-                                ))
-                            }),
+                            .child(cw_row),
                     )
-                    // Inline live-rendered specimen preview
                     .child(
                         div()
-                            .p_4()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .p(px(CARD_PAD))
                             .bg(theme.bg)
                             .border_1()
                             .border_color(theme.border_idle)
                             .rounded_lg()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
+                                    .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.text_muted)
-                                    .child("LIVE SPECIMEN"),
+                                    .child("Preview"),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .font(preview_font.clone())
                                     .text_size(px(h2_sz))
                                     .font_weight(FontWeight((s.font_weight + 200).min(800) as f32))
                                     .text_color(theme.text_primary)
-                                    .child("Quick note specimen"),
+                                    .truncate()
+                                    .child("Quick note"),
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
-                                    .flex_wrap()
-                                    .items_center()
+                                    .flex_col()
                                     .gap_1()
                                     .font(preview_font)
                                     .text_size(px(s.font_size))
                                     .line_height(px(lh))
                                     .text_color(theme.text_primary)
-                                    .child("Pack my box with five dozen liquor jugs. 0123456789")
                                     .child(
                                         div()
-                                            .px_1()
-                                            .rounded_sm()
-                                            .bg(theme.code_bg)
-                                            .font(mono_font)
-                                            .text_size(px((s.font_size * 0.90).round()))
-                                            .text_color(theme.text_primary)
-                                            .child("code"),
+                                            .w_full()
+                                            .min_w_0()
+                                            .child("Pack my box with five dozen liquor jugs."),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child("0123456789")
+                                            .child(
+                                                div()
+                                                    .px_1()
+                                                    .rounded_sm()
+                                                    .bg(theme.code_bg)
+                                                    .font(mono_font)
+                                                    .text_size(px((s.font_size * 0.90).round()))
+                                                    .text_color(theme.text_primary)
+                                                    .child("code"),
+                                            ),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(format!(
-                                        "Contrast: {body_ratio:.1}:1 body · {muted_ratio:.1}:1 muted · {:.2}× leading ({} / {} px)",
-                                        lh / s.font_size,
-                                        s.font_size.round() as i32,
-                                        lh.round() as i32
-                                    )),
                             ),
                     )
             }
             SettingsSection::Appearance => {
                 let stored_theme = self.settings.theme_id.normalized();
+                let theme_card = |idx: usize, tid: ThemeId, cx: &mut Context<Self>| {
+                    let preview = Theme::from_id(tid);
+                    let selected = stored_theme == tid;
+                    let focused =
+                        win_focused && focus_zone == FocusZone::Content && focused_ctrl == idx;
+                    let ent = cx.entity().clone();
+                    let ent_a11y = ent.clone();
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(2.0))
+                        .rounded_lg()
+                        .border(px(2.0))
+                        .border_color(if focused {
+                            as_hsla(theme.border_focused)
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("theme-card-{idx}")))
+                                .role(accesskit::Role::RadioButton)
+                                .aria_label(tid.label())
+                                .aria_position_in_set(idx + 1)
+                                .aria_size_of_set(THEME_OPTIONS.len())
+                                .aria_toggled(if selected {
+                                    accesskit::Toggled::True
+                                } else {
+                                    accesskit::Toggled::False
+                                })
+                                .when(focused, |el| el.aria_active_descendant())
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(preview.bg)
+                                .border(px(2.0))
+                                .border_color(if selected {
+                                    if is_hc { theme.accent } else { preview.accent }
+                                } else {
+                                    theme.border_control
+                                })
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .h(px(6.0))
+                                                .w_3_5()
+                                                .rounded_sm()
+                                                .bg(preview.text_primary),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(4.0))
+                                                .w_4_5()
+                                                .rounded_sm()
+                                                .bg(preview.text_muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .pt_1()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if tid == ThemeId::HighContrast {
+                                            preview.accent
+                                        } else {
+                                            preview.text_primary
+                                        })
+                                        .truncate()
+                                        .child(if selected {
+                                            format!("● {}", tid.label())
+                                        } else {
+                                            tid.label().to_owned()
+                                        }),
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    ent.update(cx, |view, cx| {
+                                        view.focus_zone = FocusZone::Content;
+                                        view.focused_control = idx;
+                                        view.select_theme(tid, cx);
+                                    });
+                                })
+                                .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                    ent_a11y.update(cx, |view, cx| {
+                                        view.focus_zone = FocusZone::Content;
+                                        view.focused_control = idx;
+                                        view.select_theme(tid, cx);
+                                    });
+                                }),
+                        )
+                };
+                let c0 = theme_card(0, THEME_OPTIONS[0], cx);
+                let c1 = theme_card(1, THEME_OPTIONS[1], cx);
+                let c2 = theme_card(2, THEME_OPTIONS[2], cx);
+                let c3 = theme_card(3, THEME_OPTIONS[3], cx);
+
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .child(section_header(
-                        "Appearance",
-                        "Choose a WCAG-verified theme preset. OS High Contrast overrides without altering your preference.",
-                        theme,
-                    ))
+                    .gap(px(SECTION_GAP))
+                    .child(section_header("Appearance", theme))
                     .child(
+                        // 2x2 grid keeps "● High Contrast" unclipped at 620 px and 740 px widths.
                         div()
                             .id("theme-radio-group")
                             .role(accesskit::Role::RadioGroup)
-                            .aria_label("Theme presets")
+                            .aria_label("Theme")
+                            .w_full()
+                            .min_w_0()
                             .flex()
-                            .flex_row()
+                            .flex_col()
                             .gap_3()
-                            .children(THEME_OPTIONS.iter().enumerate().map(|(idx, &tid)| {
-                                let preview = Theme::from_id(tid);
-                                let selected = stored_theme == tid;
-                                let focused = win_focused
-                                    && focus_zone == FocusZone::Content
-                                    && focused_ctrl == idx;
-                                let ent = cx.entity().clone();
-                                let ent_a11y = ent.clone();
-                                // Outer ring marks keyboard focus; card accent/label marks selection.
-                                div()
-                                    .p(px(2.0))
-                                    .flex_1()
-                                    .rounded_lg()
-                                    .border(px(2.0))
-                                    .border_color(if focused {
-                                        as_hsla(theme.border_focused)
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("theme-card-{idx}")))
-                                            .role(accesskit::Role::RadioButton)
-                                            .aria_label(format!("{} theme", tid.label()))
-                                            .aria_toggled(if selected {
-                                                accesskit::Toggled::True
-                                            } else {
-                                                accesskit::Toggled::False
-                                            })
-                                            .when(focused, |el| el.aria_active_descendant())
-                                            .p_3()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(preview.bg)
-                                            .border(px(2.0))
-                                            .border_color(if selected {
-                                                preview.accent
-                                            } else {
-                                                theme.border_control
-                                            })
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        div()
-                                                            .h(px(6.0))
-                                                            .w(px(52.0))
-                                                            .rounded_sm()
-                                                            .bg(preview.text_primary),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .h(px(4.0))
-                                                            .w(px(74.0))
-                                                            .rounded_sm()
-                                                            .bg(preview.text_muted),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .pt_2()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(if tid == ThemeId::HighContrast {
-                                                        preview.accent
-                                                    } else {
-                                                        preview.text_primary
-                                                    })
-                                                    .child(if selected {
-                                                        format!("● {}", tid.label())
-                                                    } else {
-                                                        tid.label().to_owned()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .text_color(preview.text_muted)
-                                                    .child(format!("{:.1}:1", preview.body_contrast())),
-                                            )
-                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                                ent.update(cx, |view, cx| {
-                                                    view.focus_zone = FocusZone::Content;
-                                                    view.focused_control = idx;
-                                                    view.select_theme(tid, cx);
-                                                });
-                                            })
-                                            .on_a11y_action(
-                                                accesskit::Action::Click,
-                                                move |_, _, cx| {
-                                                    ent_a11y.update(cx, |view, cx| {
-                                                        view.focus_zone = FocusZone::Content;
-                                                        view.focused_control = idx;
-                                                        view.select_theme(tid, cx);
-                                                    });
-                                                },
-                                            ),
-                                    )
-                            })),
+                            .child(div().w_full().min_w_0().flex().flex_row().gap_3().child(c0).child(c1))
+                            .child(div().w_full().min_w_0().flex().flex_row().gap_3().child(c2).child(c3)),
                     )
                     .when(self.os_high_contrast, |this| {
                         this.child(
                             div()
+                                .id("hc-override-status")
+                                .role(accesskit::Role::Status)
+                                .w_full()
+                                .min_w_0()
                                 .p_3()
                                 .bg(theme.surface_elevated)
-                                .border_1()
+                                .border(border_w)
                                 .border_color(theme.accent)
                                 .rounded_md()
                                 .text_size(px(12.0))
                                 .text_color(theme.text_primary)
                                 .child(format!(
-                                    "Windows High Contrast is active. Stored theme ({}) is preserved and will resume when High Contrast turns off.",
+                                    "Windows High Contrast is on. Your saved theme ({}) resumes when turned off.",
                                     stored_theme.label()
                                 )),
                         )
                     })
             }
             SettingsSection::ShortcutsPrivacy => div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .child(section_header(
-                    "Shortcuts & Privacy",
-                    "Local-only storage with zero network access or telemetry.",
-                    theme,
-                ))
+                .gap(px(SECTION_GAP))
+                .pb_4()
+                .child(section_header("Shortcuts & Privacy", theme))
+                .when_some(self.hotkey_error.clone(), |this, err| {
+                    this.child(
+                        div()
+                            .id("hotkey-error-banner")
+                            .role(accesskit::Role::Alert)
+                            .w_full()
+                            .min_w_0()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.surface_elevated)
+                            .border(border_w)
+                            .border_color(theme.error_text)
+                            .text_size(px(12.0))
+                            .text_color(theme.error_text)
+                            .child(err),
+                    )
+                })
                 .child(
                     div()
-                        .p_4()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(CARD_PAD))
                         .bg(theme.surface_elevated)
-                        .border_1()
+                        .border(border_w)
                         .border_color(theme.border_idle)
                         .rounded_lg()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(info_row("Global summon / dismiss", &self.hotkey_label, theme))
-                        .child(info_row("Open Settings", "Ctrl+,", theme))
-                        .child(info_row("Always on top (keep visible)", "Ctrl+Shift+P", theme))
-                        .child(info_row("Switch slots 1–5", "Ctrl+1..5 / Ctrl+Tab", theme))
-                        .child(info_row("Find in slot / Link", "Ctrl+F / Ctrl+K", theme))
-                        .child(info_row("Dismiss / Close dialog", "Escape", theme))
-                        .child(info_row("Quit Scratchpad", "Ctrl+Shift+Q (or tray Quit)", theme))
-                        .child(div().my_1().h(px(1.0)).bg(theme.border_idle))
-                        .child(info_row(
-                            "Data storage",
-                            "Local %LOCALAPPDATA%\\Scratchpad (CRC32C WAL)",
-                            theme,
-                        )),
+                        .child(shortcut_row("Show or hide", &self.hotkey_label, theme))
+                        .child(shortcut_row("Settings", "Ctrl+,", theme))
+                        .child(shortcut_row("Always on top", "Ctrl+Shift+P", theme))
+                        .child(shortcut_row("New tab", "Ctrl+T", theme))
+                        .child(shortcut_row("Close tab", "Ctrl+Shift+W", theme))
+                        .child(shortcut_row("Rename tab", "F2", theme))
+                        .child(shortcut_row("Switch tabs", "Ctrl/Alt+1–9, Ctrl+Tab", theme))
+                        .child(shortcut_row("Find", "Ctrl+F", theme))
+                        .child(shortcut_row("Add link", "Ctrl+K", theme))
+                        .child(shortcut_row("Hide", "Esc", theme))
+                        .child(shortcut_row("Quit", "Ctrl+Shift+Q", theme)),
                 ),
         };
 
         div()
             .id("scratchpad-settings-root")
-            .role(accesskit::Role::Dialog)
             .aria_label("Scratchpad Settings")
             .key_context("Settings")
             .track_focus(&self.focus_handle)
             .size_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .bg(theme.bg)
             .border(border_w)
             .border_color(theme.border_idle)
+            .on_mouse_down(MouseButton::Left, cx.listener(|view, _, _, cx| {
+                if view.open_dropdown != OpenDropdown::None {
+                    view.close_dropdown();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(Self::on_nav_up))
             .on_action(cx.listener(Self::on_nav_down))
             .on_action(cx.listener(Self::on_nav_prev))
@@ -1565,126 +1757,60 @@ impl Render for SettingsView {
             .child(
                 div()
                     .id("settings-content-scroll")
+                    .role(accesskit::Role::TabPanel)
+                    .aria_label(section.label())
                     .flex_1()
+                    .min_w_0()
                     .h_full()
                     .px_6()
                     .py_5()
                     .overflow_y_scroll()
+                    .track_scroll(&self.content_scroll)
                     .child(right_content),
             )
     }
 }
 
-fn section_header(title: &str, desc: &str, theme: Theme) -> impl IntoElement {
+fn section_header(title: &str, theme: Theme) -> impl IntoElement {
     div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .id(SharedString::from(format!("section-hdr-{title}")))
-                .role(accesskit::Role::Heading)
-                .aria_level(2)
-                .text_size(px(18.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.text_primary)
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .child(desc.to_owned()),
-        )
+        .id(SharedString::from(format!("section-hdr-{title}")))
+        .role(accesskit::Role::Heading)
+        .aria_level(2)
+        .text_size(px(18.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme.text_primary)
+        .child(title.to_owned())
 }
 
-fn info_row(label: &str, value: &str, theme: Theme) -> impl IntoElement {
+fn shortcut_row(label: &str, keys: &str, theme: Theme) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .text_size(px(12.0))
-        .child(div().text_color(theme.text_primary).child(label.to_owned()))
-        .child(div().text_color(theme.text_muted).child(value.to_owned()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dropdown_row(
-    id: &'static str,
-    title: &str,
-    desc: &str,
-    value: &str,
-    expanded: bool,
-    focused: bool,
-    theme: Theme,
-    entity: gpui::Entity<SettingsView>,
-    ctrl_idx: usize,
-    dd: OpenDropdown,
-) -> impl IntoElement {
-    let chevron = if expanded { "▴" } else { "▾" };
-    let ent_click = entity.clone();
-    let ent_a11y = entity;
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
+        .py(px(1.0))
+        .text_size(px(12.5))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child(title.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .child(desc.to_owned()),
-                ),
+                .flex_none()
+                .text_color(theme.text_primary)
+                .child(label.to_owned()),
         )
         .child(
             div()
-                .id(SharedString::from(id))
-                .role(accesskit::Role::ComboBox)
-                .aria_label(title.to_owned())
-                .aria_description(desc.to_owned())
-                .aria_value(value.to_owned())
-                .aria_expanded(expanded)
-                .when(focused, |el| el.aria_active_descendant())
-                .px_3()
-                .py(px(4.0))
-                .rounded_md()
-                .cursor_pointer()
+                .min_w_0()
+                .px_2()
+                .py(px(2.0))
+                .rounded_sm()
                 .bg(theme.bg)
-                .border(px(2.0))
-                .border_color(if focused || expanded {
-                    theme.border_focused
-                } else {
-                    theme.border_control
-                })
-                .text_size(px(12.0))
-                .text_color(theme.text_primary)
-                .child(format!("{value}  {chevron}"))
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    ent_click.update(cx, |view, cx| {
-                        view.focus_zone = FocusZone::Content;
-                        view.focused_control = ctrl_idx;
-                        view.open_dd(dd, cx);
-                    });
-                })
-                .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
-                    ent_a11y.update(cx, |view, cx| {
-                        view.focus_zone = FocusZone::Content;
-                        view.focused_control = ctrl_idx;
-                        view.open_dd(dd, cx);
-                    });
-                }),
+                .border_1()
+                .border_color(theme.border_idle)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.text_muted)
+                .truncate()
+                .child(keys.to_owned()),
         )
 }

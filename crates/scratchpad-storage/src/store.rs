@@ -318,18 +318,32 @@ impl DurableDocStore {
         self.dir.join(format!("{}.wal", self.stem))
     }
 
+    /// Synchronous urgent flush for `WM_QUERYENDSESSION`/`WM_ENDSESSION` bounded by `urgent_retry_budget`.
+    pub fn flush_urgent(&mut self, body: &str) -> StorageResult<CommitStats> {
+        self.commit_inner(body, true, None)
+    }
+
+    /// Synchronous urgent flush bounded by a caller-shared `deadline` across multiple stores.
+    pub fn flush_urgent_until(
+        &mut self,
+        body: &str,
+        deadline: Instant,
+    ) -> StorageResult<CommitStats> {
+        self.commit_inner(body, true, Some(deadline))
+    }
+
     /// Commits a document update durably to the WAL (`FlushFileBuffers` before returning `Ok`),
     /// triggering an atomic checkpoint when thresholds are reached.
     pub fn commit(&mut self, body: &str) -> StorageResult<CommitStats> {
-        self.commit_inner(body, false)
+        self.commit_inner(body, false, None)
     }
 
-    /// Synchronous urgent flush for `WM_QUERYENDSESSION`/`WM_ENDSESSION` bounded by `urgent_retry_budget`.
-    pub fn flush_urgent(&mut self, body: &str) -> StorageResult<CommitStats> {
-        self.commit_inner(body, true)
-    }
-
-    fn commit_inner(&mut self, body: &str, urgent: bool) -> StorageResult<CommitStats> {
+    fn commit_inner(
+        &mut self,
+        body: &str,
+        urgent: bool,
+        deadline: Option<Instant>,
+    ) -> StorageResult<CommitStats> {
         let canonical = canonicalize_lf(body);
         if canonical.len() > MAX_DOC_BYTES {
             return Err(StorageError::DocumentTooLarge {
@@ -346,7 +360,7 @@ impl DurableDocStore {
             }
         })?;
 
-        retry_io("wal_append", &self.config, urgent, || {
+        retry_io_deadline("wal_append", &self.config, urgent, deadline, || {
             self.wal.append_and_sync(&frame)
         })?;
 
@@ -434,10 +448,23 @@ impl DurableDocStore {
     }
 }
 
-fn retry_io<T, F>(
+pub(crate) fn retry_io<T, F>(
     op: &'static str,
     config: &StoreConfig,
     urgent: bool,
+    f: F,
+) -> StorageResult<T>
+where
+    F: FnMut() -> io::Result<T>,
+{
+    retry_io_deadline(op, config, urgent, None, f)
+}
+
+fn retry_io_deadline<T, F>(
+    op: &'static str,
+    config: &StoreConfig,
+    urgent: bool,
+    deadline: Option<Instant>,
     mut f: F,
 ) -> StorageResult<T>
 where
@@ -450,6 +477,7 @@ where
     };
     let cap_ms: u64 = if urgent { 50 } else { 250 };
     let started = Instant::now();
+    let effective_deadline = deadline.unwrap_or_else(|| started + budget);
     let mut backoff_ms: u64 = 5;
     let mut rng = rand::rng();
 
@@ -460,12 +488,13 @@ where
                 if StorageError::is_non_retryable_io(&err) || !StorageError::is_retryable_io(&err) {
                     return Err(StorageError::classify_io(op, err, None));
                 }
-                if attempt == config.max_retry_attempts || started.elapsed() >= budget {
+                let now = Instant::now();
+                if attempt == config.max_retry_attempts || now >= effective_deadline {
                     return Err(StorageError::LockTimeout { op, source: err });
                 }
                 let jitter = rng.random_range(0.75_f64..=1.25_f64);
                 let sleep_ms = ((backoff_ms as f64 * jitter).round() as u64).min(cap_ms);
-                let remaining = budget.saturating_sub(started.elapsed());
+                let remaining = effective_deadline.saturating_duration_since(now);
                 let sleep_dur = Duration::from_millis(sleep_ms).min(remaining);
                 if !sleep_dur.is_zero() {
                     std::thread::sleep(sleep_dur);
@@ -483,7 +512,7 @@ fn read_lock_pid(fs: &dyn FsOps, lock_path: &Path) -> Option<u32> {
     val.get("pid")?.as_u64().map(|p| p as u32)
 }
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

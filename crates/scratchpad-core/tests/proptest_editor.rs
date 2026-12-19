@@ -1,7 +1,8 @@
 use proptest::prelude::*;
 use scratchpad_core::{
-    BlockKind, InlineMarks, LineAffinity, Position, SlotDocument, VisualCaret, VisualLayout,
-    derive_slot_title, derive_slot_title_truncated, from_markdown, to_markdown,
+    BlockKind, DEFAULT_NEW_TAB_TITLE, InlineMarks, LineAffinity, Position, SlotDocument, TabId,
+    VisualCaret, VisualLayout, WorkspaceState, derive_tab_title, derive_tab_title_truncated,
+    from_markdown, to_markdown,
 };
 
 #[derive(Debug, Clone)]
@@ -296,27 +297,223 @@ fn checklist_toggle_and_find_matches_work() {
 
 #[test]
 fn tab_title_derivation_handles_headings_whitespace_empty_and_unicode() {
-    assert_eq!(derive_slot_title(&from_markdown(""), 0), "Slot 1");
-    assert_eq!(derive_slot_title(&from_markdown("   \n\n\t  "), 2), "Slot 3");
-    assert_eq!(derive_slot_title(&from_markdown("---\n\n---"), 4), "Slot 5");
+    assert_eq!(derive_tab_title(&from_markdown("")), DEFAULT_NEW_TAB_TITLE);
+    assert_eq!(
+        derive_tab_title(&from_markdown("   \n\n\t  ")),
+        DEFAULT_NEW_TAB_TITLE
+    );
+    assert_eq!(
+        derive_tab_title(&from_markdown("---\n\n---")),
+        DEFAULT_NEW_TAB_TITLE
+    );
 
     // Leading blank blocks + empty heading fall through to first non-empty heading.
     let md = "\n\n#   \n\nIntro paragraph\n\n## **Actual**\t\t`Title`  ";
-    assert_eq!(derive_slot_title(&from_markdown(md), 0), "Actual Title");
+    assert_eq!(derive_tab_title(&from_markdown(md)), "Actual Title");
 
     // Non-heading note uses first non-empty paragraph (with inline marks stripped by parser).
     let plain = "\n\nFirst *note* line\nSecond line";
-    assert_eq!(derive_slot_title(&from_markdown(plain), 1), "First note line");
+    assert_eq!(derive_tab_title(&from_markdown(plain)), "First note line");
 
     // Empty heading only falls back to body text.
     let empty_h = "#    \nBody fallback";
-    assert_eq!(derive_slot_title(&from_markdown(empty_h), 3), "Body fallback");
+    assert_eq!(derive_tab_title(&from_markdown(empty_h)), "Body fallback");
 
     // Grapheme-safe truncation on CJK, combining marks, and ZWJ emoji.
     let unicode = "# 👨‍👩‍👧‍👦 e\u{0301} 日本語テスト headings";
-    let trunc = derive_slot_title_truncated(&from_markdown(unicode), 0, 5);
+    let trunc = derive_tab_title_truncated(&from_markdown(unicode), 5);
     assert!(trunc.ends_with('…'));
     assert!(unicode_segmentation::UnicodeSegmentation::graphemes(trunc.as_str(), true).count() == 5);
+}
+
+#[derive(Debug, Clone)]
+enum TabOp {
+    Create { title: Option<String>, body: String, activate: bool },
+    Close(usize),
+    CloseActive,
+    Rename { idx: usize, title: Option<String> },
+    Move { from: usize, to: usize },
+    Switch(usize),
+    Next,
+    Prev,
+    EditActive(String),
+    Reload,
+}
+
+fn tab_op_strategy() -> impl Strategy<Value = TabOp> {
+    let title_opt = prop_oneof![
+        Just(None),
+        Just(Some("".to_owned())),
+        Just(Some("   ".to_owned())),
+        Just(Some("Work Notes".to_owned())),
+        Just(Some("Café 🚀".to_owned())),
+    ];
+    let body_opt = prop_oneof![
+        Just("".to_owned()),
+        Just("# Heading\n- item".to_owned()),
+        Just("plain line".to_owned()),
+        Just("日本語テキスト".to_owned()),
+    ];
+    prop_oneof![
+        3 => (title_opt.clone(), body_opt.clone(), any::<bool>())
+            .prop_map(|(title, body, activate)| TabOp::Create { title, body, activate }),
+        2 => (0usize..16).prop_map(TabOp::Close),
+        2 => Just(TabOp::CloseActive),
+        2 => (0usize..16, title_opt).prop_map(|(idx, title)| TabOp::Rename { idx, title }),
+        2 => (0usize..16, 0usize..16).prop_map(|(from, to)| TabOp::Move { from, to }),
+        2 => (0usize..16).prop_map(TabOp::Switch),
+        1 => Just(TabOp::Next),
+        1 => Just(TabOp::Prev),
+        2 => body_opt.prop_map(TabOp::EditActive),
+        1 => Just(TabOp::Reload),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 2_000,
+        max_shrink_iters: 128,
+        .. ProptestConfig::default()
+    })]
+
+    #[test]
+    fn dynamic_tab_state_machine_preserves_invariants_and_reload_fidelity(
+        ops in prop::collection::vec(tab_op_strategy(), 1..40)
+    ) {
+        let mut ws = WorkspaceState::new();
+        let mut next_seq = 2u64;
+        ws.assert_invariants();
+
+        for op in ops {
+            match op {
+                TabOp::Create { title, body, activate } => {
+                    let prev_active = ws.active_tab_id().clone();
+                    let id = TabId::from_seq(next_seq);
+                    next_seq += 1;
+                    let created = ws.create_tab(id.clone(), title, &body, activate).unwrap();
+                    if activate {
+                        prop_assert_eq!(ws.active_tab_index(), created);
+                        prop_assert_eq!(ws.active_tab_id(), &id);
+                    } else {
+                        prop_assert_eq!(ws.active_tab_id(), &prev_active);
+                    }
+                }
+                TabOp::Close(raw_idx) => {
+                    if ws.tab_count() > 0 {
+                        let idx = raw_idx % ws.tab_count();
+                        let prev_len = ws.tab_count();
+                        let repl = TabId::from_seq(next_seq);
+                        let outcome = ws.close_tab(idx, repl.clone()).unwrap();
+                        if prev_len == 1 {
+                            next_seq += 1;
+                            prop_assert_eq!(ws.tab_count(), 1);
+                            prop_assert_eq!(outcome.replacement_created.as_ref(), Some(&repl));
+                            prop_assert_eq!(ws.active_tab_id(), &repl);
+                        } else {
+                            prop_assert_eq!(ws.tab_count(), prev_len - 1);
+                            prop_assert!(outcome.replacement_created.is_none());
+                            prop_assert!(ws.index_of_id(&outcome.closed_id).is_none());
+                        }
+                    }
+                }
+                TabOp::CloseActive => {
+                    let idx = ws.active_tab_index();
+                    let prev_len = ws.tab_count();
+                    let repl = TabId::from_seq(next_seq);
+                    let outcome = ws.close_tab(idx, repl.clone()).unwrap();
+                    if prev_len == 1 {
+                        next_seq += 1;
+                        prop_assert_eq!(ws.tab_count(), 1);
+                        prop_assert_eq!(ws.active_tab_id(), &repl);
+                    } else {
+                        prop_assert_eq!(ws.tab_count(), prev_len - 1);
+                        prop_assert!(ws.index_of_id(&outcome.closed_id).is_none());
+                    }
+                }
+                TabOp::Rename { idx, title } => {
+                    if ws.tab_count() > 0 {
+                        let i = idx % ws.tab_count();
+                        ws.rename_tab(i, title);
+                    }
+                }
+                TabOp::Move { from, to } => {
+                    let len = ws.tab_count();
+                    let active_id = ws.active_tab_id().clone();
+                    ws.move_tab(from % len, to % len);
+                    // Active tab identity must survive reordering.
+                    prop_assert_eq!(ws.active_tab_id(), &active_id);
+                }
+                TabOp::Switch(idx) => {
+                    let len = ws.tab_count();
+                    ws.switch_tab(idx % len);
+                }
+                TabOp::Next => {
+                    ws.next_tab();
+                }
+                TabOp::Prev => {
+                    ws.prev_tab();
+                }
+                TabOp::EditActive(s) => {
+                    ws.active_mut().insert_text(&s);
+                }
+                TabOp::Reload => {
+                    let snapshot: Vec<(TabId, Option<String>, String)> = ws
+                        .tabs()
+                        .iter()
+                        .map(|t| (t.id.clone(), t.custom_title.clone(), t.doc.to_markdown()))
+                        .collect();
+                    let active_id = ws.active_tab_id().clone();
+                    let reloaded = WorkspaceState::from_tabs(snapshot.clone(), Some(&active_id));
+                    reloaded.assert_invariants();
+                    prop_assert_eq!(reloaded.tab_count(), ws.tab_count());
+                    prop_assert_eq!(reloaded.active_tab_id(), &active_id);
+                    for (idx, (id, title, md)) in snapshot.iter().enumerate() {
+                        prop_assert_eq!(&reloaded.tabs()[idx].id, id);
+                        prop_assert_eq!(&reloaded.tabs()[idx].custom_title, title);
+                        prop_assert_eq!(&reloaded.tabs()[idx].doc.to_markdown(), md);
+                    }
+                    ws = reloaded;
+                }
+            }
+            ws.assert_invariants();
+        }
+    }
+}
+
+#[test]
+fn tab_id_rejects_unsafe_names_and_duplicates() {
+    for bad in [
+        "",
+        "..",
+        "../evil",
+        "a/b",
+        "a\\b",
+        "CON",
+        "nul",
+        "meta",
+        "manifest",
+        "tab\0x",
+        "tab space",
+    ] {
+        assert!(!TabId::is_safe(bad), "expected unsafe: {bad:?}");
+    }
+    assert!(TabId::is_safe("tab-1"));
+    assert!(TabId::is_safe("tab_42"));
+
+    let mut ws = WorkspaceState::from_tabs(
+        vec![
+            (TabId("tab-1".into()), None, "one".into()),
+            (TabId("tab-1".into()), None, "dup".into()),
+            (TabId("../bad".into()), None, "evil".into()),
+            (TabId("tab-2".into()), Some("Custom".into()), "two".into()),
+        ],
+        Some(&TabId("tab-2".into())),
+    );
+    ws.assert_invariants();
+    assert_eq!(ws.tab_count(), 2);
+    assert_eq!(ws.active_tab_id().as_str(), "tab-2");
+    assert_eq!(ws.tab_title(1), "Custom");
+    assert!(ws.create_tab(TabId("tab-1".into()), None, "dup", true).is_none());
 }
 
 #[test]
