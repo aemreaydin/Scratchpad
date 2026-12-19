@@ -1,8 +1,8 @@
 use crate::{
-    AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, PlatformError,
-    ProcessMemorySnapshot, StartupRegistrar, VisibilityState, WindowController,
-    compute_clamped_monitor_rect, format_startup_command, is_allowed_external_url,
-    startup_command_matches_exe,
+    AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, PhysicalRect, PlatformError,
+    ProcessMemorySnapshot, StartupRegistrar, VisibilityState, WindowAnchor, WindowController,
+    clamp_drag_monitor_rect, clamp_manual_monitor_rect, compute_clamped_monitor_rect,
+    format_startup_command, is_allowed_external_url, startup_command_matches_exe,
 };
 use async_channel::{Receiver, Sender};
 use std::path::Path;
@@ -12,14 +12,14 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED,
-    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::DataExchange::{
@@ -58,7 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
     DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW,
     GWLP_USERDATA, GetCaretBlinkTime, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HWND_NOTOPMOST,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HICON,
+    HWND_NOTOPMOST,
     HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LoadIconW,
     LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG, SMTO_BLOCK,
@@ -902,6 +903,51 @@ impl Win32WindowController {
         }
         true
     }
+    unsafe fn apply_rect_with_dpi_reassert(hwnd: HWND, rect: PhysicalRect, target_dpi: u32) {
+        unsafe {
+            let old_dpi = GetDpiForWindow(hwnd);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            // Moving across monitors with different DPIs fires WM_DPICHANGED synchronously,
+            // where GPUI applies Windows' suggested rect; enforce exact clamped rcWork bounds once more.
+            if old_dpi != 0 && old_dpi != target_dpi {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+    }
+
+    unsafe fn monitor_work_and_dpi(
+        hmon: windows::Win32::Graphics::Gdi::HMONITOR,
+    ) -> Option<(RECT, u32)> {
+        unsafe {
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return None;
+            }
+            let mut dpi_x = 96u32;
+            let mut dpi_y = 96u32;
+            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+            Some((mi.rcWork, dpi_x))
+        }
+    }
 }
 
 impl WindowController for Win32WindowController {
@@ -919,7 +965,12 @@ impl WindowController for Win32WindowController {
         }
     }
 
-    fn position_on_cursor_monitor(&self, raw_handle: isize, logical_size: LogicalSize) {
+    fn position_on_cursor_monitor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        anchor: WindowAnchor,
+    ) {
         let hwnd = HWND(raw_handle as *mut _);
         unsafe {
             let mut pt = POINT::default();
@@ -927,50 +978,141 @@ impl WindowController for Win32WindowController {
                 return;
             }
             let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+            let Some((work, dpi_x)) = Self::monitor_work_and_dpi(hmon) else {
+                return;
             };
-            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let rect = compute_clamped_monitor_rect(
+                work.left,
+                work.top,
+                work.right,
+                work.bottom,
+                dpi_x as f32 / 96.0,
+                logical_size,
+                anchor,
+            );
+            Self::apply_rect_with_dpi_reassert(hwnd, rect, dpi_x);
+        }
+    }
+
+    fn position_on_window_monitor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        anchor: WindowAnchor,
+    ) {
+        let hwnd = HWND(raw_handle as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
                 return;
             }
-            let mut dpi_x = 96u32;
-            let mut dpi_y = 96u32;
-            let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
-            let scale = dpi_x as f32 / 96.0;
-
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let Some((work, dpi_x)) = Self::monitor_work_and_dpi(hmon) else {
+                return;
+            };
             let rect = compute_clamped_monitor_rect(
-                mi.rcWork.left,
-                mi.rcWork.top,
-                mi.rcWork.right,
-                mi.rcWork.bottom,
+                work.left,
+                work.top,
+                work.right,
+                work.bottom,
+                dpi_x as f32 / 96.0,
+                logical_size,
+                anchor,
+            );
+            Self::apply_rect_with_dpi_reassert(hwnd, rect, dpi_x);
+        }
+    }
+
+    fn position_at_manual_origin(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Option<PhysicalRect> {
+        let hwnd = HWND(raw_handle as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return None;
+            }
+            let probe = POINT {
+                x: origin_x + (logical_size.width * 0.5).round() as i32,
+                y: origin_y + 16,
+            };
+            let hmon = MonitorFromPoint(probe, MONITOR_DEFAULTTONEAREST);
+            let (work, dpi_x) = Self::monitor_work_and_dpi(hmon)?;
+            let rect = clamp_manual_monitor_rect(
+                work.left,
+                work.top,
+                work.right,
+                work.bottom,
+                dpi_x as f32 / 96.0,
+                logical_size,
+                (origin_x, origin_y),
+            );
+            Self::apply_rect_with_dpi_reassert(hwnd, rect, dpi_x);
+            Some(rect)
+        }
+    }
+
+    fn drag_window_to_cursor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        grab_frac_x: f32,
+        grab_offset_y: i32,
+    ) -> Option<PhysicalRect> {
+        let hwnd = HWND(raw_handle as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return None;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            let (work, dpi_x) = Self::monitor_work_and_dpi(hmon)?;
+            let scale = (dpi_x as f32 / 96.0).clamp(0.5, 4.0);
+            let work_w = (work.right - work.left).max(1);
+            let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
+            let raw_x = pt.x - (grab_frac_x.clamp(0.0, 1.0) * w as f32).round() as i32;
+            let raw_y = pt.y - grab_offset_y;
+            let rect = clamp_drag_monitor_rect(
+                work.left,
+                work.top,
+                work.right,
+                work.bottom,
                 scale,
                 logical_size,
+                (raw_x, raw_y),
             );
+            Self::apply_rect_with_dpi_reassert(hwnd, rect, dpi_x);
+            Some(rect)
+        }
+    }
 
-            let old_dpi = GetDpiForWindow(hwnd);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                rect.x,
-                rect.y,
-                rect.width,
-                rect.height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            // Moving across monitors with different DPIs fires WM_DPICHANGED synchronously,
-            // where GPUI applies Windows' suggested rect; enforce exact clamped rcWork bounds once more.
-            if old_dpi != 0 && old_dpi != dpi_x {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    rect.x,
-                    rect.y,
-                    rect.width,
-                    rect.height,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+    fn window_rect(&self, raw_handle: isize) -> Option<PhysicalRect> {
+        let hwnd = HWND(raw_handle as *mut _);
+        unsafe {
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return None;
             }
+            let mut r = RECT::default();
+            GetWindowRect(hwnd, &mut r).ok()?;
+            Some(PhysicalRect {
+                x: r.left,
+                y: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+            })
+        }
+    }
+
+    fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
+        unsafe {
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt).ok()?;
+            Some((pt.x, pt.y))
         }
     }
 

@@ -5,7 +5,15 @@ use gpui::{
     prelude::*, px,
 };
 use scratchpad_platform::StartupRegistrar;
-use scratchpad_storage::{AppSettings, ThemeId};
+use scratchpad_storage::{AppSettings, ThemeId, WindowCorner};
+
+const WINDOW_CORNER_OPTIONS: [WindowCorner; 5] = [
+    WindowCorner::BottomLeft,
+    WindowCorner::BottomRight,
+    WindowCorner::TopLeft,
+    WindowCorner::TopRight,
+    WindowCorner::Center,
+];
 use std::sync::Arc;
 
 actions!(
@@ -198,7 +206,7 @@ impl SettingsView {
 
     fn control_count(&self) -> usize {
         match self.section {
-            SettingsSection::General => 1,
+            SettingsSection::General => 1 + WINDOW_CORNER_OPTIONS.len(),
             SettingsSection::Typography => 4,
             SettingsSection::Appearance => THEME_OPTIONS.len(),
             SettingsSection::ShortcutsPrivacy => 0,
@@ -312,6 +320,12 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn select_window_corner(&mut self, corner: WindowCorner, cx: &mut Context<Self>) {
+        self.settings.window_corner = corner.normalized();
+        self.emit_change(cx);
+        cx.notify();
+    }
+
     fn run_activate(&mut self, cx: &mut Context<Self>) {
         if self.open_dropdown != OpenDropdown::None {
             let dd = self.open_dropdown;
@@ -331,6 +345,10 @@ impl SettingsView {
             SettingsSection::General => {
                 if self.focused_control == 0 {
                     self.toggle_launch_at_login(cx);
+                } else if let Some(&corner) =
+                    WINDOW_CORNER_OPTIONS.get(self.focused_control.saturating_sub(1))
+                {
+                    self.select_window_corner(corner, cx);
                 }
             }
             SettingsSection::Typography => match self.focused_control {
@@ -418,6 +436,12 @@ impl SettingsView {
         if self.open_dropdown != OpenDropdown::None {
             self.dropdown_cursor = 0;
             cx.notify();
+        } else if self.section == SettingsSection::General
+            && self.focus_zone == FocusZone::Content
+            && self.focused_control >= 1
+        {
+            self.focused_control = 1;
+            cx.notify();
         }
     }
 
@@ -425,6 +449,12 @@ impl SettingsView {
         if self.open_dropdown != OpenDropdown::None {
             let len = self.dropdown_len(self.open_dropdown);
             self.dropdown_cursor = len.saturating_sub(1);
+            cx.notify();
+        } else if self.section == SettingsSection::General
+            && self.focus_zone == FocusZone::Content
+            && self.focused_control >= 1
+        {
+            self.focused_control = WINDOW_CORNER_OPTIONS.len();
             cx.notify();
         }
     }
@@ -435,9 +465,12 @@ impl SettingsView {
             cx.notify();
             return;
         }
-        if self.section == SettingsSection::Appearance
+        if (self.section == SettingsSection::Appearance
             && self.focus_zone == FocusZone::Content
-            && self.focused_control > 0
+            && self.focused_control > 0)
+            || (self.section == SettingsSection::General
+                && self.focus_zone == FocusZone::Content
+                && self.focused_control > 1)
         {
             self.focused_control -= 1;
         } else {
@@ -453,8 +486,11 @@ impl SettingsView {
         if self.focus_zone == FocusZone::Rail && self.control_count() > 0 {
             self.focus_zone = FocusZone::Content;
             self.focused_control = 0;
-        } else if self.section == SettingsSection::Appearance
-            && self.focused_control + 1 < THEME_OPTIONS.len()
+        } else if (self.section == SettingsSection::Appearance
+            && self.focused_control + 1 < THEME_OPTIONS.len())
+            || (self.section == SettingsSection::General
+                && self.focused_control >= 1
+                && self.focused_control < WINDOW_CORNER_OPTIONS.len())
         {
             self.focused_control += 1;
         }
@@ -979,6 +1015,152 @@ impl Render for SettingsView {
                                 )
                             })
                             .child(div().h(px(1.0)).bg(theme.border_idle))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child("Opening position"),
+                                            )
+                                            .when(
+                                                self.settings.window_corner == WindowCorner::Free,
+                                                |this| {
+                                                    this.child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child("Manually placed (dragged)"),
+                                                    )
+                                                },
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_muted)
+                                            .child(
+                                                "Monitor corner where the popup appears when summoned. Independent of Always on top (Ctrl+Shift+P).",
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("window-corner-group")
+                                            .role(accesskit::Role::RadioGroup)
+                                            .aria_label("Opening position")
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(WINDOW_CORNER_OPTIONS.iter().enumerate().map(
+                                                |(idx, &corner)| {
+                                                    let selected =
+                                                        self.settings.window_corner == corner;
+                                                    let item_focused =
+                                                        self.focus_zone == FocusZone::Content
+                                                            && self.focused_control == idx + 1;
+                                                    let ent_click = cx.entity().clone();
+                                                    let ent_a11y = ent_click.clone();
+                                                    div()
+                                                        .p(px(2.0))
+                                                        .rounded(px(8.0))
+                                                        .border(px(2.0))
+                                                        .border_color(if item_focused {
+                                                            as_hsla(theme.border_focused)
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "corner-option-{idx}"
+                                                                )))
+                                                                .role(accesskit::Role::RadioButton)
+                                                                .aria_label(corner.label())
+                                                                .aria_toggled(if selected {
+                                                                    accesskit::Toggled::True
+                                                                } else {
+                                                                    accesskit::Toggled::False
+                                                                })
+                                                                .when(item_focused, |el| {
+                                                                    el.aria_active_descendant()
+                                                                })
+                                                                .px_3()
+                                                                .py_1p5()
+                                                                .rounded(px(6.0))
+                                                                .cursor_pointer()
+                                                                .bg(if selected {
+                                                                    theme.accent
+                                                                } else {
+                                                                    theme.bg
+                                                                })
+                                                                .border_1()
+                                                                .border_color(if selected {
+                                                                    theme.accent
+                                                                } else {
+                                                                    theme.border_control
+                                                                })
+                                                                .text_size(px(12.0))
+                                                                .font_weight(if selected {
+                                                                    FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if selected {
+                                                                    theme.accent_text
+                                                                } else {
+                                                                    theme.text_primary
+                                                                })
+                                                                .child(corner.label())
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    move |_, _, cx| {
+                                                                        ent_click.update(
+                                                                            cx,
+                                                                            |view, cx| {
+                                                                                view.focus_zone =
+                                                                                    FocusZone::Content;
+                                                                                view.focused_control =
+                                                                                    idx + 1;
+                                                                                view.select_window_corner(
+                                                                                    corner, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                )
+                                                                .on_a11y_action(
+                                                                    accesskit::Action::Click,
+                                                                    move |_, _, cx| {
+                                                                        ent_a11y.update(
+                                                                            cx,
+                                                                            |view, cx| {
+                                                                                view.focus_zone =
+                                                                                    FocusZone::Content;
+                                                                                view.focused_control =
+                                                                                    idx + 1;
+                                                                                view.select_window_corner(
+                                                                                    corner, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(div().h(px(1.0)).bg(theme.border_idle))
                             .child(info_row(
                                 "Background tray icon",
                                 if self.tray_active {
@@ -1341,7 +1523,7 @@ impl Render for SettingsView {
                         .gap_2()
                         .child(info_row("Global summon / dismiss", &self.hotkey_label, theme))
                         .child(info_row("Open Settings", "Ctrl+,", theme))
-                        .child(info_row("Pin always on top", "Ctrl+Shift+P", theme))
+                        .child(info_row("Always on top (keep visible)", "Ctrl+Shift+P", theme))
                         .child(info_row("Switch slots 1–5", "Ctrl+1..5 / Ctrl+Tab", theme))
                         .child(info_row("Find in slot / Link", "Ctrl+F / Ctrl+K", theme))
                         .child(info_row("Dismiss / Close dialog", "Escape", theme))

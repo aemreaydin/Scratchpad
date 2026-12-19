@@ -3,12 +3,18 @@ use crate::view::ScratchpadView;
 use gpui::{
     App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity, Font,
     FontStyle, FontWeight, GlobalElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Style, TextRun, UnderlineStyle, Window, fill, point, px,
-    quad, relative, size,
+    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    WrappedLine, WrappedLineLayout, fill, point, px, quad, relative, size,
 };
-use scratchpad_core::{Block, BlockKind, InlineMarks, MatchSpan, Position};
+use scratchpad_core::{
+    Block, BlockKind, InlineMarks, LineAffinity, MatchSpan, Position, VisualCaret, VisualLayout,
+};
 use scratchpad_storage::AppSettings;
 use std::ops::Range;
+use std::sync::Arc;
+
+const MIN_WRAP_WIDTH: f32 = 48.0;
+const CARET_WIDTH: f32 = 2.0;
 
 #[derive(Debug, Clone)]
 pub struct EditorTypography {
@@ -44,23 +50,167 @@ impl EditorTypography {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VisualRow {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub start_x: Pixels,
+    pub end_x: Pixels,
+}
+
+impl VisualRow {
+    pub fn width(self) -> Pixels {
+        (self.end_x - self.start_x).max(px(0.0))
+    }
+}
+
+fn build_visual_rows(layout: &WrappedLineLayout) -> Vec<VisualRow> {
+    let unwrapped = &layout.unwrapped_layout;
+    let total_len = unwrapped.len;
+    let mut rows = Vec::with_capacity(layout.wrap_boundaries.len() + 1);
+    let mut start_idx = 0usize;
+    let mut start_x = px(0.0);
+
+    for wb in &layout.wrap_boundaries {
+        let Some(run) = unwrapped.runs.get(wb.run_ix) else {
+            continue;
+        };
+        let Some(glyph) = run.glyphs.get(wb.glyph_ix) else {
+            continue;
+        };
+        let end_idx = glyph.index.min(total_len);
+        let end_x = glyph.position.x.max(start_x);
+        rows.push(VisualRow {
+            byte_start: start_idx,
+            byte_end: end_idx,
+            start_x,
+            end_x,
+        });
+        start_idx = end_idx;
+        start_x = end_x;
+    }
+
+    rows.push(VisualRow {
+        byte_start: start_idx,
+        byte_end: total_len,
+        start_x,
+        end_x: unwrapped.width.max(start_x),
+    });
+    rows
+}
+
 #[derive(Clone)]
 pub struct LaidOutBlock {
     pub block_index: usize,
     pub bounds: Bounds<Pixels>,
     pub text_origin: Point<Pixels>,
+    pub wrap_width: Pixels,
     pub line_height: Pixels,
-    pub shaped: ShapedLine,
+    pub layout: Arc<WrappedLineLayout>,
+    pub rows: Vec<VisualRow>,
+    pub is_placeholder: bool,
     pub checkbox_hit_rect: Option<Bounds<Pixels>>,
+}
+
+impl LaidOutBlock {
+    fn effective_len(&self) -> usize {
+        if self.is_placeholder {
+            0
+        } else {
+            self.layout.len()
+        }
+    }
+
+    fn row_index_for_offset(&self, offset: usize, affinity: LineAffinity) -> usize {
+        if self.rows.len() <= 1 {
+            return 0;
+        }
+        let off = offset.min(self.effective_len());
+        for (ix, row) in self.rows.iter().enumerate() {
+            if off < row.byte_end {
+                return ix;
+            }
+            if off == row.byte_end {
+                let is_last = ix + 1 >= self.rows.len();
+                if is_last || affinity == LineAffinity::Upstream {
+                    return ix;
+                }
+                return ix + 1;
+            }
+        }
+        self.rows.len() - 1
+    }
+
+    fn local_x_for_offset(&self, row_ix: usize, offset: usize) -> Pixels {
+        let Some(row) = self.rows.get(row_ix) else {
+            return px(0.0);
+        };
+        let off = offset.clamp(row.byte_start, row.byte_end);
+        let raw_x = self.layout.unwrapped_layout.x_for_index(off);
+        (raw_x - row.start_x).clamp(px(0.0), self.wrap_width)
+    }
+
+    fn caret_rect_for(&self, offset: usize, affinity: LineAffinity) -> Bounds<Pixels> {
+        let off = if self.is_placeholder {
+            0
+        } else {
+            offset.min(self.layout.len())
+        };
+        let row_ix = self.row_index_for_offset(off, affinity);
+        let local_x = self.local_x_for_offset(row_ix, off);
+        let max_caret_x = (self.text_origin.x + self.wrap_width - px(CARET_WIDTH)).max(self.text_origin.x);
+        let x = (self.text_origin.x + local_x).clamp(self.text_origin.x, max_caret_x);
+        let y = self.text_origin.y + self.line_height * row_ix as f32;
+        Bounds::new(
+            point(x, y + px(1.0)),
+            size(px(CARET_WIDTH), (self.line_height - px(2.0)).max(px(1.0))),
+        )
+    }
+
+    fn closest_offset_on_row(&self, row_ix: usize, rel_x: Pixels) -> (usize, LineAffinity) {
+        if self.is_placeholder || self.rows.is_empty() {
+            return (0, LineAffinity::Downstream);
+        }
+        let clamped_row = row_ix.min(self.rows.len() - 1);
+        let row = self.rows[clamped_row];
+        let clamped_rel_x = rel_x.max(px(0.0));
+        let row_w = row.width();
+        if clamped_rel_x >= row_w {
+            let affinity = if clamped_row + 1 < self.rows.len() {
+                LineAffinity::Upstream
+            } else {
+                LineAffinity::Downstream
+            };
+            return (row.byte_end, affinity);
+        }
+        let target_x = row.start_x + clamped_rel_x;
+        let idx = self
+            .layout
+            .unwrapped_layout
+            .closest_index_for_x(target_x)
+            .clamp(row.byte_start, row.byte_end);
+        let affinity = if idx == row.byte_end && clamped_row + 1 < self.rows.len() {
+            LineAffinity::Upstream
+        } else {
+            LineAffinity::Downstream
+        };
+        (idx, affinity)
+    }
 }
 
 #[derive(Default, Clone)]
 pub struct EditorLayoutSnapshot {
     pub canvas_bounds: Bounds<Pixels>,
+    pub total_content_height: f32,
     pub blocks: Vec<LaidOutBlock>,
 }
 
 impl EditorLayoutSnapshot {
+    pub fn max_scroll(&self) -> f32 {
+        let viewport_h = f32::from(self.canvas_bounds.size.height).max(1.0);
+        (self.total_content_height - viewport_h).max(0.0)
+    }
+
     pub fn hit_test_checkbox(&self, pt: Point<Pixels>) -> Option<usize> {
         for b in &self.blocks {
             if let Some(rect) = b.checkbox_hit_rect
@@ -72,9 +222,9 @@ impl EditorLayoutSnapshot {
         None
     }
 
-    pub fn hit_test_position(&self, pt: Point<Pixels>) -> Position {
+    pub fn hit_test_position_with_affinity(&self, pt: Point<Pixels>) -> (Position, LineAffinity) {
         if self.blocks.is_empty() {
-            return Position::new(0, 0);
+            return (Position::new(0, 0), LineAffinity::Downstream);
         }
         let target = self
             .blocks
@@ -88,18 +238,177 @@ impl EditorLayoutSnapshot {
                 }
             })
             .unwrap();
-        let rel_x = (pt.x - target.text_origin.x).max(px(0.0));
-        let idx = target.shaped.closest_index_for_x(rel_x);
-        Position::new(target.block_index, idx)
+        let lh = f32::from(target.line_height).max(1.0);
+        let rel_y = f32::from(pt.y - target.text_origin.y).max(0.0);
+        let row_ix = (rel_y / lh).floor() as usize;
+        let rel_x = pt.x - target.text_origin.x;
+        let (idx, affinity) = target.closest_offset_on_row(row_ix, rel_x);
+        (Position::new(target.block_index, idx), affinity)
     }
 
-    pub fn caret_bounds(&self, pos: Position) -> Option<Bounds<Pixels>> {
+    pub fn hit_test_position(&self, pt: Point<Pixels>) -> Position {
+        self.hit_test_position_with_affinity(pt).0
+    }
+
+    pub fn caret_bounds(&self, pos: Position, affinity: LineAffinity) -> Option<Bounds<Pixels>> {
         let b = self.blocks.get(pos.block)?;
-        let x = b.text_origin.x + b.shaped.x_for_index(pos.offset.min(b.shaped.text.len()));
-        Some(Bounds::new(
-            point(x, b.text_origin.y),
-            size(px(2.0), b.line_height),
+        Some(b.caret_rect_for(pos.offset, affinity))
+    }
+
+    /// Computes clamped visual selection rectangles shared between painting and IME bounds queries.
+    pub fn selection_rects(&self, start: Position, end: Position) -> Vec<Bounds<Pixels>> {
+        let (sel_start, sel_end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if sel_start == sel_end {
+            return Vec::new();
+        }
+        let mut rects = Vec::new();
+        for b in &self.blocks {
+            if b.block_index < sel_start.block || b.block_index > sel_end.block {
+                continue;
+            }
+            let block_len = b.effective_len();
+            let s_off = if b.block_index == sel_start.block {
+                sel_start.offset.min(block_len)
+            } else {
+                0
+            };
+            let e_off = if b.block_index == sel_end.block {
+                sel_end.offset.min(block_len)
+            } else {
+                block_len
+            };
+            let right_limit = b.text_origin.x + b.wrap_width;
+            let row_count = b.rows.len();
+
+            for (row_ix, row) in b.rows.iter().enumerate() {
+                let is_last_row = row_ix + 1 >= row_count;
+                let extends_past_row = e_off > row.byte_end;
+                let extends_past_block = b.block_index < sel_end.block && is_last_row;
+
+                if e_off < row.byte_start || s_off > row.byte_end {
+                    continue;
+                }
+                if s_off == row.byte_end && !extends_past_block {
+                    continue;
+                }
+                if e_off == row.byte_start && s_off < e_off {
+                    continue;
+                }
+
+                let lo = s_off.max(row.byte_start);
+                let hi = e_off.min(row.byte_end);
+                let x1 = (b.text_origin.x + b.local_x_for_offset(row_ix, lo))
+                    .clamp(b.text_origin.x, right_limit);
+                let mut x2 = (b.text_origin.x + b.local_x_for_offset(row_ix, hi))
+                    .clamp(b.text_origin.x, right_limit);
+                if extends_past_row || extends_past_block {
+                    x2 = (x2 + px(6.0)).min(right_limit);
+                }
+                if x2 > x1 {
+                    let y = b.text_origin.y + b.line_height * row_ix as f32;
+                    rects.push(Bounds::new(point(x1, y), size(x2 - x1, b.line_height)));
+                }
+            }
+        }
+        rects
+    }
+}
+
+impl VisualLayout for EditorLayoutSnapshot {
+    fn visual_line_up(
+        &self,
+        caret: VisualCaret,
+        target_x: Option<f32>,
+    ) -> Option<(VisualCaret, f32)> {
+        let block = self.blocks.get(caret.position.block)?;
+        let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
+        let cur_canvas_x =
+            f32::from(block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset));
+        let desired_canvas_x = target_x.unwrap_or(cur_canvas_x);
+
+        let (dst_block, dst_row_ix) = if row_ix > 0 {
+            (block, row_ix - 1)
+        } else if caret.position.block > 0 {
+            let prev = self.blocks.get(caret.position.block - 1)?;
+            (prev, prev.rows.len().saturating_sub(1))
+        } else {
+            return None;
+        };
+        let rel_x = px(desired_canvas_x) - dst_block.text_origin.x;
+        let (off, affinity) = dst_block.closest_offset_on_row(dst_row_ix, rel_x);
+        Some((
+            VisualCaret {
+                position: Position::new(dst_block.block_index, off),
+                affinity,
+            },
+            cur_canvas_x,
         ))
+    }
+
+    fn visual_line_down(
+        &self,
+        caret: VisualCaret,
+        target_x: Option<f32>,
+    ) -> Option<(VisualCaret, f32)> {
+        let block = self.blocks.get(caret.position.block)?;
+        let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
+        let cur_canvas_x =
+            f32::from(block.text_origin.x + block.local_x_for_offset(row_ix, caret.position.offset));
+        let desired_canvas_x = target_x.unwrap_or(cur_canvas_x);
+
+        let (dst_block, dst_row_ix) = if row_ix + 1 < block.rows.len() {
+            (block, row_ix + 1)
+        } else if caret.position.block + 1 < self.blocks.len() {
+            let next = self.blocks.get(caret.position.block + 1)?;
+            (next, 0)
+        } else {
+            return None;
+        };
+        let rel_x = px(desired_canvas_x) - dst_block.text_origin.x;
+        let (off, affinity) = dst_block.closest_offset_on_row(dst_row_ix, rel_x);
+        Some((
+            VisualCaret {
+                position: Position::new(dst_block.block_index, off),
+                affinity,
+            },
+            cur_canvas_x,
+        ))
+    }
+
+    fn visual_line_start(&self, caret: VisualCaret) -> VisualCaret {
+        let Some(block) = self.blocks.get(caret.position.block) else {
+            return caret;
+        };
+        let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
+        let start_off = block.rows.get(row_ix).map_or(0, |r| r.byte_start);
+        VisualCaret {
+            position: Position::new(block.block_index, start_off),
+            affinity: LineAffinity::Downstream,
+        }
+    }
+
+    fn visual_line_end(&self, caret: VisualCaret) -> VisualCaret {
+        let Some(block) = self.blocks.get(caret.position.block) else {
+            return caret;
+        };
+        let row_ix = block.row_index_for_offset(caret.position.offset, caret.affinity);
+        let is_last = row_ix + 1 >= block.rows.len();
+        let end_off = block
+            .rows
+            .get(row_ix)
+            .map_or(block.effective_len(), |r| r.byte_end);
+        VisualCaret {
+            position: Position::new(block.block_index, end_off),
+            affinity: if is_last {
+                LineAffinity::Downstream
+            } else {
+                LineAffinity::Upstream
+            },
+        }
     }
 }
 
@@ -109,10 +418,20 @@ pub struct WysiwygEditorElement {
     pub typography: EditorTypography,
 }
 
+struct PaintedBlockLine {
+    block_index: usize,
+    origin: Point<Pixels>,
+    line_height: Pixels,
+    wrap_width: Pixels,
+    block_bounds: Bounds<Pixels>,
+    wrapped: WrappedLine,
+}
+
 pub struct EditorPrepaint {
     layout: EditorLayoutSnapshot,
     quads: Vec<PaintQuad>,
     markers: Vec<(Point<Pixels>, ShapedLine, Pixels)>,
+    painted_lines: Vec<PaintedBlockLine>,
     scrollbar: Option<PaintQuad>,
 }
 
@@ -153,6 +472,7 @@ impl Element for WysiwygEditorElement {
         let view = self.view.read(cx);
         let doc = view.workspace.active();
         let selection = doc.selection();
+        let caret_affinity = doc.caret_affinity();
         let (sel_start, sel_end) = selection.ordered();
         let marked = doc.marked_range();
         let find_matches = view.find_matches.clone();
@@ -162,17 +482,18 @@ impl Element for WysiwygEditorElement {
         let theme = self.theme;
         let typo = &self.typography;
 
-        let avail_w = f32::from(bounds.size.width);
+        let avail_w = f32::from(bounds.size.width).max(1.0);
         let (content_left, content_width) =
             if typo.content_max_width > 0.0 && avail_w > typo.content_max_width {
                 let inset = ((avail_w - typo.content_max_width) * 0.5).floor();
                 (bounds.left() + px(inset), px(typo.content_max_width))
             } else {
-                (bounds.left(), bounds.size.width)
+                (bounds.left(), px(avail_w))
             };
 
         let mut quads: Vec<PaintQuad> = Vec::new();
         let mut markers: Vec<(Point<Pixels>, ShapedLine, Pixels)> = Vec::new();
+        let mut painted_lines: Vec<PaintedBlockLine> = Vec::with_capacity(doc.blocks().len());
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
 
         let base_font = Font {
@@ -210,15 +531,6 @@ impl Element for WysiwygEditorElement {
                             size(content_width, px(1.0)),
                         ),
                         theme.hr_color,
-                    ));
-                }
-                BlockKind::Blockquote => {
-                    quads.push(fill(
-                        Bounds::new(
-                            point(content_left + px(2.0), block_top + px(2.0)),
-                            size(px(3.0), px(line_h - 4.0)),
-                        ),
-                        theme.quote_bar,
                     ));
                 }
                 BlockKind::BulletList { indent } => {
@@ -300,6 +612,8 @@ impl Element for WysiwygEditorElement {
             }
 
             let text_x = content_left + px(left_gutter);
+            let effective_wrap_width =
+                px((f32::from(content_width) - left_gutter).max(MIN_WRAP_WIDTH));
             let is_placeholder = doc.is_empty() && idx == 0;
             let (display_text, runs) = if is_placeholder {
                 let placeholder =
@@ -330,77 +644,102 @@ impl Element for WysiwygEditorElement {
                 )
             };
 
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(display_text, px(font_size), &runs, None);
+            let wrapped_opt = window
+                .text_system()
+                .shape_text(
+                    display_text,
+                    px(font_size),
+                    &runs,
+                    Some(effective_wrap_width),
+                    None,
+                )
+                .ok()
+                .and_then(|mut lines| lines.drain(..).next());
 
-            if !selection.is_collapsed() && idx >= sel_start.block && idx <= sel_end.block {
-                let s_off = if idx == sel_start.block {
-                    sel_start.offset
-                } else {
-                    0
-                };
-                let e_off = if idx == sel_end.block {
-                    sel_end.offset
-                } else {
-                    block.text.len()
-                };
-                let x1 = text_x + shaped.x_for_index(s_off.min(block.text.len()));
-                let x2 = if idx < sel_end.block && e_off == block.text.len() {
-                    text_x + shaped.x_for_index(e_off) + px(6.0)
-                } else {
-                    text_x + shaped.x_for_index(e_off.min(block.text.len()))
-                };
-                if x2 > x1 {
-                    quads.push(fill(
-                        Bounds::new(point(x1, block_top), size(x2 - x1, px(line_h))),
-                        theme.selection_bg,
-                    ));
-                }
-            }
+            let layout_arc = wrapped_opt
+                .as_ref()
+                .map(|w| {
+                    Arc::new(WrappedLineLayout {
+                        unwrapped_layout: w.unwrapped_layout.clone(),
+                        wrap_boundaries: w.wrap_boundaries.clone(),
+                        wrap_width: w.wrap_width,
+                    })
+                })
+                .unwrap_or_else(|| Arc::new(WrappedLineLayout::default()));
+            let rows = build_visual_rows(&layout_arc);
+            let row_count = rows.len().max(1);
+            let block_h = px(line_h) * row_count as f32;
 
-            if show_caret && selection.is_collapsed() && selection.head.block == idx {
-                let caret_off = if is_placeholder {
-                    0
-                } else {
-                    selection.head.offset.min(block.text.len())
-                };
-                let caret_x = text_x + shaped.x_for_index(caret_off);
+            if block.kind == BlockKind::Blockquote {
                 quads.push(fill(
                     Bounds::new(
-                        point(caret_x, block_top + px(1.0)),
-                        size(px(2.0), px(line_h - 2.0)),
+                        point(content_left + px(2.0), block_top + px(2.0)),
+                        size(px(3.0), (block_h - px(4.0)).max(px(4.0))),
                     ),
-                    theme.caret,
+                    theme.quote_bar,
                 ));
             }
 
             let block_bounds = Bounds::new(
                 point(content_left, block_top),
-                size(content_width, px(line_h)),
+                size(content_width, block_h),
             );
 
-            laid_out.push(LaidOutBlock {
+            let lob = LaidOutBlock {
                 block_index: idx,
                 bounds: block_bounds,
                 text_origin: point(text_x, block_top),
+                wrap_width: effective_wrap_width,
                 line_height: px(line_h),
-                shaped,
+                layout: layout_arc,
+                rows,
+                is_placeholder,
                 checkbox_hit_rect,
-            });
+            };
 
-            cursor_y += px(line_h + bottom_margin);
+            if show_caret && selection.is_collapsed() && selection.head.block == idx {
+                quads.push(fill(
+                    lob.caret_rect_for(selection.head.offset, caret_affinity),
+                    theme.caret,
+                ));
+            }
+
+            if let Some(wrapped) = wrapped_opt {
+                painted_lines.push(PaintedBlockLine {
+                    block_index: idx,
+                    origin: point(text_x, block_top),
+                    line_height: px(line_h),
+                    wrap_width: effective_wrap_width,
+                    block_bounds,
+                    wrapped,
+                });
+            }
+
+            laid_out.push(lob);
+            cursor_y += block_h + px(bottom_margin);
+        }
+
+        let total_content_height = f32::from(cursor_y - content_start_y);
+        let snapshot = EditorLayoutSnapshot {
+            canvas_bounds: bounds,
+            total_content_height,
+            blocks: laid_out,
+        };
+
+        if !selection.is_collapsed() {
+            let sel_rects = snapshot.selection_rects(sel_start, sel_end);
+            for (insert_at, r) in sel_rects.into_iter().enumerate() {
+                quads.insert(insert_at, fill(r, theme.selection_bg));
+            }
         }
 
         // Slim vertical scrollbar thumb when content exceeds viewport.
-        let total_content_h = f32::from(cursor_y - content_start_y);
         let viewport_h = f32::from(bounds.size.height).max(1.0);
-        let scrollbar = if total_content_h > viewport_h + 2.0 {
-            let ratio = (viewport_h / total_content_h).clamp(0.1, 1.0);
+        let max_scroll = snapshot.max_scroll();
+        let scrollbar = if total_content_height > viewport_h + 2.0 {
+            let ratio = (viewport_h / total_content_height).clamp(0.1, 1.0);
             let thumb_h = (viewport_h * ratio).max(24.0);
-            let max_scroll = (total_content_h - viewport_h).max(1.0);
-            let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+            let frac = (scroll_y / max_scroll.max(1.0)).clamp(0.0, 1.0);
             let thumb_y = f32::from(bounds.top()) + frac * (viewport_h - thumb_h);
             Some(quad(
                 Bounds::new(
@@ -418,12 +757,10 @@ impl Element for WysiwygEditorElement {
         };
 
         EditorPrepaint {
-            layout: EditorLayoutSnapshot {
-                canvas_bounds: bounds,
-                blocks: laid_out,
-            },
+            layout: snapshot,
             quads,
             markers,
+            painted_lines,
             scrollbar,
         }
     }
@@ -452,21 +789,48 @@ impl Element for WysiwygEditorElement {
             }
 
             for (origin, shaped_marker, lh) in &prepaint.markers {
-                let _ = shaped_marker.paint(*origin, *lh, gpui::TextAlign::Left, None, window, cx);
+                let _ = shaped_marker.paint(*origin, *lh, TextAlign::Left, None, window, cx);
             }
 
-            for block in &prepaint.layout.blocks {
-                if block.bounds.bottom() < bounds.top() || block.bounds.top() > bounds.bottom() {
+            for line in &prepaint.painted_lines {
+                if line.block_bounds.bottom() < bounds.top()
+                    || line.block_bounds.top() > bounds.bottom()
+                {
                     continue;
                 }
-                let _ = block.shaped.paint(
-                    block.text_origin,
-                    block.line_height,
-                    gpui::TextAlign::Left,
-                    None,
-                    window,
-                    cx,
+                let clip_right = (line.origin.x + line.wrap_width).min(bounds.right());
+                let clip_bounds = Bounds::new(
+                    point(line.origin.x, bounds.top()),
+                    size(
+                        (clip_right - line.origin.x).max(px(0.0)),
+                        bounds.size.height,
+                    ),
                 );
+                let _ = line.block_index;
+                window.with_content_mask(Some(ContentMask { bounds: clip_bounds }), |window| {
+                    let _ = line.wrapped.paint_background(
+                        line.origin,
+                        line.line_height,
+                        TextAlign::Left,
+                        Some(Bounds::new(
+                            line.origin,
+                            size(line.wrap_width, line.block_bounds.size.height),
+                        )),
+                        window,
+                        cx,
+                    );
+                    let _ = line.wrapped.paint(
+                        line.origin,
+                        line.line_height,
+                        TextAlign::Left,
+                        Some(Bounds::new(
+                            line.origin,
+                            size(line.wrap_width, line.block_bounds.size.height),
+                        )),
+                        window,
+                        cx,
+                    );
+                });
             }
 
             if let Some(thumb) = prepaint.scrollbar.take() {
@@ -474,8 +838,44 @@ impl Element for WysiwygEditorElement {
             }
         });
 
-        self.view.update(cx, |view, _| {
-            view.last_layout = prepaint.layout.clone();
+        let max_scroll = prepaint.layout.max_scroll();
+        let new_snapshot = prepaint.layout.clone();
+        self.view.update(cx, |view, cx| {
+            let mut changed = false;
+            if view.pending_scroll_to_caret {
+                view.pending_scroll_to_caret = false;
+                let doc = view.workspace.active();
+                if let Some(caret_rect) =
+                    new_snapshot.caret_bounds(doc.selection().head, doc.caret_affinity())
+                {
+                    let top = f32::from(bounds.top());
+                    let bottom = f32::from(bounds.bottom());
+                    let c_top = f32::from(caret_rect.top());
+                    let c_bottom = f32::from(caret_rect.bottom());
+                    let pad = 6.0;
+                    if c_top < top + pad {
+                        let next = (view.scroll_y - (top + pad - c_top)).max(0.0);
+                        if (next - view.scroll_y).abs() > 0.5 {
+                            view.scroll_y = next;
+                            changed = true;
+                        }
+                    } else if c_bottom > bottom - pad {
+                        let next = (view.scroll_y + (c_bottom - (bottom - pad))).min(max_scroll);
+                        if (next - view.scroll_y).abs() > 0.5 {
+                            view.scroll_y = next;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if view.scroll_y > max_scroll {
+                view.scroll_y = max_scroll;
+                changed = true;
+            }
+            view.last_layout = new_snapshot;
+            if changed {
+                cx.notify();
+            }
         });
     }
 }
@@ -650,4 +1050,117 @@ fn build_block_runs(
     }
 
     (text, runs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun, WrapBoundary};
+
+    fn synthetic_wrapped_block(
+        block_index: usize,
+        text_len: usize,
+        glyph_positions: &[(usize, f32)],
+        wrap_at_glyphs: &[usize],
+        wrap_width: f32,
+        origin: (f32, f32),
+        line_height: f32,
+    ) -> LaidOutBlock {
+        let (text_origin_x, text_origin_y) = origin;
+        let glyphs: Vec<ShapedGlyph> = glyph_positions
+            .iter()
+            .map(|&(idx, x)| ShapedGlyph {
+                id: GlyphId(idx as u32),
+                index: idx,
+                position: point(px(x), px(0.0)),
+                is_emoji: false,
+            })
+            .collect();
+        let total_w = glyph_positions.last().map_or(0.0, |&(_, x)| x + 8.0);
+        let unwrapped = LineLayout {
+            font_size: px(14.0),
+            width: px(total_w),
+            ascent: px(11.0),
+            descent: px(3.0),
+            runs: vec![ShapedRun {
+                font_id: gpui::FontId(0),
+                glyphs: ShapedGlyphs::from_vec(glyphs),
+            }],
+            len: text_len,
+        };
+        let wrap_boundaries = wrap_at_glyphs
+            .iter()
+            .map(|&glyph_ix| WrapBoundary { run_ix: 0, glyph_ix })
+            .collect();
+        let layout = Arc::new(WrappedLineLayout {
+            unwrapped_layout: Arc::new(unwrapped),
+            wrap_boundaries,
+            wrap_width: Some(px(wrap_width)),
+        });
+        let rows = build_visual_rows(&layout);
+        let block_h = px(line_height) * rows.len().max(1) as f32;
+        LaidOutBlock {
+            block_index,
+            bounds: Bounds::new(
+                point(px(20.0), px(text_origin_y)),
+                size(px(wrap_width + (text_origin_x - 20.0)), block_h),
+            ),
+            text_origin: point(px(text_origin_x), px(text_origin_y)),
+            wrap_width: px(wrap_width),
+            line_height: px(line_height),
+            layout,
+            rows,
+            is_placeholder: false,
+            checkbox_hit_rect: None,
+        }
+    }
+
+    #[test]
+    fn wrapped_block_hit_test_affinity_and_clamping_across_widths() {
+        let positions: Vec<(usize, f32)> = (0..200).map(|i| (i, i as f32 * 8.0)).collect();
+        for width in [360.0f32, 480.0, 580.0, 900.0, 1200.0] {
+            let wrap_w = (width - 40.0).max(MIN_WRAP_WIDTH);
+            let chars_per_row = (wrap_w / 8.0).floor().max(1.0) as usize;
+            let mut wraps = Vec::new();
+            let mut g = chars_per_row;
+            while g < 200 {
+                wraps.push(g);
+                g += chars_per_row;
+            }
+            let block =
+                synthetic_wrapped_block(0, 200, &positions, &wraps, wrap_w, (20.0, 14.0), 22.0);
+            let snap = EditorLayoutSnapshot {
+                canvas_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(400.0))),
+                total_content_height: f32::from(block.bounds.size.height),
+                blocks: vec![block.clone()],
+            };
+
+            // Clicking far below the last row must clamp to block end, never 0.
+            let (below_pos, below_aff) =
+                snap.hit_test_position_with_affinity(point(px(width + 50.0), px(9999.0)));
+            assert_eq!(below_pos, Position::new(0, 200));
+            assert_eq!(below_aff, LineAffinity::Downstream);
+
+            // Wrap boundary affinity distinguishes end of row 0 vs start of row 1.
+            if let Some(&first_wrap) = wraps.first() {
+                let up = snap
+                    .caret_bounds(Position::new(0, first_wrap), LineAffinity::Upstream)
+                    .unwrap();
+                let down = snap
+                    .caret_bounds(Position::new(0, first_wrap), LineAffinity::Downstream)
+                    .unwrap();
+                assert!(down.top() > up.top());
+                assert!(up.right() <= block.text_origin.x + block.wrap_width);
+                assert!(down.right() <= block.text_origin.x + block.wrap_width);
+            }
+
+            // Selection rects and caret rects never extend past right content edge.
+            let rects = snap.selection_rects(Position::new(0, 0), Position::new(0, 200));
+            assert_eq!(rects.len(), block.rows.len());
+            for r in rects {
+                assert!(r.left() >= block.text_origin.x);
+                assert!(r.right() <= block.text_origin.x + block.wrap_width);
+            }
+        }
+    }
 }

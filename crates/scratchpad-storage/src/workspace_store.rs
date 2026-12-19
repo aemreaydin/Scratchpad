@@ -50,6 +50,47 @@ impl ThemeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCorner {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    Center,
+    Free,
+    #[serde(other)]
+    Unknown,
+}
+
+impl WindowCorner {
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::Unknown => Self::BottomLeft,
+            other => other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self.normalized() {
+            Self::BottomLeft => "Bottom-left",
+            Self::BottomRight => "Bottom-right",
+            Self::TopLeft => "Top-left",
+            Self::TopRight => "Top-right",
+            Self::Center => "Center",
+            Self::Free => "Free",
+            Self::Unknown => "Bottom-left",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedWindowPos {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppSettings {
@@ -60,6 +101,7 @@ pub struct AppSettings {
     /// `0.0` means auto/full window width; otherwise clamped to `320.0..=1200.0`.
     pub content_max_width: f32,
     pub theme_id: ThemeId,
+    pub window_corner: WindowCorner,
     pub launch_at_login: bool,
 }
 
@@ -72,6 +114,7 @@ impl Default for AppSettings {
             font_weight: DEFAULT_FONT_WEIGHT,
             content_max_width: DEFAULT_CONTENT_MAX_WIDTH,
             theme_id: ThemeId::Dark,
+            window_corner: WindowCorner::BottomLeft,
             launch_at_login: false,
         }
     }
@@ -102,6 +145,7 @@ impl AppSettings {
                 .clamp(MIN_CONTENT_MAX_WIDTH, MAX_CONTENT_MAX_WIDTH)
         };
         self.theme_id = self.theme_id.normalized();
+        self.window_corner = self.window_corner.normalized();
         self
     }
 }
@@ -113,6 +157,7 @@ pub struct AppMetadata {
     pub pinned: bool,
     pub window_width: f32,
     pub window_height: f32,
+    pub manual_window_pos: Option<SavedWindowPos>,
     pub settings: AppSettings,
 }
 
@@ -123,6 +168,7 @@ impl Default for AppMetadata {
             pinned: false,
             window_width: 580.0,
             window_height: 440.0,
+            manual_window_pos: None,
             settings: AppSettings::default(),
         }
     }
@@ -343,7 +389,38 @@ mod tests {
         assert_eq!(meta.settings.font_weight, 500);
         assert_eq!(meta.settings.content_max_width, MIN_CONTENT_MAX_WIDTH);
         assert_eq!(meta.settings.theme_id, ThemeId::Dark);
+        assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
+        assert!(meta.manual_window_pos.is_none());
         assert!(meta.settings.launch_at_login);
+    }
+
+    #[test]
+    fn legacy_and_unknown_window_corner_normalize_to_bottom_left() {
+        let legacy = r#"{"active_slot":0,"pinned":true,"settings":{"theme_id":"light"}}"#;
+        let meta = serde_json::from_str::<AppMetadata>(legacy)
+            .unwrap()
+            .sanitized();
+        assert!(meta.pinned);
+        assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
+        assert!(meta.manual_window_pos.is_none());
+
+        let unknown = r#"{"pinned":false,"settings":{"window_corner":"floating_mars"}}"#;
+        let meta2 = serde_json::from_str::<AppMetadata>(unknown)
+            .unwrap()
+            .sanitized();
+        assert!(!meta2.pinned);
+        assert_eq!(meta2.settings.window_corner, WindowCorner::BottomLeft);
+
+        let free = r#"{"pinned":true,"manual_window_pos":{"x":-420,"y":120},"settings":{"window_corner":"free"}}"#;
+        let meta3 = serde_json::from_str::<AppMetadata>(free)
+            .unwrap()
+            .sanitized();
+        assert!(meta3.pinned);
+        assert_eq!(meta3.settings.window_corner, WindowCorner::Free);
+        assert_eq!(
+            meta3.manual_window_pos,
+            Some(SavedWindowPos { x: -420, y: 120 })
+        );
     }
 
     #[test]

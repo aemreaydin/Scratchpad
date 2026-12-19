@@ -23,6 +23,35 @@ pub struct EditOutcome {
     pub trigger_fired: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineAffinity {
+    Upstream,
+    #[default]
+    Downstream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualCaret {
+    pub position: Position,
+    pub affinity: LineAffinity,
+}
+
+/// Minimal GPUI-free layout query seam for visual wrapped-line caret movement.
+pub trait VisualLayout {
+    fn visual_line_up(
+        &self,
+        caret: VisualCaret,
+        target_x: Option<f32>,
+    ) -> Option<(VisualCaret, f32)>;
+    fn visual_line_down(
+        &self,
+        caret: VisualCaret,
+        target_x: Option<f32>,
+    ) -> Option<(VisualCaret, f32)>;
+    fn visual_line_start(&self, caret: VisualCaret) -> VisualCaret;
+    fn visual_line_end(&self, caret: VisualCaret) -> VisualCaret;
+}
+
 #[derive(Debug, Clone)]
 struct UndoEntry {
     blocks: Vec<Block>,
@@ -34,6 +63,8 @@ struct UndoEntry {
 pub struct SlotDocument {
     blocks: Vec<Block>,
     selection: Selection,
+    caret_affinity: LineAffinity,
+    preferred_x: Option<f32>,
     active_marks: InlineMarks,
     marked_range: Option<(usize, Range<usize>)>,
     total_words: usize,
@@ -54,6 +85,8 @@ impl SlotDocument {
         Self {
             blocks: vec![Block::paragraph("")],
             selection: Selection::collapsed(Position::new(0, 0)),
+            caret_affinity: LineAffinity::Downstream,
+            preferred_x: None,
             active_marks: InlineMarks::NONE,
             marked_range: None,
             total_words: 0,
@@ -75,6 +108,8 @@ impl SlotDocument {
         Self {
             blocks,
             selection: Selection::collapsed(pos),
+            caret_affinity: LineAffinity::Downstream,
+            preferred_x: None,
             active_marks,
             marked_range: None,
             total_words,
@@ -91,6 +126,25 @@ impl SlotDocument {
 
     pub fn selection(&self) -> Selection {
         self.selection
+    }
+
+    pub fn caret_affinity(&self) -> LineAffinity {
+        self.caret_affinity
+    }
+
+    pub fn visual_caret(&self) -> VisualCaret {
+        VisualCaret {
+            position: self.selection.head,
+            affinity: self.caret_affinity,
+        }
+    }
+
+    pub fn clear_preferred_x(&mut self) {
+        self.preferred_x = None;
+    }
+
+    pub fn preferred_x(&self) -> Option<f32> {
+        self.preferred_x
     }
 
     pub fn active_marks(&self) -> InlineMarks {
@@ -1021,7 +1075,18 @@ impl SlotDocument {
     // --- Navigation & Selection ---
 
     pub fn set_cursor(&mut self, pos: Position, extend: bool) {
+        self.set_cursor_with_affinity(pos, extend, LineAffinity::Downstream);
+    }
+
+    pub fn set_cursor_with_affinity(
+        &mut self,
+        pos: Position,
+        extend: bool,
+        affinity: LineAffinity,
+    ) {
         self.marked_range = None;
+        self.preferred_x = None;
+        self.caret_affinity = affinity;
         let clamped = self.clamp_position(pos);
         if extend {
             self.selection.head = clamped;
@@ -1035,6 +1100,7 @@ impl SlotDocument {
         if self.selection.is_collapsed() {
             return false;
         }
+        self.preferred_x = None;
         self.selection = Selection::collapsed(self.selection.head);
         self.sync_active_marks();
         true
@@ -1042,6 +1108,8 @@ impl SlotDocument {
 
     pub fn select_all(&mut self) {
         self.marked_range = None;
+        self.preferred_x = None;
+        self.caret_affinity = LineAffinity::Downstream;
         let last = self.blocks.len() - 1;
         self.selection = Selection {
             anchor: Position::new(0, 0),
@@ -1143,6 +1211,43 @@ impl SlotDocument {
     pub fn move_line_end(&mut self, extend: bool) {
         let b = self.selection.head.block;
         self.set_cursor(Position::new(b, self.blocks[b].text.len()), extend);
+    }
+
+    pub fn move_up_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let caret = self.visual_caret();
+        if let Some((next, x)) = layout.visual_line_up(caret, self.preferred_x) {
+            let sticky_x = self.preferred_x.unwrap_or(x);
+            self.set_cursor_with_affinity(next.position, extend, next.affinity);
+            self.preferred_x = Some(sticky_x);
+        } else {
+            self.set_cursor_with_affinity(Position::new(0, 0), extend, LineAffinity::Downstream);
+        }
+    }
+
+    pub fn move_down_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let caret = self.visual_caret();
+        if let Some((next, x)) = layout.visual_line_down(caret, self.preferred_x) {
+            let sticky_x = self.preferred_x.unwrap_or(x);
+            self.set_cursor_with_affinity(next.position, extend, next.affinity);
+            self.preferred_x = Some(sticky_x);
+        } else {
+            let last = self.blocks.len() - 1;
+            self.set_cursor_with_affinity(
+                Position::new(last, self.blocks[last].text.len()),
+                extend,
+                LineAffinity::Downstream,
+            );
+        }
+    }
+
+    pub fn move_line_start_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let next = layout.visual_line_start(self.visual_caret());
+        self.set_cursor_with_affinity(next.position, extend, next.affinity);
+    }
+
+    pub fn move_line_end_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let next = layout.visual_line_end(self.visual_caret());
+        self.set_cursor_with_affinity(next.position, extend, next.affinity);
     }
 
     pub fn move_doc_start(&mut self, extend: bool) {
@@ -1585,6 +1690,8 @@ impl SlotDocument {
     }
 
     fn push_undo(&mut self) {
+        self.preferred_x = None;
+        self.caret_affinity = LineAffinity::Downstream;
         let entry = self.capture_undo_entry();
         if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
             self.undo_stack.remove(0);
@@ -1606,6 +1713,8 @@ impl SlotDocument {
         self.selection = entry.selection;
         self.active_marks = entry.active_marks;
         self.marked_range = None;
+        self.preferred_x = None;
+        self.caret_affinity = LineAffinity::Downstream;
         self.total_words = self.blocks.iter().map(|b| b.word_count).sum();
         self.total_chars = self.blocks.iter().map(|b| b.char_count).sum();
         self.clamp_selection();

@@ -5,8 +5,10 @@ use scratchpad_platform::windows_adapter::{
     init_process_windows,
 };
 use scratchpad_platform::{
-    HotkeyModifiers, HotkeySpec, LogicalSize, PlatformError, VisibilityState, WindowController,
-    compute_clamped_monitor_rect, is_allowed_external_url,
+    DEFAULT_WORK_AREA_MARGIN_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, HotkeyModifiers, HotkeySpec,
+    LogicalSize, PlatformError, VisibilityState, WindowAnchor, WindowController,
+    clamp_drag_monitor_rect, clamp_manual_monitor_rect, compute_clamped_monitor_rect,
+    is_allowed_external_url,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -130,9 +132,13 @@ fn mixed_dpi_monitor_work_area_clamping_math() {
             width: 580.0,
             height: 440.0,
         },
+        WindowAnchor::BottomLeft,
     );
     assert_eq!(rect.width, 870);
     assert_eq!(rect.height, 660);
+    let margin = (DEFAULT_WORK_AREA_MARGIN_LOGICAL * 1.5).round() as i32;
+    assert_eq!(rect.x, 1920 + margin);
+    assert_eq!(rect.y + rect.height, 1400 - margin);
     assert!(rect.x >= 1920 && rect.x + rect.width <= 1920 + 2560);
     assert!(rect.y >= 0 && rect.y + rect.height <= 1400);
 
@@ -147,11 +153,88 @@ fn mixed_dpi_monitor_work_area_clamping_math() {
             width: 580.0,
             height: 440.0,
         },
+        WindowAnchor::BottomLeft,
     );
     assert_eq!(small.width, 800);
     assert_eq!(small.height, 600);
     assert_eq!(small.x, 0);
     assert_eq!(small.y, 0);
+}
+
+#[test]
+fn corner_anchoring_matrix_across_dpi_taskbar_edges_and_tiny_monitors() {
+    let size = LogicalSize {
+        width: 580.0,
+        height: 440.0,
+    };
+    let anchors = [
+        WindowAnchor::BottomLeft,
+        WindowAnchor::BottomRight,
+        WindowAnchor::TopLeft,
+        WindowAnchor::TopRight,
+        WindowAnchor::Center,
+    ];
+    let scales = [1.0f32, 1.25, 1.5, 2.0, 2.5];
+    let work_areas = [
+        (0, 0, 1920, 1032),    // bottom taskbar
+        (0, 48, 1920, 1080),   // top taskbar
+        (60, 0, 1920, 1080),   // left taskbar
+        (0, 0, 1860, 1080),    // right taskbar
+        (-1920, 0, -48, 1040), // secondary monitor left of primary
+        (0, 0, 420, 320),      // monitor smaller than window
+    ];
+
+    for &(wl, wt, wr, wb) in &work_areas {
+        for &scale in &scales {
+            let margin = (DEFAULT_WORK_AREA_MARGIN_LOGICAL * scale).round() as i32;
+            for &anchor in &anchors {
+                let r = compute_clamped_monitor_rect(wl, wt, wr, wb, scale, size, anchor);
+                assert!(r.width > 0 && r.height > 0);
+                assert!(r.x >= wl, "x={r:?} wl={wl} anchor={anchor:?} scale={scale}");
+                assert!(r.y >= wt, "y={r:?} wt={wt} anchor={anchor:?} scale={scale}");
+                assert!(r.x + r.width <= wr, "right={r:?} wr={wr} anchor={anchor:?} scale={scale}");
+                assert!(r.y + r.height <= wb, "bottom={r:?} wb={wb} anchor={anchor:?} scale={scale}");
+
+                let work_w = wr - wl;
+                let work_h = wb - wt;
+                if work_w > r.width + 2 * margin && work_h > r.height + 2 * margin {
+                    match anchor {
+                        WindowAnchor::BottomLeft => {
+                            assert_eq!(r.x, wl + margin);
+                            assert_eq!(r.y + r.height, wb - margin);
+                        }
+                        WindowAnchor::BottomRight => {
+                            assert_eq!(r.x + r.width, wr - margin);
+                            assert_eq!(r.y + r.height, wb - margin);
+                        }
+                        WindowAnchor::TopLeft => {
+                            assert_eq!(r.x, wl + margin);
+                            assert_eq!(r.y, wt + margin);
+                        }
+                        WindowAnchor::TopRight => {
+                            assert_eq!(r.x + r.width, wr - margin);
+                            assert_eq!(r.y, wt + margin);
+                        }
+                        WindowAnchor::Center => {
+                            assert_eq!(r.x, wl + (work_w - r.width) / 2);
+                            assert_eq!(r.y, wt + (work_h - r.height) / 2);
+                        }
+                    }
+                }
+
+                let manual =
+                    clamp_manual_monitor_rect(wl, wt, wr, wb, scale, size, (wl - 9999, wb + 9999));
+                assert!(manual.x >= wl && manual.x + manual.width <= wr);
+                assert!(manual.y >= wt && manual.y + manual.height <= wb);
+
+                let drag =
+                    clamp_drag_monitor_rect(wl, wt, wr, wb, scale, size, (wr + 9999, wb + 9999));
+                let bar_h = ((DRAG_BAR_HEIGHT_LOGICAL * scale).round() as i32).clamp(1, work_h);
+                assert!(drag.y >= wt && drag.y + bar_h <= wb);
+                assert!(drag.x < wr && drag.x + drag.width > wl);
+            }
+        }
+    }
 }
 
 #[test]
@@ -203,6 +286,7 @@ fn win32_window_controller_show_hide_and_topmost_lifecycle() {
                 width: 560.0,
                 height: 420.0,
             },
+            WindowAnchor::BottomLeft,
         );
         ctrl.show_and_focus(raw);
         assert_eq!(

@@ -1,5 +1,8 @@
 use proptest::prelude::*;
-use scratchpad_core::{BlockKind, InlineMarks, SlotDocument, from_markdown, to_markdown};
+use scratchpad_core::{
+    BlockKind, InlineMarks, LineAffinity, Position, SlotDocument, VisualCaret, VisualLayout,
+    derive_slot_title, derive_slot_title_truncated, from_markdown, to_markdown,
+};
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -289,4 +292,124 @@ fn checklist_toggle_and_find_matches_work() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].block, 0);
     assert_eq!(&doc.blocks()[0].text[hits[0].range.clone()], "Scratchpad");
+}
+
+#[test]
+fn tab_title_derivation_handles_headings_whitespace_empty_and_unicode() {
+    assert_eq!(derive_slot_title(&from_markdown(""), 0), "Slot 1");
+    assert_eq!(derive_slot_title(&from_markdown("   \n\n\t  "), 2), "Slot 3");
+    assert_eq!(derive_slot_title(&from_markdown("---\n\n---"), 4), "Slot 5");
+
+    // Leading blank blocks + empty heading fall through to first non-empty heading.
+    let md = "\n\n#   \n\nIntro paragraph\n\n## **Actual**\t\t`Title`  ";
+    assert_eq!(derive_slot_title(&from_markdown(md), 0), "Actual Title");
+
+    // Non-heading note uses first non-empty paragraph (with inline marks stripped by parser).
+    let plain = "\n\nFirst *note* line\nSecond line";
+    assert_eq!(derive_slot_title(&from_markdown(plain), 1), "First note line");
+
+    // Empty heading only falls back to body text.
+    let empty_h = "#    \nBody fallback";
+    assert_eq!(derive_slot_title(&from_markdown(empty_h), 3), "Body fallback");
+
+    // Grapheme-safe truncation on CJK, combining marks, and ZWJ emoji.
+    let unicode = "# 👨‍👩‍👧‍👦 e\u{0301} 日本語テスト headings";
+    let trunc = derive_slot_title_truncated(&from_markdown(unicode), 0, 5);
+    assert!(trunc.ends_with('…'));
+    assert!(unicode_segmentation::UnicodeSegmentation::graphemes(trunc.as_str(), true).count() == 5);
+}
+
+#[test]
+fn visual_line_navigation_preserves_sticky_x_and_affinity() {
+    struct FakeLayout;
+    impl VisualLayout for FakeLayout {
+        fn visual_line_up(
+            &self,
+            caret: VisualCaret,
+            target_x: Option<f32>,
+        ) -> Option<(VisualCaret, f32)> {
+            let cur_x = caret.position.offset as f32 * 10.0;
+            let want = target_x.unwrap_or(cur_x);
+            if caret.position.block == 0 && caret.position.offset < 10 {
+                return None;
+            }
+            if caret.position.block == 0 {
+                let off = (want / 10.0).round() as usize;
+                return Some((
+                    VisualCaret {
+                        position: Position::new(0, off.min(10)),
+                        affinity: if off == 10 {
+                            LineAffinity::Upstream
+                        } else {
+                            LineAffinity::Downstream
+                        },
+                    },
+                    cur_x,
+                ));
+            }
+            Some((
+                VisualCaret {
+                    position: Position::new(0, 12),
+                    affinity: LineAffinity::Downstream,
+                },
+                cur_x,
+            ))
+        }
+
+        fn visual_line_down(
+            &self,
+            caret: VisualCaret,
+            target_x: Option<f32>,
+        ) -> Option<(VisualCaret, f32)> {
+            let cur_x = caret.position.offset as f32 * 10.0;
+            let want = target_x.unwrap_or(cur_x);
+            if caret.position.block == 0 && caret.position.offset >= 10 {
+                let off = (want / 10.0).round() as usize;
+                return Some((
+                    VisualCaret {
+                        position: Position::new(1, off.min(2)),
+                        affinity: LineAffinity::Downstream,
+                    },
+                    cur_x,
+                ));
+            }
+            None
+        }
+
+        fn visual_line_start(&self, caret: VisualCaret) -> VisualCaret {
+            VisualCaret {
+                position: Position::new(caret.position.block, 10),
+                affinity: LineAffinity::Downstream,
+            }
+        }
+
+        fn visual_line_end(&self, caret: VisualCaret) -> VisualCaret {
+            VisualCaret {
+                position: Position::new(caret.position.block, 10),
+                affinity: LineAffinity::Upstream,
+            }
+        }
+    }
+
+    let layout = FakeLayout;
+    let mut doc = SlotDocument::from_markdown("0123456789abcdefgh\nhi");
+    doc.set_cursor(Position::new(0, 14), false);
+    doc.move_down_visual(false, &layout);
+    assert_eq!(doc.selection().head, Position::new(1, 2));
+    assert_eq!(doc.preferred_x(), Some(140.0));
+
+    doc.move_line_start_visual(false, &layout);
+    assert_eq!(doc.caret_affinity(), LineAffinity::Downstream);
+    assert_eq!(doc.preferred_x(), None);
+
+    doc.move_line_end_visual(false, &layout);
+    assert_eq!(doc.caret_affinity(), LineAffinity::Upstream);
+    assert_eq!(doc.preferred_x(), None);
+
+    doc.move_up_visual(false, &layout);
+    assert_eq!(doc.selection().head, Position::new(0, 12));
+    assert_eq!(doc.preferred_x(), Some(20.0));
+
+    doc.move_left(false);
+    assert_eq!(doc.preferred_x(), None);
 }

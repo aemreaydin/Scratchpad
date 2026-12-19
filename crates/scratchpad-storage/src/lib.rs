@@ -17,5 +17,6 @@ pub use workspace_store::{
     AppMetadata, AppSettings, DEFAULT_CONTENT_MAX_WIDTH, DEFAULT_FONT_FAMILY, DEFAULT_FONT_SIZE,
     DEFAULT_FONT_WEIGHT, MAX_CONTENT_MAX_WIDTH, MAX_FONT_SIZE, MAX_FONT_WEIGHT,
     MIN_CONTENT_MAX_WIDTH, MIN_FONT_SIZE, MIN_FONT_WEIGHT, SETTINGS_SCHEMA_VERSION,
-    StorageBackend, ThemeId, WORKSPACE_SLOTS, WorkspaceStorage, default_storage_dir,
+    SavedWindowPos, StorageBackend, ThemeId, WORKSPACE_SLOTS, WindowCorner, WorkspaceStorage,
+    default_storage_dir,
 };

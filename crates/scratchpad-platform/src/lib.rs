@@ -158,10 +158,50 @@ pub struct ProcessMemorySnapshot {
     pub private_bytes: usize,
 }
 
+pub const DEFAULT_WORK_AREA_MARGIN_LOGICAL: f32 = 16.0;
+pub const DRAG_BAR_HEIGHT_LOGICAL: f32 = 32.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WindowAnchor {
+    #[default]
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
+    Center,
+}
+
 /// Cross-platform window control seam (Windows implemented via `windows-rs`; macOS/Linux plug in here).
 pub trait WindowController: Send + Sync {
     fn visibility_state(&self, raw_handle: isize) -> VisibilityState;
-    fn position_on_cursor_monitor(&self, raw_handle: isize, logical_size: LogicalSize);
+    fn position_on_cursor_monitor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        anchor: WindowAnchor,
+    );
+    fn position_on_window_monitor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        anchor: WindowAnchor,
+    );
+    fn position_at_manual_origin(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> Option<PhysicalRect>;
+    fn drag_window_to_cursor(
+        &self,
+        raw_handle: isize,
+        logical_size: LogicalSize,
+        grab_frac_x: f32,
+        grab_offset_y: i32,
+    ) -> Option<PhysicalRect>;
+    fn window_rect(&self, raw_handle: isize) -> Option<PhysicalRect>;
+    fn cursor_screen_pos(&self) -> Option<(i32, i32)>;
     fn show_and_focus(&self, raw_handle: isize);
     fn hide_and_restore_focus(&self, raw_handle: isize, prev_foreground: Option<isize>);
     fn set_always_on_top(&self, raw_handle: isize, topmost: bool);
@@ -170,7 +210,7 @@ pub trait WindowController: Send + Sync {
     fn is_on_battery(&self) -> bool;
 }
 
-/// Pure positioning calculation for unit testing across arbitrary monitor work areas and DPI scales.
+/// Pure anchor-aware positioning calculation inside `rcWork` with DPI-scaled margin.
 pub fn compute_clamped_monitor_rect(
     work_left: i32,
     work_top: i32,
@@ -178,6 +218,7 @@ pub fn compute_clamped_monitor_rect(
     work_bottom: i32,
     dpi_scale: f32,
     logical_size: LogicalSize,
+    anchor: WindowAnchor,
 ) -> PhysicalRect {
     let work_w = (work_right - work_left).max(1);
     let work_h = (work_bottom - work_top).max(1);
@@ -185,15 +226,76 @@ pub fn compute_clamped_monitor_rect(
     let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
     let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
 
-    // Centered horizontally, positioned slightly above vertical center (upper third feel).
-    let raw_x = work_left + (work_w - w) / 2;
-    let raw_y = work_top + ((work_h - h) as f32 * 0.32).round() as i32;
+    let margin = (DEFAULT_WORK_AREA_MARGIN_LOGICAL * scale).round() as i32;
+    let margin_x = margin.min((work_w - w).max(0) / 2);
+    let margin_y = margin.min((work_h - h).max(0) / 2);
+
+    let (raw_x, raw_y) = match anchor {
+        WindowAnchor::BottomLeft => (work_left + margin_x, work_bottom - h - margin_y),
+        WindowAnchor::BottomRight => (work_right - w - margin_x, work_bottom - h - margin_y),
+        WindowAnchor::TopLeft => (work_left + margin_x, work_top + margin_y),
+        WindowAnchor::TopRight => (work_right - w - margin_x, work_top + margin_y),
+        WindowAnchor::Center => (work_left + (work_w - w) / 2, work_top + (work_h - h) / 2),
+    };
 
     let max_x = (work_right - w).max(work_left);
     let max_y = (work_bottom - h).max(work_top);
     PhysicalRect {
         x: raw_x.clamp(work_left, max_x),
         y: raw_y.clamp(work_top, max_y),
+        width: w,
+        height: h,
+    }
+}
+
+/// Clamps a manually dragged origin so the full window stays inside the target monitor's `rcWork`.
+pub fn clamp_manual_monitor_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_scale: f32,
+    logical_size: LogicalSize,
+    origin: (i32, i32),
+) -> PhysicalRect {
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
+    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
+    let max_x = (work_right - w).max(work_left);
+    let max_y = (work_bottom - h).max(work_top);
+    PhysicalRect {
+        x: origin.0.clamp(work_left, max_x),
+        y: origin.1.clamp(work_top, max_y),
+        width: w,
+        height: h,
+    }
+}
+
+/// Clamps an in-flight drag rect to the cursor monitor's `rcWork` while keeping the top bar reachable.
+pub fn clamp_drag_monitor_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_scale: f32,
+    logical_size: LogicalSize,
+    origin: (i32, i32),
+) -> PhysicalRect {
+    let work_w = (work_right - work_left).max(1);
+    let work_h = (work_bottom - work_top).max(1);
+    let scale = dpi_scale.clamp(0.5, 4.0);
+    let w = ((logical_size.width * scale).round() as i32).clamp(200.min(work_w), work_w);
+    let h = ((logical_size.height * scale).round() as i32).clamp(160.min(work_h), work_h);
+    let bar_h = ((DRAG_BAR_HEIGHT_LOGICAL * scale).round() as i32).clamp(1, work_h);
+    let min_visible_x = ((80.0 * scale).round() as i32).min(w).min(work_w);
+    let min_x = work_left - (w - min_visible_x);
+    let max_x = work_right - min_visible_x;
+    let max_y = (work_bottom - bar_h).max(work_top);
+    PhysicalRect {
+        x: origin.0.clamp(min_x, max_x),
+        y: origin.1.clamp(work_top, max_y),
         width: w,
         height: h,
     }

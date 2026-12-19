@@ -1,5 +1,5 @@
 use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
-use crate::theme::Theme;
+use crate::theme::{Theme, as_hsla};
 use async_channel::Sender;
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, Focusable, KeyBinding,
@@ -8,10 +8,12 @@ use gpui::{
 };
 use parking_lot::Mutex;
 use scratchpad_core::{
-    BlockKind, InlineMarks, MatchSpan, SLOT_COUNT, WorkspaceState,
+    BlockKind, InlineMarks, LineAffinity, MatchSpan, SLOT_COUNT, WorkspaceState,
 };
 use scratchpad_platform::WindowController;
-use scratchpad_storage::{AppMetadata, AppSettings, StorageBackend, ThemeId};
+use scratchpad_storage::{
+    AppMetadata, AppSettings, SavedWindowPos, StorageBackend, ThemeId, WindowCorner,
+};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
@@ -172,6 +174,13 @@ pub enum PopoverMode {
     Link,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum PositionCommand {
+    DragMove { grab_frac_x: f32, grab_offset_y: i32 },
+    DragEnd,
+    ApplyCorner(WindowCorner),
+}
+
 pub struct SharedAppState {
     pub storage: Arc<Mutex<Box<dyn StorageBackend>>>,
     pub controller: Arc<dyn WindowController>,
@@ -179,8 +188,12 @@ pub struct SharedAppState {
     pub prev_foreground: AtomicIsize,
     pub active_slot: AtomicUsize,
     pub pinned: Mutex<bool>,
+    pub manual_window_pos: Mutex<Option<SavedWindowPos>>,
     pub settings: Mutex<AppSettings>,
     pub settings_open: AtomicBool,
+    pub is_dragging: AtomicBool,
+    pub pending_pos_cmd: Mutex<Option<PositionCommand>>,
+    pub pos_wake_tx: Sender<()>,
     pub open_settings_tx: Sender<()>,
     pub idle_wake_tx: Sender<()>,
     pub last_dismiss_instant: Mutex<Option<Instant>>,
@@ -197,6 +210,8 @@ pub struct ScratchpadView {
     pub high_contrast: bool,
     pub last_layout: EditorLayoutSnapshot,
     pub is_selecting: bool,
+    pub drag_grab: Option<(f32, i32)>,
+    pub pending_scroll_to_caret: bool,
     pub scroll_y: f32,
     pub popover: PopoverMode,
     pub popover_input: String,
@@ -226,6 +241,7 @@ impl ScratchpadView {
             pinned: *shared.pinned.lock(),
             window_width: 580.0,
             window_height: 440.0,
+            manual_window_pos: *shared.manual_window_pos.lock(),
             settings: shared.settings.lock().clone().sanitized(),
         };
 
@@ -245,6 +261,8 @@ impl ScratchpadView {
             high_contrast,
             last_layout: EditorLayoutSnapshot::default(),
             is_selecting: false,
+            drag_grab: None,
+            pending_scroll_to_caret: false,
             scroll_y: 0.0,
             popover: PopoverMode::None,
             popover_input: String::new(),
@@ -260,6 +278,8 @@ impl ScratchpadView {
         self.high_contrast = os_high_contrast;
         self.theme = Theme::effective(clean.theme_id, os_high_contrast);
         self.metadata.settings = clean;
+        self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
+        self.workspace.active_mut().clear_preferred_x();
         cx.notify();
     }
 
@@ -337,12 +357,14 @@ impl ScratchpadView {
         if self.popover == PopoverMode::Find {
             self.recompute_find_matches();
         }
+        self.pending_scroll_to_caret = true;
         self.schedule_debounced_save(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn on_selection_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.pending_scroll_to_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -401,6 +423,7 @@ impl ScratchpadView {
             self.shared.active_slot.store(new_idx, Ordering::Release);
             self.metadata.active_slot = new_idx;
             self.metadata.pinned = self.pinned;
+            self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
             self.metadata.settings = self.shared.settings.lock().clone().sanitized();
             let meta = self.metadata.clone();
             cx.background_executor()
@@ -410,10 +433,71 @@ impl ScratchpadView {
                     let _ = guard.save_metadata(&meta);
                 })
                 .detach();
-            self.set_status(format!("Slot {}", new_idx + 1), cx);
+            self.set_status(self.workspace.slot_tab_title(new_idx), cx);
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
+    }
+
+    // --- Window drag handlers ---
+
+    fn on_start_window_drag(
+        &mut self,
+        _event: &MouseDownEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
+        if hwnd == 0 {
+            return;
+        }
+        let (Some((cx_px, cy_px)), Some(rect)) = (
+            self.shared.controller.cursor_screen_pos(),
+            self.shared.controller.window_rect(hwnd),
+        ) else {
+            return;
+        };
+        let w = rect.width.max(1) as f32;
+        let grab_frac_x = ((cx_px - rect.x) as f32 / w).clamp(0.0, 1.0);
+        let grab_offset_y = (cy_px - rect.y).max(0);
+        self.drag_grab = Some((grab_frac_x, grab_offset_y));
+        self.shared.is_dragging.store(true, Ordering::Release);
+    }
+
+    fn on_root_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if let Some((grab_frac_x, grab_offset_y)) = self.drag_grab {
+            if event.pressed_button != Some(MouseButton::Left) {
+                self.finish_window_drag();
+            } else {
+                *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragMove {
+                    grab_frac_x,
+                    grab_offset_y,
+                });
+                let _ = self.shared.pos_wake_tx.try_send(());
+            }
+        }
+    }
+
+    fn on_root_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.drag_grab.is_some() {
+            self.finish_window_drag();
+        }
+    }
+
+    fn finish_window_drag(&mut self) {
+        self.drag_grab = None;
+        *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragEnd);
+        let _ = self.shared.pos_wake_tx.try_send(());
     }
 
     // --- Mouse handlers ---
@@ -426,7 +510,7 @@ impl ScratchpadView {
             }
             return;
         }
-        let pos = self.last_layout.hit_test_position(event.position);
+        let (pos, affinity) = self.last_layout.hit_test_position_with_affinity(event.position);
         if event.modifiers.control
             && let Some(url) = self.workspace.active().blocks()[pos.block].link_at(pos.offset)
         {
@@ -437,7 +521,7 @@ impl ScratchpadView {
         self.is_selecting = true;
         self.workspace
             .active_mut()
-            .set_cursor(pos, event.modifiers.shift);
+            .set_cursor_with_affinity(pos, event.modifiers.shift, affinity);
         self.on_selection_changed(window, cx);
     }
 
@@ -445,8 +529,14 @@ impl ScratchpadView {
         if !self.is_selecting {
             return;
         }
-        let pos = self.last_layout.hit_test_position(event.position);
-        self.workspace.active_mut().set_cursor(pos, true);
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        let (pos, affinity) = self.last_layout.hit_test_position_with_affinity(event.position);
+        self.workspace
+            .active_mut()
+            .set_cursor_with_affinity(pos, true, affinity);
         self.on_selection_changed(window, cx);
     }
 
@@ -459,13 +549,7 @@ impl ScratchpadView {
             ScrollDelta::Lines(p) => -p.y * 28.0,
             ScrollDelta::Pixels(p) => -f32::from(p.y),
         };
-        let content_h: f32 = self
-            .last_layout
-            .blocks
-            .last()
-            .map_or(0.0, |b| f32::from(b.bounds.bottom() - self.last_layout.canvas_bounds.top()) + self.scroll_y);
-        let viewport_h = f32::from(self.last_layout.canvas_bounds.size.height).max(1.0);
-        let max_scroll = (content_h - viewport_h + 24.0).max(0.0);
+        let max_scroll = self.last_layout.max_scroll();
         self.scroll_y = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
         cx.notify();
     }
@@ -719,8 +803,14 @@ impl EntityInputHandler for ScratchpadView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let pos = self.workspace.active().global_utf16_to_pos(range_utf16.start);
-        self.last_layout.caret_bounds(pos)
+        let doc = self.workspace.active();
+        let pos = doc.global_utf16_to_pos(range_utf16.start);
+        let affinity = if pos == doc.selection().head {
+            doc.caret_affinity()
+        } else {
+            LineAffinity::Downstream
+        };
+        self.last_layout.caret_bounds(pos, affinity)
     }
 
     fn selection_bounds_for_range(
@@ -730,9 +820,23 @@ impl EntityInputHandler for ScratchpadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range(range_utf16, bounds, window, cx)
-            .into_iter()
-            .collect()
+        if range_utf16.start == range_utf16.end {
+            return self
+                .bounds_for_range(range_utf16, bounds, window, cx)
+                .into_iter()
+                .collect();
+        }
+        let doc = self.workspace.active();
+        let start = doc.global_utf16_to_pos(range_utf16.start);
+        let end = doc.global_utf16_to_pos(range_utf16.end);
+        let rects = self.last_layout.selection_rects(start, end);
+        if rects.is_empty() {
+            self.bounds_for_range(range_utf16, bounds, window, cx)
+                .into_iter()
+                .collect()
+        } else {
+            rects
+        }
     }
 
     fn character_index_for_point(
@@ -784,44 +888,123 @@ impl Render for ScratchpadView {
                 }
             });
 
-        let slot_dots = (0..SLOT_COUNT).map(|idx| {
+        let is_hc = self.high_contrast || theme.id == ThemeId::HighContrast;
+        let slot_tabs = (0..SLOT_COUNT).map(|idx| {
             let is_active = idx == active_slot;
             let occupied = self.workspace.slot_occupied(idx);
-            let dot_bg = if is_active {
-                theme.dot_active
-            } else if occupied {
-                theme.dot_filled
+            let full_title = self.workspace.slot_tab_title(idx);
+            let tab_label = self.workspace.slot_tab_label(idx, 32);
+            let a11y_label = if occupied {
+                format!("{full_title} (slot {})", idx + 1)
             } else {
-                theme.bg
+                format!("{full_title} (empty)")
             };
+            let ent_click = cx.entity().clone();
+            let ent_a11y = ent_click.clone();
             div()
-                .id(SharedString::from(format!("slot-dot-{idx}")))
-                .role(accesskit::Role::Button)
-                .aria_label(format!(
-                    "Slot {}{}",
-                    idx + 1,
-                    if occupied { " (has content)" } else { " (empty)" }
-                ))
+                .id(SharedString::from(format!("slot-tab-{idx}")))
+                .role(accesskit::Role::Tab)
+                .aria_label(a11y_label)
+                .aria_keyshortcuts(format!("Control+{}", idx + 1))
                 .aria_selected(is_active)
-                .size(px(7.0))
-                .rounded_full()
-                .bg(dot_bg)
-                .border_1()
-                .border_color(if is_active {
-                    theme.dot_active
-                } else if occupied {
-                    theme.dot_filled
+                .aria_position_in_set(idx + 1)
+                .aria_size_of_set(SLOT_COUNT)
+                .flex_1()
+                .min_w_0()
+                .h(px(24.0))
+                .px(px(6.0))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .rounded(px(4.0))
+                .bg(if is_active && !is_hc {
+                    as_hsla(theme.surface_elevated)
                 } else {
-                    theme.dot_empty
+                    gpui::transparent_black()
+                })
+                .border(if is_hc { px(1.5) } else { px(0.0) })
+                .border_color(if is_active {
+                    as_hsla(theme.accent)
+                } else if is_hc {
+                    as_hsla(theme.border_idle)
+                } else {
+                    gpui::transparent_black()
                 })
                 .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |view, _, window, cx| {
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    ent_click.update(cx, |view, cx| {
                         view.switch_to_slot(idx, window, cx);
-                    }),
+                    });
+                })
+                .on_a11y_action(accesskit::Action::Click, move |_, window, cx| {
+                    ent_a11y.update(cx, |view, cx| {
+                        view.switch_to_slot(idx, window, cx);
+                    });
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_center()
+                        .text_size(px(11.5))
+                        .font_weight(if is_active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(if is_active {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .truncate()
+                        .child(tab_label),
                 )
+                .when(is_active, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .bottom(px(0.0))
+                            .left(px(4.0))
+                            .right(px(4.0))
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                })
         });
+
+        let grip_dot = || {
+            div()
+                .size(px(2.5))
+                .rounded_full()
+                .bg(theme.text_muted)
+        };
+        let drag_handle = div()
+            .id("window-drag-handle")
+            .aria_label("Move window")
+            .flex_none()
+            .w(px(28.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_move()
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_start_window_drag))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot()))
+                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot()))
+                    .child(div().flex().gap(px(2.5)).child(grip_dot()).child(grip_dot())),
+            );
 
         let popover_el = match self.popover {
             PopoverMode::None => None,
@@ -891,6 +1074,8 @@ impl Render for ScratchpadView {
             .border_color(border_color)
             .rounded(px(8.0))
             .overflow_hidden()
+            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             // Action bindings
             .on_action(cx.listener(Self::handle_backspace))
             .on_action(cx.listener(|v, _: &Delete, w, cx| {
@@ -931,11 +1116,13 @@ impl Render for ScratchpadView {
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveUp, w, cx| {
-                v.workspace.active_mut().move_up(false);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_up_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveDown, w, cx| {
-                v.workspace.active_mut().move_down(false);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_down_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLeft, w, cx| {
@@ -955,27 +1142,33 @@ impl Render for ScratchpadView {
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectUp, w, cx| {
-                v.workspace.active_mut().move_up(true);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_up_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectDown, w, cx| {
-                v.workspace.active_mut().move_down(true);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_down_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &LineStart, w, cx| {
-                v.workspace.active_mut().move_line_start(false);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_line_start_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &LineEnd, w, cx| {
-                v.workspace.active_mut().move_line_end(false);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_line_end_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLineStart, w, cx| {
-                v.workspace.active_mut().move_line_start(true);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_line_start_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLineEnd, w, cx| {
-                v.workspace.active_mut().move_line_end(true);
+                let layout = v.last_layout.clone();
+                v.workspace.active_mut().move_line_end_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &DocStart, w, cx| {
@@ -1152,6 +1345,7 @@ impl Render for ScratchpadView {
                 let storage = v.shared.storage.clone();
                 v.metadata.active_slot = v.workspace.active_slot_index();
                 v.metadata.pinned = v.pinned;
+                v.metadata.manual_window_pos = *v.shared.manual_window_pos.lock();
                 v.metadata.settings = v.shared.settings.lock().clone().sanitized();
                 let meta = v.metadata.clone();
                 cx.background_executor()
@@ -1179,13 +1373,50 @@ impl Render for ScratchpadView {
                 v.flush_sync_all();
                 cx.quit();
             }))
-            // Main distraction-free writing canvas (zero persistent toolbar)
+            // Slim draggable app bar with heading-aware slot tabs + guaranteed grip handle
+            .child(
+                div()
+                    .id("scratchpad-app-bar")
+                    .h(px(32.0))
+                    .w_full()
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .bg(theme.bg)
+                    .border_b_1()
+                    .border_color(if is_hc {
+                        theme.border_control
+                    } else {
+                        theme.border_idle
+                    })
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_start_window_drag))
+                    .child(
+                        div()
+                            .id("slot-tab-list")
+                            .role(accesskit::Role::TabList)
+                            .aria_orientation(accesskit::Orientation::Horizontal)
+                            .aria_label("Scratchpad slots")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .overflow_hidden()
+                            .children(slot_tabs),
+                    )
+                    .child(drag_handle),
+            )
+            // Main distraction-free writing canvas
             .child(
                 div()
                     .flex_1()
                     .relative()
                     .px(px(20.0))
-                    .pt(px(18.0))
+                    .pt(px(14.0))
                     .pb(px(6.0))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -1201,16 +1432,15 @@ impl Render for ScratchpadView {
                         this.child(div().absolute().top(px(8.0)).right(px(12.0)).child(pill))
                     }),
             )
-            // Micro-footer (<= 22px total height): 5 Tot-style slot dots + subtle word/char counter
+            // Non-interactive micro-footer (status / word & char count only)
             .child(
                 div()
-                    .h(px(22.0))
+                    .h(px(20.0))
                     .px(px(18.0))
                     .pb(px(4.0))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(div().flex().items_center().gap(px(7.0)).children(slot_dots))
+                    .justify_end()
                     .child(
                         div()
                             .flex()

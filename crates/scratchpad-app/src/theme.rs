@@ -28,7 +28,6 @@ pub struct Theme {
     pub hr_color: Rgba,
     pub dot_empty: Rgba,
     pub dot_filled: Rgba,
-    pub dot_active: Rgba,
     pub caret: Rgba,
 }
 
@@ -79,7 +78,6 @@ impl Theme {
             hr_color: rgb(0x2e2e38),
             dot_empty: rgb(0x6a6a7a),
             dot_filled: rgb(0x9a9aaa),
-            dot_active: rgb(0x7c9eff),
             caret: rgb(0x8cb4ff),
         }
     }
@@ -112,7 +110,6 @@ impl Theme {
             hr_color: rgb(0xdcdcE4),
             dot_empty: rgb(0x7a7a8a),
             dot_filled: rgb(0x52525e),
-            dot_active: rgb(0x2563eb),
             caret: rgb(0x1d4ed8),
         }
     }
@@ -145,7 +142,6 @@ impl Theme {
             hr_color: rgb(0xd8cfbe),
             dot_empty: rgb(0x7e7162),
             dot_filled: rgb(0x5a5043),
-            dot_active: rgb(0x2f54eb),
             caret: rgb(0x1d4ed8),
         }
     }
@@ -178,7 +174,6 @@ impl Theme {
             hr_color: rgb(0xffffff),
             dot_empty: rgb(0x9a9a9a),
             dot_filled: rgb(0xffffff),
-            dot_active: rgb(0xffff00),
             caret: rgb(0xffff00),
         }
     }
