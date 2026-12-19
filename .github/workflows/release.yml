@@ -269,6 +269,8 @@ jobs:
           if ($LASTEXITCODE -eq 0 -and $existingRef) {
             throw "Tag '$($env:TAG_NAME)' already exists on GitHub; refusing to move or overwrite."
           }
+          $global:LASTEXITCODE = 0
+          Write-Host "OK: '$($env:TAG_NAME)' does not exist yet."
 
       - name: Verify downloaded bundle integrity against SHA256SUMS.txt
         shell: pwsh
