@@ -1,6 +1,9 @@
 mod editor_element;
 mod settings_view;
+mod syntax;
 mod theme;
+mod theme_catalog;
+mod theme_color;
 mod view;
 
 use crate::settings_view::{SettingsView, bind_settings_keys};
@@ -126,7 +129,7 @@ async fn open_popup_window(
 ) -> anyhow::Result<WindowHandle<ScratchpadView>> {
     let high_contrast =
         high_contrast_override.unwrap_or_else(|| query_accessibility_settings().high_contrast);
-    let theme = Theme::effective(shared.settings.lock().theme_id, high_contrast);
+    let theme = Theme::effective(&shared.settings.lock().theme_id, high_contrast);
     let initial_size = *shared.window_size.lock();
     let bounds = cx.update(|cx| {
         Bounds::centered(

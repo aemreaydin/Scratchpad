@@ -5,12 +5,52 @@ pub fn to_markdown(blocks: &[Block]) -> String {
     let mut out = String::new();
     let mut list_counters = [0usize; (MAX_LIST_INDENT as usize) + 1];
 
-    for (idx, block) in blocks.iter().enumerate() {
+    let mut idx = 0;
+    while idx < blocks.len() {
         if idx > 0 {
             out.push('\n');
         }
-        match block.kind {
+        let block = &blocks[idx];
+        match &block.kind {
+            BlockKind::CodeBlock { language } => {
+                list_counters.fill(0);
+                let start = idx;
+                let lang = language.clone();
+                while idx < blocks.len() {
+                    match &blocks[idx].kind {
+                        BlockKind::CodeBlock { language: l } if *l == lang => idx += 1,
+                        _ => break,
+                    }
+                }
+                let fence_ch = if lang.as_deref().is_some_and(|l| l.contains('`')) {
+                    '~'
+                } else {
+                    '`'
+                };
+                let max_fence = blocks[start..idx]
+                    .iter()
+                    .map(|b| max_consecutive_char(&b.text, fence_ch))
+                    .max()
+                    .unwrap_or(0);
+                let fence_len = max_fence.saturating_add(1).max(3);
+                for _ in 0..fence_len {
+                    out.push(fence_ch);
+                }
+                if let Some(ref l) = lang {
+                    out.push_str(l);
+                }
+                for b in &blocks[start..idx] {
+                    out.push('\n');
+                    out.push_str(&b.text);
+                }
+                out.push('\n');
+                for _ in 0..fence_len {
+                    out.push(fence_ch);
+                }
+                continue;
+            }
             BlockKind::NumberedList { indent } => {
+                let indent = *indent;
                 let level = (indent as usize).min(MAX_LIST_INDENT as usize);
                 for c in &mut list_counters[(level + 1)..] {
                     *c = 0;
@@ -23,6 +63,7 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 serialize_inline(&block.text, &block.spans, &mut out);
             }
             BlockKind::BulletList { indent } => {
+                let indent = *indent;
                 list_counters.fill(0);
                 let level = (indent as usize).min(MAX_LIST_INDENT as usize);
                 for _ in 0..level {
@@ -32,6 +73,7 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 serialize_inline(&block.text, &block.spans, &mut out);
             }
             BlockKind::Checklist { indent, checked } => {
+                let (indent, checked) = (*indent, *checked);
                 list_counters.fill(0);
                 let level = (indent as usize).min(MAX_LIST_INDENT as usize);
                 for _ in 0..level {
@@ -45,6 +87,7 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 serialize_inline(&block.text, &block.spans, &mut out);
             }
             BlockKind::Heading(level) => {
+                let level = *level;
                 list_counters.fill(0);
                 let lvl = level.clamp(1, 3);
                 for _ in 0..lvl {
@@ -67,6 +110,7 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 serialize_paragraph_text(&block.text, &block.spans, &mut out);
             }
         }
+        idx += 1;
     }
     out
 }
@@ -90,10 +134,24 @@ pub fn to_plain_text(blocks: &[Block]) -> String {
 }
 
 fn serialize_paragraph_text(text: &str, spans: &[InlineSpan], out: &mut String) {
+    // Emit a single leading `\` for unclosed opening code fences instead of escaping every
+    // fence delimiter, matching `parse_line` and CommonMark while keeping round-trips lossless.
+    if spans.is_empty()
+        && let Some((ch, fence_len, _)) = parse_code_fence(text)
+    {
+        let rest = &text[fence_len..];
+        if !rest.contains(ch) {
+            out.push('\\');
+            out.push_str(&text[..fence_len]);
+            escape_inline_text(rest, out);
+            return;
+        }
+    }
     let mut rendered = String::with_capacity(text.len() + 8);
     serialize_inline(text, spans, &mut rendered);
     // Escape leading block-trigger syntax only when the serialized line itself would parse as a block.
-    if looks_like_block_prefix(&rendered) {
+    // Also double-escape literal `\* ` so `parse_line` never mistakes it for an escaped `* ` italic run.
+    if looks_like_block_prefix(&rendered) || rendered.starts_with("\\* ") {
         out.push('\\');
     }
     out.push_str(&rendered);
@@ -109,6 +167,50 @@ fn looks_like_block_prefix(text: &str) -> bool {
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
         || parse_numbered_prefix(trimmed).is_some()
+        || parse_code_fence(text).is_some()
+}
+
+pub fn parse_code_fence(line: &str) -> Option<(char, usize, Option<String>)> {
+    let first = line.as_bytes().first().copied()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let ch = first as char;
+    let fence_len = line.bytes().take_while(|&b| b == first).count();
+    if fence_len < 3 {
+        return None;
+    }
+    let info = line[fence_len..].trim();
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    let lang = info
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some((ch, fence_len, lang))
+}
+
+pub fn is_closing_code_fence(line: &str, ch: char, min_len: usize) -> bool {
+    let trimmed = line.trim();
+    let byte = ch as u8;
+    let count = trimmed.bytes().take_while(|&b| b == byte).count();
+    count >= min_len && count == trimmed.len()
+}
+
+fn max_consecutive_char(s: &str, target: char) -> usize {
+    let mut best = 0usize;
+    let mut cur = 0usize;
+    for ch in s.chars() {
+        if ch == target {
+            cur += 1;
+            best = best.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    best
 }
 
 pub fn serialize_inline(text: &str, spans: &[InlineSpan], out: &mut String) {
@@ -251,8 +353,42 @@ pub fn from_markdown(input: &str) -> Vec<Block> {
     }
 
     let mut blocks = Vec::new();
+    let mut active_fence: Option<(char, usize, Option<String>, usize)> = None;
     for line in normalized.split('\n') {
+        if let Some((fch, flen, ref flang, lines_in_fence)) = active_fence {
+            if is_closing_code_fence(line, fch, flen) {
+                if lines_in_fence == 0 {
+                    blocks.push(Block::new(
+                        BlockKind::CodeBlock {
+                            language: flang.clone(),
+                        },
+                        "",
+                    ));
+                }
+                active_fence = None;
+            } else {
+                blocks.push(Block::new(
+                    BlockKind::CodeBlock {
+                        language: flang.clone(),
+                    },
+                    line,
+                ));
+                if let Some(ref mut st) = active_fence {
+                    st.3 += 1;
+                }
+            }
+            continue;
+        }
+        if let Some((fch, flen, lang)) = parse_code_fence(line) {
+            active_fence = Some((fch, flen, lang, 0));
+            continue;
+        }
         blocks.push(parse_line(line));
+    }
+    if let Some((_, _, flang, lines_in_fence)) = active_fence
+        && lines_in_fence == 0
+    {
+        blocks.push(Block::new(BlockKind::CodeBlock { language: flang }, ""));
     }
     if blocks.is_empty() {
         blocks.push(Block::paragraph(""));
@@ -313,9 +449,9 @@ fn parse_line(line: &str) -> Block {
         return build_block(BlockKind::NumberedList { indent }, rest);
     }
 
-    // Paragraph: strip a single escape before a block prefix if it was escaped by serializer.
+    // Paragraph: strip a single escape before a block prefix or double-escaped literal `\* `.
     let body = if let Some(after_bs) = line.strip_prefix('\\')
-        && looks_like_block_prefix(after_bs)
+        && (looks_like_block_prefix(after_bs) || after_bs.starts_with("\\* "))
     {
         after_bs
     } else {
@@ -524,7 +660,7 @@ fn find_unescaped(s: &str, needle: &str) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if s[i..].starts_with(needle) {
@@ -541,7 +677,7 @@ fn find_unescaped_bold_close(s: &str) -> Option<usize> {
     let mut in_italic = false;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if bytes[i] == b'*' {
@@ -566,7 +702,7 @@ fn find_unescaped_single_star(s: &str) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if bytes[i] == b'*' {
@@ -589,7 +725,7 @@ fn parse_link_at(s: &str) -> Option<(&str, String, usize)> {
     let mut close_bracket = None;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
-            i += 2;
+            i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
         if bytes[i] == b']' {

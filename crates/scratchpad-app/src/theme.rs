@@ -1,7 +1,40 @@
+use crate::theme_catalog;
+#[cfg(test)]
+pub use crate::theme_color::contrast_ratio;
 use gpui::{Hsla, Rgba, rgb, rgba};
 use scratchpad_storage::ThemeId;
 
 #[derive(Debug, Clone, Copy)]
+pub struct SyntaxPalette {
+    pub comment: Rgba,
+    pub keyword: Rgba,
+    pub string: Rgba,
+    pub number: Rgba,
+    pub type_name: Rgba,
+    pub function: Rgba,
+    pub macro_attr: Rgba,
+    pub operator: Rgba,
+    pub punctuation: Rgba,
+}
+
+#[cfg(test)]
+impl SyntaxPalette {
+    pub fn all_colors(&self) -> [(&'static str, Rgba); 9] {
+        [
+            ("syntax.comment", self.comment),
+            ("syntax.keyword", self.keyword),
+            ("syntax.string", self.string),
+            ("syntax.number", self.number),
+            ("syntax.type_name", self.type_name),
+            ("syntax.function", self.function),
+            ("syntax.macro_attr", self.macro_attr),
+            ("syntax.operator", self.operator),
+            ("syntax.punctuation", self.punctuation),
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Theme {
     pub id: ThemeId,
     pub bg: Rgba,
@@ -29,20 +62,19 @@ pub struct Theme {
     pub dot_empty: Rgba,
     pub dot_filled: Rgba,
     pub caret: Rgba,
+    pub syntax: SyntaxPalette,
 }
 
 impl Theme {
-    pub fn from_id(id: ThemeId) -> Self {
-        match id.normalized() {
-            ThemeId::Dark | ThemeId::Unknown => Self::dark(),
-            ThemeId::Light => Self::light(),
-            ThemeId::Paper => Self::paper(),
-            ThemeId::HighContrast => Self::high_contrast(),
+    pub fn from_id(id: &ThemeId) -> Self {
+        if let Some(entry) = theme_catalog::find_entry(id) {
+            return entry.theme.clone();
         }
+        Self::dark()
     }
 
     /// Resolves effective theme while keeping OS High Contrast override non-destructive.
-    pub fn effective(preferred: ThemeId, os_high_contrast: bool) -> Self {
+    pub fn effective(preferred: &ThemeId, os_high_contrast: bool) -> Self {
         if os_high_contrast {
             Self::high_contrast()
         } else {
@@ -53,7 +85,7 @@ impl Theme {
     /// Calm charcoal dark theme targeting WCAG AAA (>= 12:1 body contrast).
     pub fn dark() -> Self {
         Self {
-            id: ThemeId::Dark,
+            id: ThemeId::dark(),
             bg: rgb(0x18181b),
             surface_elevated: rgb(0x232329),
             rail_bg: rgb(0x141417),
@@ -79,13 +111,24 @@ impl Theme {
             dot_empty: rgb(0x6a6a7a),
             dot_filled: rgb(0x9a9aaa),
             caret: rgb(0x8cb4ff),
+            syntax: SyntaxPalette {
+                comment: rgb(0xa1a1b4),
+                keyword: rgb(0xc4a7ff),
+                string: rgb(0x86e1a8),
+                number: rgb(0xfbbf72),
+                type_name: rgb(0x67e8f9),
+                function: rgb(0x8cb4ff),
+                macro_attr: rgb(0xffa4a4),
+                operator: rgb(0xd4d4e0),
+                punctuation: rgb(0xb8b8c8),
+            },
         }
     }
 
     /// Crisp daylight neutral theme (>= 12:1 body, >= 4.5:1 muted chrome).
     pub fn light() -> Self {
         Self {
-            id: ThemeId::Light,
+            id: ThemeId::light(),
             bg: rgb(0xfafafa),
             surface_elevated: rgb(0xededf2),
             rail_bg: rgb(0xf2f2f5),
@@ -111,13 +154,24 @@ impl Theme {
             dot_empty: rgb(0x7a7a8a),
             dot_filled: rgb(0x52525e),
             caret: rgb(0x1d4ed8),
+            syntax: SyntaxPalette {
+                comment: rgb(0x52525e),
+                keyword: rgb(0x6d28d9),
+                string: rgb(0x166534),
+                number: rgb(0x9a3412),
+                type_name: rgb(0x0b5f58),
+                function: rgb(0x1d4ed8),
+                macro_attr: rgb(0xb91c1c),
+                operator: rgb(0x334155),
+                punctuation: rgb(0x4b5563),
+            },
         }
     }
 
     /// Warm archival paper theme (>= 12:1 body, >= 4.5:1 muted chrome).
     pub fn paper() -> Self {
         Self {
-            id: ThemeId::Paper,
+            id: ThemeId::paper(),
             bg: rgb(0xf6f1e7),
             surface_elevated: rgb(0xece5d7),
             rail_bg: rgb(0xefe9dc),
@@ -143,13 +197,24 @@ impl Theme {
             dot_empty: rgb(0x7e7162),
             dot_filled: rgb(0x5a5043),
             caret: rgb(0x1d4ed8),
+            syntax: SyntaxPalette {
+                comment: rgb(0x584f43),
+                keyword: rgb(0x6b21a8),
+                string: rgb(0x1e5c31),
+                number: rgb(0x92400e),
+                type_name: rgb(0x0f5f66),
+                function: rgb(0x1e40af),
+                macro_attr: rgb(0x991b1b),
+                operator: rgb(0x3f382f),
+                punctuation: rgb(0x52493d),
+            },
         }
     }
 
     /// Windows High Contrast / Forced Colors fallback (>= 15:1 contrast, solid 2px borders).
     pub fn high_contrast() -> Self {
         Self {
-            id: ThemeId::HighContrast,
+            id: ThemeId::high_contrast(),
             bg: rgb(0x000000),
             surface_elevated: rgb(0x000000),
             rail_bg: rgb(0x000000),
@@ -175,26 +240,68 @@ impl Theme {
             dot_empty: rgb(0x9a9a9a),
             dot_filled: rgb(0xffffff),
             caret: rgb(0xffff00),
+            syntax: SyntaxPalette {
+                comment: rgb(0xc4c4c4),
+                keyword: rgb(0xe9a3ff),
+                string: rgb(0x80ff80),
+                number: rgb(0xffff66),
+                type_name: rgb(0x66ffff),
+                function: rgb(0x99ccff),
+                macro_attr: rgb(0xff9999),
+                operator: rgb(0xffffff),
+                punctuation: rgb(0xdcdcdc),
+            },
         }
     }
 
     #[cfg(test)]
-    pub fn body_contrast(self) -> f32 {
+    pub fn all_colors(&self) -> [(&'static str, Rgba); 25] {
+        [
+            ("bg", self.bg),
+            ("surface_elevated", self.surface_elevated),
+            ("rail_bg", self.rail_bg),
+            ("border_idle", self.border_idle),
+            ("border_control", self.border_control),
+            ("border_focused", self.border_focused),
+            ("text_primary", self.text_primary),
+            ("text_muted", self.text_muted),
+            ("text_checked", self.text_checked),
+            ("text_placeholder", self.text_placeholder),
+            ("accent", self.accent),
+            ("accent_text", self.accent_text),
+            ("error_text", self.error_text),
+            ("selection_bg", self.selection_bg),
+            ("code_bg", self.code_bg),
+            ("find_match_bg", self.find_match_bg),
+            ("find_match_text", self.find_match_text),
+            ("find_active_bg", self.find_active_bg),
+            ("find_active_text", self.find_active_text),
+            ("link_color", self.link_color),
+            ("quote_bar", self.quote_bar),
+            ("hr_color", self.hr_color),
+            ("dot_empty", self.dot_empty),
+            ("dot_filled", self.dot_filled),
+            ("caret", self.caret),
+        ]
+    }
+
+    #[cfg(test)]
+    pub fn body_contrast(&self) -> f32 {
         contrast_ratio(self.text_primary, self.bg)
     }
 
     #[cfg(test)]
-    pub fn muted_contrast(self) -> f32 {
+    pub fn muted_contrast(&self) -> f32 {
         contrast_ratio(self.text_muted, self.bg)
     }
 
     #[cfg(test)]
-    pub fn surface_muted_contrast(self) -> f32 {
+    pub fn surface_muted_contrast(&self) -> f32 {
         contrast_ratio(self.text_muted, self.surface_elevated)
     }
 
     #[cfg(test)]
-    pub fn link_contrast(self) -> f32 {
+    pub fn link_contrast(&self) -> f32 {
         contrast_ratio(self.link_color, self.bg)
     }
 }
@@ -204,50 +311,73 @@ pub fn as_hsla(c: Rgba) -> Hsla {
 }
 
 #[cfg(test)]
-pub fn relative_luminance(c: Rgba) -> f32 {
-    fn channel(v: f32) -> f32 {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b)
-}
-
-#[cfg(test)]
-pub fn contrast_ratio(fg: Rgba, bg: Rgba) -> f32 {
-    let l1 = relative_luminance(fg);
-    let l2 = relative_luminance(bg);
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme_catalog::{
+        derive_theme, load_custom_themes_from_dir, parse_ghostty, parse_vscode_json,
+    };
+    use crate::theme_color::{
+        apca_lc, composite_over, delta_e_oklab, simulate_deuteranopia, simulate_protanopia,
+    };
+    use proptest::prelude::*;
+
+    fn assert_valid_rgba(name: &str, token: &str, c: Rgba) {
+        assert!(
+            c.r.is_finite()
+                && c.g.is_finite()
+                && c.b.is_finite()
+                && c.a.is_finite()
+                && (0.0..=1.0).contains(&c.r)
+                && (0.0..=1.0).contains(&c.g)
+                && (0.0..=1.0).contains(&c.b)
+                && (0.0..=1.0).contains(&c.a),
+            "{name}.{token} invalid rgba: {c:?}"
+        );
+    }
 
     #[test]
     fn all_themes_meet_wcag_contrast_invariants() {
-        let presets = [
-            ("dark", Theme::dark()),
-            ("light", Theme::light()),
-            ("paper", Theme::paper()),
-            ("high_contrast", Theme::high_contrast()),
-        ];
-        for (name, t) in presets {
-            assert!(t.body_contrast() >= 12.0, "{name} body < 12.0");
-            assert!(t.muted_contrast() >= 4.5, "{name} muted < 4.5");
-            assert!(t.surface_muted_contrast() >= 4.5, "{name} surface muted < 4.5");
-            assert!(t.link_contrast() >= 4.5, "{name} link < 4.5");
+        let entries = theme_catalog::bundled_catalog();
+        assert!(
+            entries.len() >= 20,
+            "expected >= 20 bundled themes, got {}",
+            entries.len()
+        );
+        for entry in &entries {
+            let name = entry.id.as_str();
+            let t = &entry.theme;
+            for (tok, c) in t.all_colors() {
+                assert_valid_rgba(name, tok, c);
+            }
+            assert!(
+                t.body_contrast() >= 12.0,
+                "{name} body < 12.0: {:.2}",
+                t.body_contrast()
+            );
+            assert!(
+                t.muted_contrast() >= 4.5,
+                "{name} muted < 4.5: {:.2}",
+                t.muted_contrast()
+            );
+            assert!(
+                t.surface_muted_contrast() >= 4.5,
+                "{name} surface muted < 4.5: {:.2}",
+                t.surface_muted_contrast()
+            );
+            assert!(
+                t.link_contrast() >= 4.5,
+                "{name} link < 4.5: {:.2}",
+                t.link_contrast()
+            );
             assert!(
                 contrast_ratio(t.text_placeholder, t.bg) >= 4.5,
-                "{name} placeholder < 4.5"
+                "{name} placeholder < 4.5: {:.2}",
+                contrast_ratio(t.text_placeholder, t.bg)
             );
             assert!(
                 contrast_ratio(t.text_checked, t.bg) >= 4.5,
-                "{name} checked/bg < 4.5"
+                "{name} checked/bg < 4.5: {:.2}",
+                contrast_ratio(t.text_checked, t.bg)
             );
             assert!(
                 contrast_ratio(t.text_checked, t.code_bg) >= 4.5,
@@ -256,23 +386,28 @@ mod tests {
             );
             assert!(
                 contrast_ratio(t.accent_text, t.accent) >= 4.5,
-                "{name} accent_text/accent < 4.5"
+                "{name} accent_text/accent < 4.5: {:.2}",
+                contrast_ratio(t.accent_text, t.accent)
             );
             assert!(
                 contrast_ratio(t.error_text, t.surface_elevated) >= 4.5,
-                "{name} error_text/surface < 4.5"
+                "{name} error_text/surface < 4.5: {:.2}",
+                contrast_ratio(t.error_text, t.surface_elevated)
             );
             assert!(
                 contrast_ratio(t.find_match_text, t.find_match_bg) >= 4.5,
-                "{name} find_match < 4.5"
+                "{name} find_match < 4.5: {:.2}",
+                contrast_ratio(t.find_match_text, t.find_match_bg)
             );
             assert!(
                 contrast_ratio(t.find_active_text, t.find_active_bg) >= 4.5,
-                "{name} find_active < 4.5"
+                "{name} find_active < 4.5: {:.2}",
+                contrast_ratio(t.find_active_text, t.find_active_bg)
             );
             assert!(
                 contrast_ratio(t.border_focused, t.bg) >= 3.0,
-                "{name} border_focused < 3.0"
+                "{name} border_focused < 3.0: {:.2}",
+                contrast_ratio(t.border_focused, t.bg)
             );
             assert!(
                 contrast_ratio(t.border_control, t.surface_elevated) >= 3.0,
@@ -289,19 +424,276 @@ mod tests {
                 "{name} quote_bar < 3.0: {:.2}",
                 contrast_ratio(t.quote_bar, t.bg)
             );
+            for (sname, surface) in [
+                ("bg", t.bg),
+                ("surface_elevated", t.surface_elevated),
+                ("code_bg", t.code_bg),
+            ] {
+                let comp_sel = composite_over(t.selection_bg, surface);
+                assert!(
+                    contrast_ratio(t.text_primary, comp_sel) >= 4.5,
+                    "{name} composited selection_bg/{sname} < 4.5: {:.2}",
+                    contrast_ratio(t.text_primary, comp_sel)
+                );
+                let comp_border = composite_over(t.border_idle, surface);
+                assert_valid_rgba(name, "border_idle_composited", comp_border);
+            }
         }
         assert!(
             Theme::high_contrast().body_contrast() >= 15.0,
             "high contrast must be >= 15:1"
         );
+        // Hierarchy & CVD regressions caught by audit.
+        for id in ["one_light", "solarized_light"] {
+            let e = entries.iter().find(|e| e.id.as_str() == id).unwrap();
+            assert!(
+                e.theme.muted_contrast() < e.theme.body_contrast(),
+                "{id} muted ({:.2}) must stay softer than body ({:.2})",
+                e.theme.muted_contrast(),
+                e.theme.body_contrast()
+            );
+        }
+        let monokai = entries.iter().find(|e| e.id.as_str() == "monokai").unwrap();
+        assert!(
+            delta_e_oklab(
+                simulate_deuteranopia(monokai.theme.error_text),
+                simulate_deuteranopia(monokai.theme.link_color)
+            ) >= 0.08,
+            "monokai error/link too close under deuteranopia"
+        );
+        let sol_dark = entries
+            .iter()
+            .find(|e| e.id.as_str() == "solarized_dark")
+            .unwrap();
+        assert!(
+            crate::theme_color::rgb_to_oklch(sol_dark.theme.find_active_bg).c >= 0.05,
+            "solarized_dark find_active_bg must stay chromatic"
+        );
+    }
+
+    #[test]
+    fn syntax_palette_meets_contrast_apca_and_cvd_invariants_across_all_28_themes() {
+        let entries = theme_catalog::bundled_catalog();
+        assert_eq!(entries.len(), 28, "expected 4 built-ins + 24 Ghostty themes");
+        let mut failures = Vec::new();
+        for entry in &entries {
+            let name = entry.id.as_str();
+            let t = &entry.theme;
+            let is_hc = entry.id == ThemeId::high_contrast();
+            let min_cr = if is_hc { 7.0 } else { 4.5 };
+            let comp_sel_code = composite_over(t.selection_bg, t.code_bg);
+
+            for (tok, c) in t.syntax.all_colors() {
+                assert_valid_rgba(name, tok, c);
+                let cr = contrast_ratio(c, t.code_bg);
+                if cr < min_cr {
+                    failures.push(format!("{name}.{tok} vs code_bg < {min_cr:.1}: {cr:.2}"));
+                }
+                let lc = apca_lc(c, t.code_bg).abs();
+                if lc < 45.0 {
+                    failures.push(format!("{name}.{tok} APCA |Lc| vs code_bg < 45: {lc:.1}"));
+                }
+            }
+
+            // Selection legibility over code_bg for body text stays >= 4.5:1.
+            let sel_cr = contrast_ratio(t.text_primary, comp_sel_code);
+            if sel_cr < 4.5 {
+                failures.push(format!("{name} text_primary vs selection_bg@code_bg < 4.5: {sel_cr:.2}"));
+            }
+
+            // Adjacent token distinguishability under deuteranopia & protanopia.
+            for (pair_name, a, b, min_d) in [
+                ("keyword/string", t.syntax.keyword, t.syntax.string, 0.05),
+                ("string/number", t.syntax.string, t.syntax.number, 0.05),
+                ("comment/text_primary", t.syntax.comment, t.text_primary, 0.08),
+            ] {
+                let d_deut = delta_e_oklab(simulate_deuteranopia(a), simulate_deuteranopia(b));
+                let d_prot = delta_e_oklab(simulate_protanopia(a), simulate_protanopia(b));
+                if d_deut < min_d || d_prot < min_d {
+                    failures.push(format!(
+                        "{name} {pair_name} CVD too close: deut={d_deut:.3} prot={d_prot:.3} (min {min_d:.3})"
+                    ));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "syntax palette violations ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 
     #[test]
     fn os_high_contrast_override_does_not_mutate_preference() {
-        let pref = ThemeId::Paper;
-        let eff = Theme::effective(pref, true);
-        assert_eq!(eff.id, ThemeId::HighContrast);
-        assert_eq!(pref, ThemeId::Paper);
-        assert_eq!(Theme::effective(pref, false).id, ThemeId::Paper);
+        let pref = ThemeId::paper();
+        let eff = Theme::effective(&pref, true);
+        assert_eq!(eff.id, ThemeId::high_contrast());
+        assert_eq!(pref, ThemeId::paper());
+        assert_eq!(Theme::effective(&pref, false).id, ThemeId::paper());
+    }
+
+    #[test]
+    fn unknown_and_missing_custom_themes_fall_back_to_dark() {
+        let unknown = ThemeId::from_raw("neon_vaporwave");
+        assert_eq!(Theme::from_id(&unknown).id, ThemeId::dark());
+        let missing_custom = ThemeId::custom("does-not-exist").unwrap();
+        assert_eq!(Theme::from_id(&missing_custom).id, ThemeId::dark());
+    }
+
+    #[test]
+    fn vscode_jsonc_parser_handles_comments_trailing_commas_and_overrides() {
+        let raw = r##"
+        {
+            "name": "Sample JSONC",
+            /* block comment */
+            "colors": {
+                "editor.background": "#1e1e2e", // line comment
+                "editor.foreground": "#cdd6f4",
+                "editor.selectionBackground": "#585b7088",
+                "editorError.foreground": "#f38ba8",
+                "textLink.foreground": "#89b4fa",
+                "terminal.ansiYellow": "#f9e2af",
+            },
+        }
+        "##;
+        let parsed = parse_vscode_json(raw).expect("valid jsonc");
+        assert_eq!(parsed.display_name.as_deref(), Some("Sample JSONC"));
+        let derived = derive_theme(ThemeId::from_raw("sample_jsonc"), &parsed);
+        assert!(derived.theme.body_contrast() >= 12.0);
+        for surf in [
+            derived.theme.bg,
+            derived.theme.surface_elevated,
+            derived.theme.code_bg,
+        ] {
+            let sel = composite_over(derived.theme.selection_bg, surf);
+            assert!(contrast_ratio(derived.theme.text_primary, sel) >= 4.5);
+        }
+    }
+
+    #[test]
+    fn custom_theme_loader_skips_corrupt_and_loads_valid_ghostty() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("My Custom.ghostty"),
+            "background = #1a1b26\nforeground = #c0caf5\npalette = 1=#f7768e\npalette = 4=#7aa2f7\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("broken.ghostty"), "not a theme at all\n").unwrap();
+        std::fs::write(dir.path().join("CON.ghostty"), "background = #000000\n").unwrap();
+        let loaded = load_custom_themes_from_dir(dir.path());
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id.as_str(), "custom:my_custom");
+        assert!(loaded[0].theme.body_contrast() >= 12.0);
+    }
+
+    #[test]
+    fn catalog_audit_report() {
+        for entry in theme_catalog::bundled_catalog() {
+            let t = &entry.theme;
+            let sel_bg = composite_over(t.selection_bg, t.bg);
+            let sel_elev = composite_over(t.selection_bg, t.surface_elevated);
+            let sel_code = composite_over(t.selection_bg, t.code_bg);
+            let min_sel = [sel_bg, sel_elev, sel_code]
+                .into_iter()
+                .map(|s| contrast_ratio(t.text_primary, s))
+                .fold(f32::INFINITY, f32::min);
+            let lc = apca_lc(t.text_primary, t.bg);
+            let d_err_link = delta_e_oklab(
+                simulate_deuteranopia(t.error_text),
+                simulate_deuteranopia(t.link_color),
+            );
+            let p_err_link = delta_e_oklab(
+                simulate_protanopia(t.error_text),
+                simulate_protanopia(t.link_color),
+            );
+            let d_match_active = delta_e_oklab(
+                simulate_deuteranopia(t.find_match_bg),
+                simulate_deuteranopia(t.find_active_bg),
+            );
+            let p_match_active = delta_e_oklab(
+                simulate_protanopia(t.find_match_bg),
+                simulate_protanopia(t.find_active_bg),
+            );
+            println!(
+                "AUDIT | {:22} | body={:5.2} | muted={:4.2} | sel_min={:4.2} | Lc={:6.1} | dE_d(err,lnk)={:.3} | dE_p(err,lnk)={:.3} | dE_d(m,a)={:.3} | dE_p(m,a)={:.3} | adj={}",
+                entry.id.as_str(),
+                t.body_contrast(),
+                t.muted_contrast(),
+                min_sel,
+                lc,
+                d_err_link,
+                p_err_link,
+                d_match_active,
+                p_match_active,
+                entry.adjustments.len()
+            );
+            for adj in &entry.adjustments {
+                println!(
+                    "  ADJ | {:18} | {} -> {} | {:5.2} -> {:5.2} (tgt {:4.1}) | dL={:+.3} | dE_OK={:.3}",
+                    adj.token,
+                    adj.raw_hex,
+                    adj.final_hex,
+                    adj.raw_contrast,
+                    adj.final_contrast,
+                    adj.target,
+                    adj.delta_l,
+                    adj.delta_e_ok
+                );
+            }
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn fuzz_ghostty_parser_and_derivation(raw in ".*") {
+            if let Some(parsed) = parse_ghostty(&raw) {
+                let derived = derive_theme(ThemeId::from_raw("fuzz_theme"), &parsed);
+                for (tok, c) in derived.theme.all_colors() {
+                    prop_assert!(
+                        c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite()
+                            && (0.0..=1.0).contains(&c.r)
+                            && (0.0..=1.0).contains(&c.g)
+                            && (0.0..=1.0).contains(&c.b)
+                            && (0.0..=1.0).contains(&c.a),
+                        "invalid channel in {}: {:?}", tok, c
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn fuzz_arbitrary_hex_palettes_derive_valid_contrasts(
+            bg in 0u32..=0xFFFFFF,
+            fg in 0u32..=0xFFFFFF,
+            sel in 0u32..=0xFFFFFF,
+            cur in 0u32..=0xFFFFFF,
+            a1 in 0u32..=0xFFFFFF,
+            a3 in 0u32..=0xFFFFFF,
+            a4 in 0u32..=0xFFFFFF,
+            a8 in 0u32..=0xFFFFFF,
+        ) {
+            let input = format!(
+                "background = #{bg:06x}\nforeground = #{fg:06x}\nselection-background = #{sel:06x}\ncursor-color = #{cur:06x}\npalette = 1=#{a1:06x}\npalette = 3=#{a3:06x}\npalette = 4=#{a4:06x}\npalette = 8=#{a8:06x}\n"
+            );
+            let parsed = parse_ghostty(&input).expect("valid palette");
+            let derived = derive_theme(ThemeId::from_raw("fuzz_hex"), &parsed);
+            let t = &derived.theme;
+            for (tok, c) in t.all_colors() {
+                prop_assert!(
+                    c.r.is_finite() && c.g.is_finite() && c.b.is_finite() && c.a.is_finite()
+                        && (0.0..=1.0).contains(&c.r)
+                        && (0.0..=1.0).contains(&c.g)
+                        && (0.0..=1.0).contains(&c.b)
+                        && (0.0..=1.0).contains(&c.a),
+                    "invalid channel in {}: {:?}", tok, c
+                );
+            }
+            prop_assert!(t.body_contrast() >= 12.0, "body {} < 12", t.body_contrast());
+            for surf in [t.bg, t.surface_elevated, t.code_bg] {
+                let comp = composite_over(t.selection_bg, surf);
+                prop_assert!(contrast_ratio(t.text_primary, comp) >= 4.5);
+            }
+        }
     }
 }

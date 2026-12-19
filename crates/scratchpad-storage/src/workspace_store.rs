@@ -32,6 +32,10 @@ const MANIFEST_STEM: &str = "manifest";
 const META_STEM: &str = "meta";
 
 pub fn is_safe_tab_id(raw: &str) -> bool {
+    is_safe_storage_id(raw, &["META", "MANIFEST"])
+}
+
+fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
     let len = raw.len();
     if len == 0 || len > 64 {
         return false;
@@ -43,14 +47,15 @@ pub fn is_safe_tab_id(raw: &str) -> bool {
         return false;
     }
     let upper = raw.to_ascii_uppercase();
+    if extra_reserved.contains(&upper.as_str()) {
+        return false;
+    }
     !matches!(
         upper.as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
-            | "META"
-            | "MANIFEST"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -78,33 +83,117 @@ fn parse_tab_seq_suffix(id: &str) -> Option<u64> {
         .and_then(|s| s.parse::<u64>().ok())
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeId {
-    #[default]
-    Dark,
-    Light,
-    Paper,
-    HighContrast,
-    #[serde(other)]
-    Unknown,
+pub const THEME_ID_DARK: &str = "dark";
+pub const THEME_ID_LIGHT: &str = "light";
+pub const THEME_ID_PAPER: &str = "paper";
+pub const THEME_ID_HIGH_CONTRAST: &str = "high_contrast";
+pub const CUSTOM_THEME_PREFIX: &str = "custom:";
+
+pub fn is_valid_theme_id(raw: &str) -> bool {
+    let slug = raw.strip_prefix(CUSTOM_THEME_PREFIX).unwrap_or(raw);
+    if !is_safe_storage_id(slug, &[]) {
+        return false;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' || b == b':')
+}
+
+/// Stable string-backed theme identifier.
+/// Bundled themes use bare slugs (e.g. `"dark"`, `"catppuccin_mocha"`).
+/// User-supplied disk themes use `"custom:<slug>"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThemeId(String);
+
+impl Default for ThemeId {
+    fn default() -> Self {
+        Self::dark()
+    }
+}
+
+impl Serialize for ThemeId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ThemeId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        Ok(match val {
+            serde_json::Value::String(s) => Self::from_raw(&s),
+            _ => Self::dark(),
+        })
+    }
+}
+
+impl std::fmt::Display for ThemeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl ThemeId {
-    pub fn normalized(self) -> Self {
-        match self {
-            Self::Unknown => Self::Dark,
-            other => other,
+    pub fn dark() -> Self {
+        Self(THEME_ID_DARK.to_owned())
+    }
+
+    pub fn light() -> Self {
+        Self(THEME_ID_LIGHT.to_owned())
+    }
+
+    pub fn paper() -> Self {
+        Self(THEME_ID_PAPER.to_owned())
+    }
+
+    pub fn high_contrast() -> Self {
+        Self(THEME_ID_HIGH_CONTRAST.to_owned())
+    }
+
+    pub fn custom(slug: &str) -> Option<Self> {
+        let candidate = format!("{CUSTOM_THEME_PREFIX}{}", slug.trim().to_ascii_lowercase());
+        is_valid_theme_id(&candidate).then_some(Self(candidate))
+    }
+
+    pub fn from_raw(raw: &str) -> Self {
+        let norm = raw.trim().to_ascii_lowercase();
+        if is_valid_theme_id(&norm) {
+            Self(norm)
+        } else {
+            Self::dark()
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self.normalized() {
-            Self::Dark => "Dark",
-            Self::Light => "Light",
-            Self::Paper => "Paper",
-            Self::HighContrast => "High Contrast",
-            Self::Unknown => "Dark",
+    pub fn as_str(&self) -> &str {
+        if is_valid_theme_id(&self.0) {
+            &self.0
+        } else {
+            THEME_ID_DARK
+        }
+    }
+
+    pub fn is_high_contrast(&self) -> bool {
+        self.as_str() == THEME_ID_HIGH_CONTRAST
+    }
+
+    pub fn is_custom(&self) -> bool {
+        self.as_str().starts_with(CUSTOM_THEME_PREFIX)
+    }
+
+    pub fn custom_slug(&self) -> Option<&str> {
+        self.as_str().strip_prefix(CUSTOM_THEME_PREFIX)
+    }
+
+    pub fn normalized(self) -> Self {
+        Self::from_raw(&self.0)
+    }
+
+    /// Resolves against a live catalog predicate, falling back to `dark` for unknown/removed IDs.
+    pub fn resolve_known(self, is_known: impl Fn(&str) -> bool) -> Self {
+        let norm = self.normalized();
+        if is_known(norm.as_str()) {
+            norm
+        } else {
+            Self::dark()
         }
     }
 }
@@ -172,7 +261,7 @@ impl Default for AppSettings {
             font_size: DEFAULT_FONT_SIZE,
             font_weight: DEFAULT_FONT_WEIGHT,
             content_max_width: DEFAULT_CONTENT_MAX_WIDTH,
-            theme_id: ThemeId::Dark,
+            theme_id: ThemeId::dark(),
             window_corner: WindowCorner::BottomLeft,
             launch_at_login: false,
         }
@@ -205,6 +294,13 @@ impl AppSettings {
         };
         self.theme_id = self.theme_id.normalized();
         self.window_corner = self.window_corner.normalized();
+        self
+    }
+
+    /// Sanitizes settings while also falling back unknown/removed theme IDs to `dark`.
+    pub fn sanitized_with_known_themes(mut self, is_known: impl Fn(&str) -> bool) -> Self {
+        self = self.sanitized();
+        self.theme_id = self.theme_id.resolve_known(is_known);
         self
     }
 }
@@ -1051,10 +1147,23 @@ impl StorageBackend for WorkspaceStorage {
                 }
             }
         }
-        if let Some(err) = first_err
-            && flushed.is_empty()
-        {
-            return Err(err);
+        if let Some(err) = first_err {
+            if flushed.is_empty()
+                || metadata.is_some()
+                    && self
+                        .meta_store
+                        .content()
+                        != metadata
+                            .and_then(|m| {
+                                let mut clean = m.clone().sanitized();
+                                clean.active_tab_id = Some(self.manifest.active_tab_id.clone());
+                                clean.active_slot = None;
+                                serde_json::to_string(&clean).ok()
+                            })
+                            .unwrap_or_default()
+            {
+                return Err(err);
+            }
         }
         Ok(flushed)
     }
@@ -1207,9 +1316,13 @@ impl StorageBackend for WorkspaceStorage {
             clean.active_tab_id = Some(self.manifest.active_tab_id.clone());
         }
         clean.active_slot = None;
-        let json = serde_json::to_string(&clean).unwrap_or_default();
-        self.meta_store.commit(&json)?;
-        let _ = self.meta_store.checkpoint();
+        let json = serde_json::to_string(&clean).map_err(|e| StorageError::InvalidData {
+            detail: format!("metadata serialize failed: {e}"),
+        })?;
+        if self.meta_store.content() != json {
+            self.meta_store.commit(&json)?;
+            let _ = self.meta_store.checkpoint();
+        }
         self.metadata = clean;
         Ok(())
     }
@@ -1278,7 +1391,21 @@ mod tests {
         assert_eq!(meta.settings.font_size, MAX_FONT_SIZE);
         assert_eq!(meta.settings.font_weight, 500);
         assert_eq!(meta.settings.content_max_width, MIN_CONTENT_MAX_WIDTH);
-        assert_eq!(meta.settings.theme_id, ThemeId::Dark);
+        assert_eq!(
+            meta.settings.theme_id,
+            ThemeId::from_raw("neon_vaporwave"),
+            "syntactic sanitize preserves valid-format unknown/temporarily-missing IDs"
+        );
+        assert_eq!(
+            meta.settings
+                .clone()
+                .sanitized_with_known_themes(|id| matches!(
+                    id,
+                    THEME_ID_DARK | THEME_ID_LIGHT | THEME_ID_PAPER | THEME_ID_HIGH_CONTRAST
+                ))
+                .theme_id,
+            ThemeId::dark()
+        );
         assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
         assert!(meta.manual_window_pos.is_none());
         assert!(meta.settings.launch_at_login);
@@ -1342,13 +1469,58 @@ mod tests {
         let loaded = ws.load_metadata();
         assert_eq!(loaded.settings, AppSettings::default());
         let mut updated = loaded;
-        updated.settings.theme_id = ThemeId::Paper;
+        updated.settings.theme_id = ThemeId::paper();
         updated.settings.font_size = 16.0;
         ws.save_metadata(&updated).unwrap();
         drop(ws);
 
         let reopened = WorkspaceStorage::open(dir.path()).unwrap();
-        assert_eq!(reopened.load_metadata().settings.theme_id, ThemeId::Paper);
+        assert_eq!(reopened.load_metadata().settings.theme_id, ThemeId::paper());
         assert_eq!(reopened.load_metadata().settings.font_size, 16.0);
+    }
+
+    #[test]
+    fn theme_id_round_trips_catalog_and_rejects_unsafe_values() {
+        let round_trip = [
+            ThemeId::dark(),
+            ThemeId::light(),
+            ThemeId::paper(),
+            ThemeId::high_contrast(),
+            ThemeId::from_raw("catppuccin_mocha"),
+            ThemeId::custom("my-theme").unwrap(),
+        ];
+        for tid in round_trip {
+            let json = serde_json::to_string(&tid).unwrap();
+            let decoded: ThemeId = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, tid);
+        }
+
+        let too_long = "a".repeat(65);
+        for raw in [
+            "",
+            "   ",
+            "../escape",
+            "custom:../escape",
+            "custom:CON",
+            "custom:a/b",
+            "foo\nbar",
+            "custom:a:b",
+            too_long.as_str(),
+        ] {
+            assert_eq!(ThemeId::from_raw(raw), ThemeId::dark(), "raw={raw:?}");
+        }
+        assert_eq!(ThemeId::from_raw("  DrAcUlA "), ThemeId::from_raw("dracula"));
+        let null_id: ThemeId = serde_json::from_str("null").unwrap();
+        assert_eq!(null_id, ThemeId::dark());
+        let bad_type_meta: AppMetadata =
+            serde_json::from_str(r#"{"pinned":true,"settings":{"font_size":18.0,"theme_id":123}}"#)
+                .unwrap();
+        assert!(bad_type_meta.pinned);
+        assert_eq!(bad_type_meta.settings.font_size, 18.0);
+        assert_eq!(bad_type_meta.settings.theme_id, ThemeId::dark());
+        assert_eq!(
+            ThemeId::from_raw("custom:my-theme").custom_slug(),
+            Some("my-theme")
+        );
     }
 }

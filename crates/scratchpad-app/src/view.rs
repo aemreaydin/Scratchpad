@@ -1,4 +1,5 @@
 use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
+use crate::syntax::HighlightCache;
 use crate::theme::{Theme, as_hsla};
 use async_channel::Sender;
 use gpui::{
@@ -10,11 +11,12 @@ use gpui::{
 use parking_lot::Mutex;
 use scratchpad_core::{BlockKind, InlineMarks, LineAffinity, MatchSpan, TabId, WorkspaceState};
 use scratchpad_platform::{
-    APP_BAR_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, DRAG_GRIP_WIDTH_LOGICAL, EDITOR_PAD_BOTTOM_LOGICAL,
-    EDITOR_PAD_TOP_LOGICAL, LogicalSize, MICRO_FOOTER_HEIGHT_LOGICAL,
-    NEW_TAB_BUTTON_WIDTH_LOGICAL, WindowController,
+    APP_BAR_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, DRAG_GRIP_MARGIN_LEFT_LOGICAL,
+    DRAG_GRIP_WIDTH_LOGICAL, EDITOR_PAD_BOTTOM_LOGICAL, EDITOR_PAD_TOP_LOGICAL, LogicalSize,
+    MICRO_FOOTER_HEIGHT_LOGICAL, NEW_TAB_BUTTON_WIDTH_LOGICAL, SETTINGS_BUTTON_WIDTH_LOGICAL,
+    WindowController,
 };
-use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, ThemeId, WindowCorner};
+use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
@@ -52,6 +54,7 @@ actions!(
         ToggleItalic,
         ToggleStrike,
         ToggleCode,
+        ToggleCodeBlock,
         ClearFormatting,
         Heading1,
         Heading2,
@@ -133,6 +136,7 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("ctrl-i", ToggleItalic, Some("Scratchpad")),
         KeyBinding::new("ctrl-shift-s", ToggleStrike, Some("Scratchpad")),
         KeyBinding::new("ctrl-e", ToggleCode, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-e", ToggleCodeBlock, Some("Scratchpad")),
         KeyBinding::new("ctrl-`", ToggleCode, Some("Scratchpad")),
         KeyBinding::new("ctrl-\\", ClearFormatting, Some("Scratchpad")),
         KeyBinding::new("ctrl-alt-1", Heading1, Some("Scratchpad")),
@@ -271,6 +275,7 @@ pub struct ScratchpadView {
     pub status_pill: Option<(String, Instant)>,
     pub pinned: bool,
     pub pending_save_generation: u64,
+    pub highlight_cache: Mutex<HighlightCache>,
 }
 
 impl ScratchpadView {
@@ -317,6 +322,7 @@ impl ScratchpadView {
             active_find_index: 0,
             status_pill: initial_status,
             pending_save_generation: 0,
+            highlight_cache: Mutex::new(HighlightCache::default()),
         }
     }
 
@@ -328,7 +334,7 @@ impl ScratchpadView {
     ) {
         let clean = settings.sanitized();
         self.high_contrast = os_high_contrast;
-        self.theme = Theme::effective(clean.theme_id, os_high_contrast);
+        self.theme = Theme::effective(&clean.theme_id, os_high_contrast);
         self.metadata.settings = clean;
         self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
         let sz = *self.shared.window_size.lock();
@@ -1079,8 +1085,8 @@ impl Render for ScratchpadView {
             .store(scratchpad_platform::windows_adapter::qpc_now(), Ordering::SeqCst);
 
         let is_focused = self.focus_handle.is_focused(window);
-        let theme = self.theme;
-        let is_hc = self.high_contrast || theme.id == ThemeId::HighContrast;
+        let theme = self.theme.clone();
+        let is_hc = self.high_contrast || theme.id.is_high_contrast();
         let border_color = if is_focused {
             theme.border_focused
         } else {
@@ -1300,11 +1306,44 @@ impl Render for ScratchpadView {
             })
             .child("+");
 
+        let ent_set = cx.entity().clone();
+        let ent_set_a11y = ent_set.clone();
+        let settings_btn = div()
+            .id("settings-btn")
+            .role(accesskit::Role::Button)
+            .aria_label("Settings")
+            .aria_keyshortcuts("Control+,")
+            .flex_none()
+            .size(px(SETTINGS_BUTTON_WIDTH_LOGICAL))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(14.0))
+            .text_color(theme.text_muted)
+            .hover(|s| s.bg(theme.surface_elevated).text_color(theme.text_primary))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                ent_set.update(cx, |view, _| {
+                    let _ = view.shared.open_settings_tx.try_send(());
+                });
+            })
+            .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                ent_set_a11y.update(cx, |view, _| {
+                    let _ = view.shared.open_settings_tx.try_send(());
+                });
+            })
+            .child("\u{2699}\u{fe0e}");
+
         let grip_dot = || div().size(px(2.5)).rounded_full().bg(theme.text_muted);
         let drag_handle = div()
             .id("window-drag-handle")
             .aria_label("Move window")
             .flex_none()
+            .ml(px(DRAG_GRIP_MARGIN_LEFT_LOGICAL))
             .w(px(DRAG_GRIP_WIDTH_LOGICAL))
             .h_full()
             .flex()
@@ -1633,6 +1672,12 @@ impl Render for ScratchpadView {
                     .toggle_block_kind(BlockKind::Blockquote);
                 v.on_mutated(w, cx);
             }))
+            .on_action(cx.listener(|v, _: &ToggleCodeBlock, w, cx| {
+                v.workspace
+                    .active_mut()
+                    .toggle_block_kind(BlockKind::CodeBlock { language: None });
+                v.on_mutated(w, cx);
+            }))
             .on_action(cx.listener(|v, _: &Indent, w, cx| {
                 if v.workspace.active_mut().indent() {
                     v.on_mutated(w, cx);
@@ -1798,6 +1843,7 @@ impl Render for ScratchpadView {
                             .children(tab_items),
                     )
                     .child(new_tab_btn)
+                    .child(settings_btn)
                     .child(drag_handle),
             )
             // Main distraction-free writing canvas
@@ -1816,7 +1862,7 @@ impl Render for ScratchpadView {
                     .on_scroll(cx.listener(Self::on_scroll_wheel))
                     .child(WysiwygEditorElement {
                         view: cx.entity().clone(),
-                        theme,
+                        theme: theme.clone(),
                         typography,
                     })
                     .when_some(popover_el, |this, pill| {

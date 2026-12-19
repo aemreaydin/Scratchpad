@@ -518,6 +518,10 @@ fn legacy_5_slot_migration_backs_up_preserves_order_and_wal_and_is_idempotent() 
     assert_eq!(ws.active_tab_id(), "tab-2");
     assert!(ws.load_metadata().pinned);
     assert_eq!(ws.load_metadata().window_width, 900.0);
+    assert_eq!(
+        ws.load_metadata().settings.theme_id,
+        scratchpad_storage::ThemeId::paper()
+    );
     drop(ws);
 
     // Reopening is idempotent and keeps exact tabs/active tab.

@@ -12,6 +12,7 @@ pub enum BlockKind {
     NumberedList { indent: u8 },
     Checklist { indent: u8, checked: bool },
     Blockquote,
+    CodeBlock { language: Option<String> },
     HorizontalRule,
 }
 
@@ -41,6 +42,9 @@ impl BlockKind {
                 checked: false,
             },
             Self::Blockquote => Self::Blockquote,
+            Self::CodeBlock { ref language } => Self::CodeBlock {
+                language: language.clone(),
+            },
             Self::Paragraph | Self::Heading(_) | Self::HorizontalRule => Self::Paragraph,
         }
     }
@@ -141,7 +145,10 @@ impl Block {
     /// and coalesces adjacent spans with identical marks and link.
     pub fn normalize_spans(&mut self) {
         let len = self.text.len();
-        if self.kind == BlockKind::HorizontalRule || len == 0 {
+        if self.kind == BlockKind::HorizontalRule
+            || matches!(self.kind, BlockKind::CodeBlock { .. })
+            || len == 0
+        {
             self.spans.clear();
             return;
         }

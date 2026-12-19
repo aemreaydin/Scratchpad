@@ -1,4 +1,5 @@
 use crate::theme::{Theme, as_hsla};
+use crate::theme_catalog::{self, CatalogEntry, ThemePolarity};
 use gpui::{
     App, Context, FocusHandle, Focusable, Font, FontStyle, FontWeight, KeyBinding, KeyDownEvent,
     MouseButton, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, accesskit, actions,
@@ -78,7 +79,7 @@ impl SettingsSection {
             Self::General => "General",
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
-            Self::ShortcutsPrivacy => "Shortcuts & Privacy",
+            Self::ShortcutsPrivacy => "Keybinds",
         }
     }
 
@@ -128,13 +129,6 @@ const FALLBACK_FONTS: [&str; 6] = [
     "Georgia",
     "Cascadia Mono",
     "Consolas",
-];
-
-const THEME_OPTIONS: [ThemeId; 4] = [
-    ThemeId::Dark,
-    ThemeId::Light,
-    ThemeId::Paper,
-    ThemeId::HighContrast,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,7 +207,43 @@ impl SettingsView {
     }
 
     pub fn effective_theme(&self) -> Theme {
-        Theme::effective(self.settings.theme_id, self.os_high_contrast)
+        Theme::effective(&self.settings.theme_id, self.os_high_contrast)
+    }
+
+    fn appearance_themes() -> Vec<&'static CatalogEntry> {
+        theme_catalog::grouped_entries()
+    }
+
+    fn scroll_appearance_card_into_view(&self, idx: usize) {
+        // Approximate row Y offset so keyboard navigation keeps focused cards visible.
+        let themes = Self::appearance_themes();
+        let Some(target) = themes.get(idx) else {
+            return;
+        };
+        let mut y = 61.0_f32 + if self.os_high_contrast { 72.0 } else { 0.0 };
+        for pol in ThemePolarity::ALL {
+            let group_len = themes.iter().filter(|e| e.polarity == pol).count();
+            if group_len == 0 {
+                continue;
+            }
+            y += 24.0;
+            if target.polarity == pol {
+                let local = themes
+                    .iter()
+                    .filter(|e| e.polarity == pol)
+                    .position(|e| e.id == target.id)
+                    .unwrap_or(0);
+                let row = local / 2;
+                let row_y = y + (row as f32) * 80.0;
+                let max_y = f32::from(self.content_scroll.max_offset().y).max(0.0);
+                let target_scroll = (row_y - 96.0).clamp(0.0, max_y);
+                self.content_scroll
+                    .set_offset(gpui::point(px(0.0), px(-target_scroll)));
+                return;
+            }
+            let rows = group_len.div_ceil(2);
+            y += (rows as f32) * 80.0 + 8.0;
+        }
     }
 
     fn set_section(&mut self, next: SettingsSection, window: &mut Window, cx: &mut Context<Self>) {
@@ -231,7 +261,7 @@ impl SettingsView {
         match self.section {
             SettingsSection::General => 1 + WINDOW_CORNER_OPTIONS.len(),
             SettingsSection::Typography => 4,
-            SettingsSection::Appearance => THEME_OPTIONS.len(),
+            SettingsSection::Appearance => Self::appearance_themes().len(),
             SettingsSection::ShortcutsPrivacy => 0,
         }
     }
@@ -339,7 +369,7 @@ impl SettingsView {
     }
 
     fn select_theme(&mut self, id: ThemeId, cx: &mut Context<Self>) {
-        self.settings.theme_id = id.normalized();
+        self.settings.theme_id = id.resolve_known(theme_catalog::is_known_theme_id);
         self.emit_change(cx);
         cx.notify();
     }
@@ -361,6 +391,9 @@ impl SettingsView {
             if self.control_count() > 0 {
                 self.focus_zone = FocusZone::Content;
                 self.focused_control = 0;
+                if self.section == SettingsSection::Appearance {
+                    self.scroll_appearance_card_into_view(0);
+                }
                 cx.notify();
             }
             return;
@@ -383,8 +416,8 @@ impl SettingsView {
                 _ => {}
             },
             SettingsSection::Appearance => {
-                if let Some(&id) = THEME_OPTIONS.get(self.focused_control) {
-                    self.select_theme(id, cx);
+                if let Some(entry) = Self::appearance_themes().get(self.focused_control) {
+                    self.select_theme(entry.id.clone(), cx);
                 }
             }
             SettingsSection::ShortcutsPrivacy => {}
@@ -425,6 +458,9 @@ impl SettingsView {
                     cx.notify();
                 } else if self.focused_control > 0 {
                     self.focused_control -= 1;
+                    if self.section == SettingsSection::Appearance {
+                        self.scroll_appearance_card_into_view(self.focused_control);
+                    }
                     cx.notify();
                 }
             }
@@ -456,6 +492,9 @@ impl SettingsView {
                     let max = self.control_count();
                     if max > 0 && self.focused_control + 1 < max {
                         self.focused_control += 1;
+                        if self.section == SettingsSection::Appearance {
+                            self.scroll_appearance_card_into_view(self.focused_control);
+                        }
                         cx.notify();
                     }
                 }
@@ -482,6 +521,7 @@ impl SettingsView {
             cx.notify();
         } else if self.section == SettingsSection::Appearance {
             self.focused_control = 0;
+            self.scroll_appearance_card_into_view(0);
             cx.notify();
         } else if self.section == SettingsSection::ShortcutsPrivacy {
             self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
@@ -505,7 +545,8 @@ impl SettingsView {
             self.focused_control = WINDOW_CORNER_OPTIONS.len();
             cx.notify();
         } else if self.section == SettingsSection::Appearance {
-            self.focused_control = THEME_OPTIONS.len() - 1;
+            self.focused_control = self.control_count().saturating_sub(1);
+            self.scroll_appearance_card_into_view(self.focused_control);
             cx.notify();
         } else if self.section == SettingsSection::ShortcutsPrivacy {
             let max_y = f32::from(self.content_scroll.max_offset().y).max(0.0);
@@ -529,6 +570,9 @@ impl SettingsView {
                 && self.focused_control > 1)
         {
             self.focused_control -= 1;
+            if self.section == SettingsSection::Appearance {
+                self.scroll_appearance_card_into_view(self.focused_control);
+            }
         } else {
             self.focus_zone = FocusZone::Rail;
         }
@@ -539,16 +583,23 @@ impl SettingsView {
         if self.open_dropdown != OpenDropdown::None {
             return;
         }
-        if self.focus_zone == FocusZone::Rail && self.control_count() > 0 {
+        let count = self.control_count();
+        if self.focus_zone == FocusZone::Rail && count > 0 {
             self.focus_zone = FocusZone::Content;
             self.focused_control = 0;
+            if self.section == SettingsSection::Appearance {
+                self.scroll_appearance_card_into_view(0);
+            }
         } else if (self.section == SettingsSection::Appearance
-            && self.focused_control + 1 < THEME_OPTIONS.len())
+            && self.focused_control + 1 < count)
             || (self.section == SettingsSection::General
                 && self.focused_control >= 1
                 && self.focused_control < WINDOW_CORNER_OPTIONS.len())
         {
             self.focused_control += 1;
+            if self.section == SettingsSection::Appearance {
+                self.scroll_appearance_card_into_view(self.focused_control);
+            }
         }
         cx.notify();
     }
@@ -562,10 +613,16 @@ impl SettingsView {
             FocusZone::Rail if count > 0 => {
                 self.focus_zone = FocusZone::Content;
                 self.focused_control = 0;
+                if self.section == SettingsSection::Appearance {
+                    self.scroll_appearance_card_into_view(0);
+                }
                 cx.notify();
             }
             FocusZone::Content if self.focused_control + 1 < count => {
                 self.focused_control += 1;
+                if self.section == SettingsSection::Appearance {
+                    self.scroll_appearance_card_into_view(self.focused_control);
+                }
                 cx.notify();
             }
             _ => {
@@ -583,6 +640,9 @@ impl SettingsView {
         match self.focus_zone {
             FocusZone::Content if self.focused_control > 0 => {
                 self.focused_control -= 1;
+                if self.section == SettingsSection::Appearance {
+                    self.scroll_appearance_card_into_view(self.focused_control);
+                }
                 cx.notify();
             }
             FocusZone::Content => {
@@ -701,7 +761,7 @@ impl SettingsView {
         &self,
         dd: OpenDropdown,
         anchor_up: bool,
-        theme: Theme,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let items: Vec<String> = match dd {
@@ -848,7 +908,7 @@ impl SettingsView {
         ctrl_idx: usize,
         anchor_up: bool,
         focused: bool,
-        theme: Theme,
+        theme: &Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let expanded = self.open_dropdown == dd;
@@ -970,7 +1030,7 @@ fn enumerate_fonts(cx: &App) -> Vec<String> {
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.effective_theme();
-        let is_hc = self.os_high_contrast || theme.id == ThemeId::HighContrast;
+        let is_hc = self.os_high_contrast || theme.id.is_high_contrast();
         let win_focused = self.focus_handle.is_focused(window);
         let border_w = if is_hc { px(2.0) } else { px(1.0) };
         let section = self.section;
@@ -1089,7 +1149,7 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(SECTION_GAP))
-                    .child(section_header("General", theme))
+                    .child(section_header("General", &theme))
                     .child(
                         div()
                             .w_full()
@@ -1385,7 +1445,7 @@ impl Render for SettingsView {
                     0,
                     false,
                     win_focused && focus_zone == FocusZone::Content && focused_ctrl == 0,
-                    theme,
+                    &theme,
                     cx,
                 );
                 let sz_row = self.render_dropdown_field(
@@ -1396,7 +1456,7 @@ impl Render for SettingsView {
                     1,
                     false,
                     win_focused && focus_zone == FocusZone::Content && focused_ctrl == 1,
-                    theme,
+                    &theme,
                     cx,
                 );
                 let wt_row = self.render_dropdown_field(
@@ -1407,7 +1467,7 @@ impl Render for SettingsView {
                     2,
                     true,
                     win_focused && focus_zone == FocusZone::Content && focused_ctrl == 2,
-                    theme,
+                    &theme,
                     cx,
                 );
                 let cw_row = self.render_dropdown_field(
@@ -1418,7 +1478,7 @@ impl Render for SettingsView {
                     3,
                     true,
                     win_focused && focus_zone == FocusZone::Content && focused_ctrl == 3,
-                    theme,
+                    &theme,
                     cx,
                 );
 
@@ -1429,7 +1489,7 @@ impl Render for SettingsView {
                     .flex_col()
                     .gap(px(SECTION_GAP))
                     .pb_4()
-                    .child(section_header("Typography", theme))
+                    .child(section_header("Typography", &theme))
                     .child(
                         div()
                             .w_full()
@@ -1522,14 +1582,31 @@ impl Render for SettingsView {
                     )
             }
             SettingsSection::Appearance => {
-                let stored_theme = self.settings.theme_id.normalized();
-                let theme_card = |idx: usize, tid: ThemeId, cx: &mut Context<Self>| {
-                    let preview = Theme::from_id(tid);
+                let stored_theme = self
+                    .settings
+                    .theme_id
+                    .clone()
+                    .resolve_known(theme_catalog::is_known_theme_id);
+                let all_themes = Self::appearance_themes();
+                let total_themes = all_themes.len();
+                let swatch_dot = |c: gpui::Rgba, border: gpui::Rgba| {
+                    div()
+                        .size(px(8.0))
+                        .rounded_full()
+                        .bg(c)
+                        .border_1()
+                        .border_color(border)
+                };
+                let theme_card = |idx: usize, entry: &'static CatalogEntry, cx: &mut Context<Self>| {
+                    let preview = &entry.theme;
+                    let tid = entry.id.clone();
+                    let tid_a11y = tid.clone();
                     let selected = stored_theme == tid;
                     let focused =
                         win_focused && focus_zone == FocusZone::Content && focused_ctrl == idx;
                     let ent = cx.entity().clone();
                     let ent_a11y = ent.clone();
+                    let label = entry.label.clone();
                     div()
                         .flex_1()
                         .min_w_0()
@@ -1545,9 +1622,9 @@ impl Render for SettingsView {
                             div()
                                 .id(SharedString::from(format!("theme-card-{idx}")))
                                 .role(accesskit::Role::RadioButton)
-                                .aria_label(tid.label())
+                                .aria_label(label.clone())
                                 .aria_position_in_set(idx + 1)
-                                .aria_size_of_set(THEME_OPTIONS.len())
+                                .aria_size_of_set(total_themes)
                                 .aria_toggled(if selected {
                                     accesskit::Toggled::True
                                 } else {
@@ -1568,67 +1645,158 @@ impl Render for SettingsView {
                                 })
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .w_full()
                                         .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .h(px(6.0))
-                                                .w_3_5()
-                                                .rounded_sm()
-                                                .bg(preview.text_primary),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .h(px(5.0))
+                                                        .w_3_5()
+                                                        .rounded_sm()
+                                                        .bg(preview.text_primary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h(px(3.5))
+                                                        .w_4_5()
+                                                        .rounded_sm()
+                                                        .bg(preview.text_muted),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .h(px(4.0))
-                                                .w_4_5()
-                                                .rounded_sm()
-                                                .bg(preview.text_muted),
+                                                .flex_none()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(swatch_dot(preview.accent, preview.border_idle))
+                                                .child(swatch_dot(preview.link_color, preview.border_idle))
+                                                .child(swatch_dot(preview.error_text, preview.border_idle))
+                                                .child(swatch_dot(preview.find_active_bg, preview.border_idle)),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .w_full()
                                         .min_w_0()
-                                        .pt_1()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if tid == ThemeId::HighContrast {
-                                            preview.accent
-                                        } else {
-                                            preview.text_primary
-                                        })
-                                        .truncate()
-                                        .child(if selected {
-                                            format!("● {}", tid.label())
-                                        } else {
-                                            tid.label().to_owned()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if entry.id.is_high_contrast() {
+                                                    preview.accent
+                                                } else {
+                                                    preview.text_primary
+                                                })
+                                                .truncate()
+                                                .child(if selected {
+                                                    format!("● {label}")
+                                                } else {
+                                                    label
+                                                }),
+                                        )
+                                        .when(entry.is_custom, |this| {
+                                            this.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded_sm()
+                                                    .bg(preview.code_bg)
+                                                    .text_size(px(9.5))
+                                                    .text_color(preview.text_muted)
+                                                    .child("Custom"),
+                                            )
                                         }),
                                 )
                                 .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                     ent.update(cx, |view, cx| {
                                         view.focus_zone = FocusZone::Content;
                                         view.focused_control = idx;
-                                        view.select_theme(tid, cx);
+                                        view.select_theme(tid.clone(), cx);
                                     });
                                 })
                                 .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
                                     ent_a11y.update(cx, |view, cx| {
                                         view.focus_zone = FocusZone::Content;
                                         view.focused_control = idx;
-                                        view.select_theme(tid, cx);
+                                        view.select_theme(tid_a11y.clone(), cx);
                                     });
                                 }),
                         )
                 };
-                let c0 = theme_card(0, THEME_OPTIONS[0], cx);
-                let c1 = theme_card(1, THEME_OPTIONS[1], cx);
-                let c2 = theme_card(2, THEME_OPTIONS[2], cx);
-                let c3 = theme_card(3, THEME_OPTIONS[3], cx);
+
+                let mut group_sections = Vec::new();
+                for pol in ThemePolarity::ALL {
+                    let heading = pol.heading();
+                    let group: Vec<(usize, &'static CatalogEntry)> = all_themes
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .filter(|(_, e)| e.polarity == pol)
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    let mut rows = Vec::new();
+                    for chunk in group.chunks(2) {
+                        let left = theme_card(chunk[0].0, chunk[0].1, cx);
+                        let mut row = div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .gap_3()
+                            .child(left);
+                        if let Some(&(r_idx, r_entry)) = chunk.get(1) {
+                            row = row.child(theme_card(r_idx, r_entry, cx));
+                        } else {
+                            row = row.child(div().flex_1().min_w_0());
+                        }
+                        rows.push(row);
+                    }
+                    group_sections.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_muted)
+                                            .child(format!("{heading} ({})", group.len())),
+                                    ),
+                            )
+                            .children(rows),
+                    );
+                }
 
                 div()
                     .w_full()
@@ -1636,21 +1804,8 @@ impl Render for SettingsView {
                     .flex()
                     .flex_col()
                     .gap(px(SECTION_GAP))
-                    .child(section_header("Appearance", theme))
-                    .child(
-                        // 2x2 grid keeps "● High Contrast" unclipped at 620 px and 740 px widths.
-                        div()
-                            .id("theme-radio-group")
-                            .role(accesskit::Role::RadioGroup)
-                            .aria_label("Theme")
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(div().w_full().min_w_0().flex().flex_row().gap_3().child(c0).child(c1))
-                            .child(div().w_full().min_w_0().flex().flex_row().gap_3().child(c2).child(c3)),
-                    )
+                    .pb_6()
+                    .child(section_header("Appearance", &theme))
                     .when(self.os_high_contrast, |this| {
                         this.child(
                             div()
@@ -1667,10 +1822,22 @@ impl Render for SettingsView {
                                 .text_color(theme.text_primary)
                                 .child(format!(
                                     "Windows High Contrast is on. Your saved theme ({}) resumes when turned off.",
-                                    stored_theme.label()
+                                    theme_catalog::label_for(&stored_theme)
                                 )),
                         )
                     })
+                    .child(
+                        div()
+                            .id("theme-radio-group")
+                            .role(accesskit::Role::RadioGroup)
+                            .aria_label("Theme")
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .children(group_sections),
+                    )
             }
             SettingsSection::ShortcutsPrivacy => div()
                 .w_full()
@@ -1679,7 +1846,7 @@ impl Render for SettingsView {
                 .flex_col()
                 .gap(px(SECTION_GAP))
                 .pb_4()
-                .child(section_header("Shortcuts & Privacy", theme))
+                .child(section_header("Keybinds", &theme))
                 .when_some(self.hotkey_error.clone(), |this, err| {
                     this.child(
                         div()
@@ -1709,17 +1876,19 @@ impl Render for SettingsView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(shortcut_row("Show or hide", &self.hotkey_label, theme))
-                        .child(shortcut_row("Settings", "Ctrl+,", theme))
-                        .child(shortcut_row("Always on top", "Ctrl+Shift+P", theme))
-                        .child(shortcut_row("New tab", "Ctrl+T", theme))
-                        .child(shortcut_row("Close tab", "Ctrl+Shift+W", theme))
-                        .child(shortcut_row("Rename tab", "F2", theme))
-                        .child(shortcut_row("Switch tabs", "Ctrl/Alt+1–9, Ctrl+Tab", theme))
-                        .child(shortcut_row("Find", "Ctrl+F", theme))
-                        .child(shortcut_row("Add link", "Ctrl+K", theme))
-                        .child(shortcut_row("Hide", "Esc", theme))
-                        .child(shortcut_row("Quit", "Ctrl+Shift+Q", theme)),
+                        .child(shortcut_row("Show or hide", &self.hotkey_label, &theme))
+                        .child(shortcut_row("Settings", "Ctrl+,", &theme))
+                        .child(shortcut_row("Always on top", "Ctrl+Shift+P", &theme))
+                        .child(shortcut_row("New tab", "Ctrl+T", &theme))
+                        .child(shortcut_row("Close tab", "Ctrl+Shift+W", &theme))
+                        .child(shortcut_row("Rename tab", "F2", &theme))
+                        .child(shortcut_row("Switch tabs", "Ctrl/Alt+1–9, Ctrl+Tab", &theme))
+                        .child(shortcut_row("Find", "Ctrl+F", &theme))
+                        .child(shortcut_row("Add link", "Ctrl+K", &theme))
+                        .child(shortcut_row("Inline code", "Ctrl+E / Ctrl+`", &theme))
+                        .child(shortcut_row("Code block", "Ctrl+Shift+E, ``` + Enter", &theme))
+                        .child(shortcut_row("Hide", "Esc", &theme))
+                        .child(shortcut_row("Quit", "Ctrl+Shift+Q", &theme)),
                 ),
         };
 
@@ -1771,7 +1940,7 @@ impl Render for SettingsView {
     }
 }
 
-fn section_header(title: &str, theme: Theme) -> impl IntoElement {
+fn section_header(title: &str, theme: &Theme) -> impl IntoElement {
     div()
         .id(SharedString::from(format!("section-hdr-{title}")))
         .role(accesskit::Role::Heading)
@@ -1782,7 +1951,7 @@ fn section_header(title: &str, theme: Theme) -> impl IntoElement {
         .child(title.to_owned())
 }
 
-fn shortcut_row(label: &str, keys: &str, theme: Theme) -> impl IntoElement {
+fn shortcut_row(label: &str, keys: &str, theme: &Theme) -> impl IntoElement {
     div()
         .w_full()
         .min_w_0()

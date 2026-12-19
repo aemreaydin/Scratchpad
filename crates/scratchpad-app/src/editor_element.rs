@@ -1,3 +1,4 @@
+use crate::syntax::{HighlightToken, LexState, SyntaxLang, TokenSpan};
 use crate::theme::{Theme, as_hsla};
 use crate::view::ScratchpadView;
 use gpui::{
@@ -479,7 +480,7 @@ impl Element for WysiwygEditorElement {
         let active_find_idx = view.active_find_index;
         let show_caret = view.focus_handle.is_focused(window) && !view.has_open_popover();
         let scroll_y = view.scroll_y;
-        let theme = self.theme;
+        let theme = self.theme.clone();
         let typo = &self.typography;
 
         let avail_w = f32::from(bounds.size.width).max(1.0);
@@ -491,6 +492,7 @@ impl Element for WysiwygEditorElement {
                 (bounds.left(), px(avail_w))
             };
 
+        let mut code_bg_quads: Vec<PaintQuad> = Vec::new();
         let mut quads: Vec<PaintQuad> = Vec::new();
         let mut markers: Vec<(Point<Pixels>, ShapedLine, Pixels)> = Vec::new();
         let mut painted_lines: Vec<PaintedBlockLine> = Vec::with_capacity(doc.blocks().len());
@@ -512,9 +514,55 @@ impl Element for WysiwygEditorElement {
         let mut cursor_y = bounds.top() - px(scroll_y);
         let content_start_y = cursor_y;
 
-        for (idx, block) in doc.blocks().iter().enumerate() {
-            let (font_size, line_h, top_margin, bottom_margin, base_weight, mut left_gutter) =
+        let blocks = doc.blocks();
+        let mut highlight_cache = view.highlight_cache.lock();
+        highlight_cache.truncate(blocks.len());
+        let mut prev_code_lang: Option<(Option<&str>, SyntaxLang)> = None;
+        let mut lex_state = LexState::Normal;
+
+        for (idx, block) in blocks.iter().enumerate() {
+            let (font_size, line_h, mut top_margin, mut bottom_margin, base_weight, mut left_gutter) =
                 block_metrics(&block.kind, typo);
+            let code_lang = match &block.kind {
+                BlockKind::CodeBlock { language } => Some(language),
+                _ => None,
+            };
+            let syntax_tokens: Option<Arc<[TokenSpan]>> = if let Some(lang_opt) = code_lang {
+                let lang_ref = lang_opt.as_deref();
+                let lang = match prev_code_lang {
+                    Some((prev_ref, cached_lang)) if prev_ref == lang_ref => cached_lang,
+                    _ => {
+                        lex_state = LexState::Normal;
+                        let parsed = SyntaxLang::from_tag(lang_ref);
+                        prev_code_lang = Some((lang_ref, parsed));
+                        parsed
+                    }
+                };
+                let (toks, next_state) =
+                    highlight_cache.get_or_compute(idx, lang, &block.text, lex_state);
+                lex_state = next_state;
+                Some(toks)
+            } else {
+                prev_code_lang = None;
+                lex_state = LexState::Normal;
+                None
+            };
+            let is_code_first = code_lang.is_some_and(|lang| {
+                idx == 0
+                    || !matches!(&blocks[idx - 1].kind, BlockKind::CodeBlock { language: prev } if prev == lang)
+            });
+            let is_code_last = code_lang.is_some_and(|lang| {
+                idx + 1 >= blocks.len()
+                    || !matches!(&blocks[idx + 1].kind, BlockKind::CodeBlock { language: next } if next == lang)
+            });
+            if code_lang.is_some() {
+                if !is_code_first {
+                    top_margin = 0.0;
+                }
+                if !is_code_last {
+                    bottom_margin = 0.0;
+                }
+            }
             if idx > 0 {
                 cursor_y += px(top_margin);
             }
@@ -641,6 +689,7 @@ impl Element for WysiwygEditorElement {
                     &find_matches,
                     active_find_idx,
                     idx,
+                    syntax_tokens.as_deref().unwrap_or(&[]),
                 )
             };
 
@@ -678,6 +727,48 @@ impl Element for WysiwygEditorElement {
                     ),
                     theme.quote_bar,
                 ));
+            }
+            if let Some(lang_opt) = code_lang {
+                let pad_top = if is_code_first { 6.0 } else { 0.0 };
+                let pad_bot = if is_code_last { 6.0 } else { 0.0 };
+                let r_top = if is_code_first { 6.0 } else { 0.0 };
+                let r_bot = if is_code_last { 6.0 } else { 0.0 };
+                code_bg_quads.push(quad(
+                    Bounds::new(
+                        point(content_left, block_top - px(pad_top)),
+                        size(content_width, block_h + px(pad_top + pad_bot)),
+                    ),
+                    Corners {
+                        top_left: px(r_top),
+                        top_right: px(r_top),
+                        bottom_right: px(r_bot),
+                        bottom_left: px(r_bot),
+                    },
+                    theme.code_bg,
+                    gpui::Edges::default(),
+                    gpui::transparent_black(),
+                    gpui::BorderStyle::Solid,
+                ));
+                if is_code_first
+                    && let Some(lang_label) = lang_opt.as_deref()
+                {
+                    let label_run = TextRun {
+                        len: lang_label.len(),
+                        font: mono_font.clone(),
+                        color: as_hsla(theme.text_muted),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(lang_label.to_owned()),
+                        px(10.5),
+                        &[label_run],
+                        None,
+                    );
+                    let lx = content_left + content_width - shaped.width - px(8.0);
+                    markers.push((point(lx, block_top - px(1.0)), shaped, px(14.0)));
+                }
             }
 
             let block_bounds = Bounds::new(
@@ -720,6 +811,7 @@ impl Element for WysiwygEditorElement {
         }
 
         let total_content_height = f32::from(cursor_y - content_start_y);
+        drop(highlight_cache);
         let snapshot = EditorLayoutSnapshot {
             canvas_bounds: bounds,
             total_content_height,
@@ -731,6 +823,10 @@ impl Element for WysiwygEditorElement {
             for (insert_at, r) in sel_rects.into_iter().enumerate() {
                 quads.insert(insert_at, fill(r, theme.selection_bg));
             }
+        }
+        if !code_bg_quads.is_empty() {
+            code_bg_quads.extend(quads);
+            quads = code_bg_quads;
         }
 
         // Slim vertical scrollbar thumb when content exceeds viewport.
@@ -911,6 +1007,10 @@ fn block_metrics(
             (body, body_lh, 1.0, 3.0, bw, indent as f32 * 20.0 + 24.0)
         }
         BlockKind::Blockquote => (body, body_lh, 4.0, 4.0, bw, 15.0),
+        BlockKind::CodeBlock { .. } => {
+            let sz = (body * 0.90).round().max(11.0);
+            (sz, (sz * 1.45).round(), 10.0, 10.0, bw, 10.0)
+        }
         BlockKind::HorizontalRule => (body, (body_lh * 0.82).round(), 6.0, 6.0, bw, 0.0),
         BlockKind::Paragraph => (body, body_lh, 2.0, 6.0, bw, 0.0),
     }
@@ -927,32 +1027,56 @@ fn build_block_runs(
     find_matches: &[MatchSpan],
     active_find_idx: usize,
     block_idx: usize,
+    syntax_tokens: &[TokenSpan],
 ) -> (SharedString, Vec<TextRun>) {
     let text = SharedString::from(block.text.clone());
     if text.is_empty() {
         return (text, Vec::new());
     }
 
-    let mut cuts = vec![0usize, text.len()];
+    let is_code_block = matches!(block.kind, BlockKind::CodeBlock { .. });
+    let block_matches: Vec<(usize, Range<usize>)> = if find_matches.is_empty() {
+        Vec::new()
+    } else {
+        find_matches
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.block == block_idx)
+            .map(|(m_idx, m)| (m_idx, m.range.start.min(text.len())..m.range.end.min(text.len())))
+            .collect()
+    };
+    let mut cuts = Vec::with_capacity(
+        2 + block.spans.len() * 2
+            + if is_code_block { syntax_tokens.len() * 2 } else { 0 }
+            + block_matches.len() * 2,
+    );
+    cuts.push(0usize);
+    cuts.push(text.len());
     for s in &block.spans {
         cuts.push(s.range.start);
         cuts.push(s.range.end);
+    }
+    if is_code_block {
+        for tok in syntax_tokens {
+            cuts.push(tok.start.min(text.len()));
+            cuts.push(tok.end.min(text.len()));
+        }
     }
     if let Some(mr) = marked_range {
         cuts.push(mr.start.min(text.len()));
         cuts.push(mr.end.min(text.len()));
     }
-    for m in find_matches {
-        if m.block == block_idx {
-            cuts.push(m.range.start.min(text.len()));
-            cuts.push(m.range.end.min(text.len()));
-        }
+    for (_, r) in &block_matches {
+        cuts.push(r.start);
+        cuts.push(r.end);
     }
     cuts.sort_unstable();
     cuts.dedup();
 
     let is_checked = matches!(block.kind, BlockKind::Checklist { checked: true, .. });
     let is_quote = block.kind == BlockKind::Blockquote;
+    let mut tok_ix = 0usize;
+    let mut match_ix = 0usize;
 
     let mut runs = Vec::new();
     for pair in cuts.windows(2) {
@@ -961,15 +1085,31 @@ fn build_block_runs(
         if s >= e {
             continue;
         }
-        let span = block
-            .spans
-            .iter()
-            .find(|sp| sp.range.start <= s && sp.range.end >= e);
+        let span = if is_code_block {
+            None
+        } else {
+            block
+                .spans
+                .iter()
+                .find(|sp| sp.range.start <= s && sp.range.end >= e)
+        };
         let marks = span.map_or(InlineMarks::NONE, |sp| sp.marks);
-        let has_link = span.is_some_and(|sp| sp.link.is_some());
+        let has_link = !is_code_block && span.is_some_and(|sp| sp.link.is_some());
         let is_marked = marked_range.is_some_and(|mr| s >= mr.start && e <= mr.end);
 
-        let mut font = if marks.contains(InlineMarks::CODE) {
+        let syntax_tok = if is_code_block {
+            while tok_ix < syntax_tokens.len() && syntax_tokens[tok_ix].end <= s {
+                tok_ix += 1;
+            }
+            syntax_tokens
+                .get(tok_ix)
+                .filter(|t| t.start <= s && t.end >= e)
+                .map_or(HighlightToken::Plain, |t| t.token)
+        } else {
+            HighlightToken::Plain
+        };
+
+        let mut font = if is_code_block || marks.contains(InlineMarks::CODE) {
             mono_font.clone()
         } else {
             base_font.clone()
@@ -985,7 +1125,9 @@ fn build_block_runs(
             FontStyle::Normal
         };
 
-        let mut color = if is_checked {
+        let mut color = if is_code_block {
+            theme.syntax.color_for(syntax_tok, theme.text_primary)
+        } else if is_checked {
             theme.text_checked
         } else if has_link {
             theme.link_color
@@ -1001,16 +1143,19 @@ fn build_block_runs(
             None
         };
 
-        for (m_idx, m) in find_matches.iter().enumerate() {
-            if m.block == block_idx && s >= m.range.start && e <= m.range.end {
-                if m_idx == active_find_idx {
-                    bg = Some(as_hsla(theme.find_active_bg));
-                    color = theme.find_active_text;
-                } else {
-                    bg = Some(as_hsla(theme.find_match_bg));
-                    color = theme.find_match_text;
-                }
-                break;
+        while match_ix < block_matches.len() && block_matches[match_ix].1.end <= s {
+            match_ix += 1;
+        }
+        if let Some((m_idx, mr)) = block_matches.get(match_ix)
+            && s >= mr.start
+            && e <= mr.end
+        {
+            if *m_idx == active_find_idx {
+                bg = Some(as_hsla(theme.find_active_bg));
+                color = theme.find_active_text;
+            } else {
+                bg = Some(as_hsla(theme.find_match_bg));
+                color = theme.find_match_text;
             }
         }
 

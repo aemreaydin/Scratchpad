@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 use scratchpad_core::{
-    BlockKind, DEFAULT_NEW_TAB_TITLE, InlineMarks, LineAffinity, Position, SlotDocument, TabId,
-    VisualCaret, VisualLayout, WorkspaceState, derive_tab_title, derive_tab_title_truncated,
+    Block, BlockKind, DEFAULT_NEW_TAB_TITLE, InlineMarks, LineAffinity, Position, SlotDocument,
+    TabId, VisualCaret, VisualLayout, WorkspaceState, derive_tab_title, derive_tab_title_truncated,
     from_markdown, to_markdown,
 };
 
@@ -609,4 +609,176 @@ fn visual_line_navigation_preserves_sticky_x_and_affinity() {
 
     doc.move_left(false);
     assert_eq!(doc.preferred_x(), None);
+}
+
+#[test]
+fn fenced_code_block_round_trips_and_suppresses_triggers() {
+    let md = "Intro\n```rust\n# not heading\n- **not bold**\nfn main() {}\n```\nAfter";
+    let blocks = from_markdown(md);
+    assert_eq!(blocks.len(), 5);
+    assert_eq!(
+        blocks[1].kind,
+        BlockKind::CodeBlock {
+            language: Some("rust".to_owned())
+        }
+    );
+    assert_eq!(blocks[1].text, "# not heading");
+    assert_eq!(blocks[2].text, "- **not bold**");
+    assert!(blocks[2].spans.is_empty());
+    assert_eq!(blocks[3].text, "fn main() {}");
+    assert_eq!(to_markdown(&blocks), md);
+
+    // Nested triple backticks use a longer fence on serialize.
+    let nested = vec![
+        Block::new(
+            BlockKind::CodeBlock {
+                language: Some("md".to_owned()),
+            },
+            "```js",
+        ),
+        Block::new(
+            BlockKind::CodeBlock {
+                language: Some("md".to_owned()),
+            },
+            "let x = 1;",
+        ),
+        Block::new(
+            BlockKind::CodeBlock {
+                language: Some("md".to_owned()),
+            },
+            "```",
+        ),
+    ];
+    let ser = to_markdown(&nested);
+    assert!(ser.starts_with("````md\n"));
+    assert!(ser.ends_with("\n````"));
+    assert_eq!(from_markdown(&ser), nested);
+
+    // Empty fenced block round-trips.
+    let empty_md = "```\n\n```";
+    let empty_blocks = from_markdown(empty_md);
+    assert_eq!(
+        empty_blocks,
+        vec![Block::new(BlockKind::CodeBlock { language: None }, "")]
+    );
+    assert_eq!(to_markdown(&empty_blocks), empty_md);
+
+    // Live trigger: ```rust + Enter enters CodeBlock; Undo reverts; ``` + Enter exits.
+    let mut doc = SlotDocument::new();
+    doc.insert_text("```rust");
+    assert!(doc.insert_newline().trigger_fired);
+    assert_eq!(
+        doc.blocks()[0].kind,
+        BlockKind::CodeBlock {
+            language: Some("rust".to_owned())
+        }
+    );
+    assert!(doc.undo());
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[0].text, "```rust");
+
+    assert!(doc.insert_newline().trigger_fired);
+    doc.insert_text("# stay literal **hi** ");
+    assert_eq!(
+        doc.blocks()[0].kind,
+        BlockKind::CodeBlock {
+            language: Some("rust".to_owned())
+        }
+    );
+    assert!(doc.blocks()[0].spans.is_empty());
+    doc.insert_newline();
+    assert_eq!(
+        doc.blocks()[1].kind,
+        BlockKind::CodeBlock {
+            language: Some("rust".to_owned())
+        }
+    );
+    doc.insert_text("```");
+    assert!(doc.insert_newline().trigger_fired);
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[1].text, "");
+}
+
+#[test]
+fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
+    let para = vec![Block::paragraph("```rust")];
+    let md = to_markdown(&para);
+    assert_eq!(md, "\\```rust");
+
+    let reloaded = from_markdown(&md);
+    assert_eq!(reloaded, para);
+    assert_eq!(to_markdown(&reloaded), md);
+
+    // Re-opening via Enter turns the reloaded paragraph back into a fenced rust block.
+    let mut doc = SlotDocument::from_markdown(&md);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[0].text, "```rust");
+    doc.move_line_end(false);
+    assert!(doc.insert_newline().trigger_fired);
+    assert_eq!(
+        doc.blocks()[0].kind,
+        BlockKind::CodeBlock {
+            language: Some("rust".to_owned())
+        }
+    );
+    let reopened_md = doc.to_markdown();
+    assert_eq!(reopened_md, "```rust\n\n```");
+    assert_eq!(
+        from_markdown(&reopened_md),
+        vec![Block::new(
+            BlockKind::CodeBlock {
+                language: Some("rust".to_owned())
+            },
+            ""
+        )]
+    );
+
+    // Legacy triple-escaped WAL lines (`\`\`\`rust`) still reload cleanly as literal text.
+    let legacy = from_markdown("\\`\\`\\`rust");
+    assert_eq!(legacy, para);
+
+    // Paired triple backticks remain escaped so they never parse as inline code spans.
+    let paired = vec![Block::paragraph("```foo```")];
+    let paired_md = to_markdown(&paired);
+    assert_eq!(from_markdown(&paired_md), paired);
+    assert!(!paired_md.starts_with("\\```foo```"));
+
+    // Tilde fence prefixes use the same single-backslash rule.
+    let tilde = vec![Block::paragraph("~~~cpp")];
+    assert_eq!(to_markdown(&tilde), "\\~~~cpp");
+    assert_eq!(from_markdown(&to_markdown(&tilde)), tilde);
+
+    // Trailing markdown markers after an unclosed fence stay escaped and round-trip.
+    let mixed = vec![Block::paragraph("```rust **bold**")];
+    let mixed_md = to_markdown(&mixed);
+    assert_eq!(mixed_md, "\\```rust \\*\\*bold\\*\\*");
+    assert_eq!(from_markdown(&mixed_md), mixed);
+
+    // Escaped multibyte UTF-8 characters inside emphasis/strikethrough never panic.
+    for sample in ["**\\é**", "~~\\é~~", "*\\é*", "**\\🦀**", "~~\\\u{200d}~~", "*\\\u{301}*"] {
+        let parsed = from_markdown(sample);
+        assert_eq!(to_markdown(&from_markdown(&to_markdown(&parsed))), to_markdown(&parsed));
+    }
+
+    // Styled paragraphs starting with `* ` round-trip cleanly without turning `* ` into italic.
+    let star_para = vec![Block {
+        kind: BlockKind::Paragraph,
+        text: "* cpp`".to_owned(),
+        spans: vec![scratchpad_core::InlineSpan {
+            range: 5..6,
+            marks: InlineMarks::ITALIC,
+            link: None,
+        }],
+        word_count: 2,
+        char_count: 6,
+    }];
+    let star_md = to_markdown(&star_para);
+    let star_reloaded = from_markdown(&star_md);
+    assert_eq!(to_markdown(&star_reloaded), star_md);
+    assert_eq!(star_reloaded[0].text, star_para[0].text);
+
+    // Tilde fences containing backticks in the info string stay idempotent across round-trips.
+    let tilde_bt = from_markdown("~~~``");
+    let tilde_bt_md = to_markdown(&tilde_bt);
+    assert_eq!(from_markdown(&tilde_bt_md), tilde_bt);
 }

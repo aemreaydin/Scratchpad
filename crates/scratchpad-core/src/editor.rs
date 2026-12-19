@@ -1,6 +1,6 @@
 use crate::markdown::{
-    from_markdown, normalize_line_endings, parse_numbered_prefix, serialize_inline, to_markdown,
-    to_plain_text,
+    from_markdown, is_closing_code_fence, normalize_line_endings, parse_code_fence,
+    parse_numbered_prefix, serialize_inline, to_markdown, to_plain_text,
 };
 use crate::model::{
     Block, BlockKind, InlineMarks, InlineSpan, MAX_LIST_INDENT, Position, Selection,
@@ -464,6 +464,43 @@ impl SlotDocument {
         let b = self.selection.head.block;
         let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
 
+        // Code fence trigger: ``` or ```lang (+ ~~~ / ~~~lang) + Enter on a plain paragraph.
+        if self.blocks[b].kind == BlockKind::Paragraph
+            && let Some((_, _, language)) = parse_code_fence(&self.blocks[b].text)
+        {
+            self.push_undo();
+            self.blocks[b].kind = BlockKind::CodeBlock { language };
+            self.blocks[b].text.clear();
+            self.blocks[b].spans.clear();
+            self.recompute_block_counts(b);
+            self.selection = Selection::collapsed(Position::new(b, 0));
+            self.active_marks = InlineMarks::NONE;
+            self.dirty = true;
+            return EditOutcome {
+                mutated: true,
+                trigger_fired: true,
+            };
+        }
+
+        // Typing a closing fence (``` or ~~~) + Enter exits a code block back to Paragraph.
+        if matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
+            && (is_closing_code_fence(&self.blocks[b].text, '`', 3)
+                || is_closing_code_fence(&self.blocks[b].text, '~', 3))
+        {
+            self.push_undo();
+            self.blocks[b].kind = BlockKind::Paragraph;
+            self.blocks[b].text.clear();
+            self.blocks[b].spans.clear();
+            self.recompute_block_counts(b);
+            self.selection = Selection::collapsed(Position::new(b, 0));
+            self.active_marks = InlineMarks::NONE;
+            self.dirty = true;
+            return EditOutcome {
+                mutated: true,
+                trigger_fired: true,
+            };
+        }
+
         // Horizontal rule trigger: `---` + Enter on a plain paragraph
         if self.blocks[b].kind == BlockKind::Paragraph && self.blocks[b].text == "---" {
             // Push second undo snapshot so Ctrl+Z once reverts HR back to `---`.
@@ -504,8 +541,10 @@ impl SlotDocument {
 
         let next_kind = self.blocks[b].kind.continuation();
 
-        // Bare URL auto-link right before Enter
-        let _ = self.try_autolink_trailing_url(b, off);
+        // Bare URL auto-link right before Enter (skip inside code blocks).
+        if !matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. }) {
+            let _ = self.try_autolink_trailing_url(b, off);
+        }
         let clamped_off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
         self.split_block_at(b, clamped_off, next_kind);
         self.selection = Selection::collapsed(Position::new(b + 1, 0));
@@ -731,6 +770,14 @@ impl SlotDocument {
     }
 
     pub fn toggle_mark(&mut self, mark: InlineMarks) -> bool {
+        if self.selection.is_collapsed()
+            && matches!(
+                self.blocks[self.selection.head.block].kind,
+                BlockKind::CodeBlock { .. }
+            )
+        {
+            return false;
+        }
         if self.selection.is_collapsed() {
             if mark == InlineMarks::CODE {
                 self.active_marks = if self.active_marks.contains(InlineMarks::CODE) {
@@ -866,6 +913,9 @@ impl SlotDocument {
                 block.kind = BlockKind::Paragraph;
             } else {
                 block.kind = target.clone();
+                if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                    block.spans.clear();
+                }
             }
         }
         self.dirty = true;
@@ -1363,6 +1413,9 @@ impl SlotDocument {
     // --- Live Markdown Input Triggers ---
 
     fn try_apply_live_triggers(&mut self, block_idx: usize) -> bool {
+        if matches!(self.blocks[block_idx].kind, BlockKind::CodeBlock { .. }) {
+            return false;
+        }
         if self.try_block_trigger(block_idx) {
             return true;
         }
@@ -1803,6 +1856,7 @@ fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {
         | (BlockKind::NumberedList { .. }, BlockKind::NumberedList { .. })
         | (BlockKind::Checklist { .. }, BlockKind::Checklist { .. }) => true,
         (BlockKind::Heading(x), BlockKind::Heading(y)) => x == y,
+        (BlockKind::CodeBlock { .. }, BlockKind::CodeBlock { .. }) => true,
         _ => false,
     }
 }
