@@ -1,5 +1,22 @@
 use proptest::prelude::*;
-use scratchpad_storage::error::{StorageError, win_codes};
+use scratchpad_storage::error::StorageError;
+#[cfg(windows)]
+use scratchpad_storage::error::win_codes;
+
+#[cfg(windows)]
+const TEST_RETRYABLE_ERR: i32 = win_codes::ERROR_SHARING_VIOLATION;
+#[cfg(unix)]
+const TEST_RETRYABLE_ERR: i32 = libc::EBUSY;
+
+#[cfg(windows)]
+const TEST_DISK_FULL_ERR: i32 = win_codes::ERROR_DISK_FULL;
+#[cfg(unix)]
+const TEST_DISK_FULL_ERR: i32 = libc::ENOSPC;
+
+#[cfg(windows)]
+const TEST_IO_DEVICE_ERR: i32 = win_codes::ERROR_IO_DEVICE;
+#[cfg(unix)]
+const TEST_IO_DEVICE_ERR: i32 = libc::EIO;
 use scratchpad_storage::format::{
     ParsedSnapshot, decode_wal_stream, encode_snapshot, encode_wal_frame, parse_snapshot,
 };
@@ -219,7 +236,7 @@ fn transient_sharing_violation_retries_and_preserves_wal_if_exhausted() {
     let tmp = tempfile::tempdir().unwrap();
     let state = Arc::new(Mutex::new(SpyState {
         fail_replace_times: 3,
-        replace_err_code: win_codes::ERROR_SHARING_VIOLATION,
+        replace_err_code: TEST_RETRYABLE_ERR,
         ..Default::default()
     }));
     let spy = Arc::new(SpyFs {
@@ -267,8 +284,8 @@ fn non_retryable_disk_full_and_io_device_fail_fast_without_corrupting_prior_data
     store.commit("safe baseline").unwrap();
     store.checkpoint().unwrap();
 
-    // Inject ERROR_DISK_FULL on WAL append
-    state.lock().unwrap().fail_wal_write_code = Some(win_codes::ERROR_DISK_FULL);
+    // Inject disk-full error on WAL append
+    state.lock().unwrap().fail_wal_write_code = Some(TEST_DISK_FULL_ERR);
     let t0 = Instant::now();
     let err = store.commit("cannot fit").unwrap_err();
     assert!(matches!(err, StorageError::DiskFull { .. }));
@@ -277,8 +294,8 @@ fn non_retryable_disk_full_and_io_device_fail_fast_without_corrupting_prior_data
         "disk full must fail fast"
     );
 
-    // Inject ERROR_IO_DEVICE on WAL append
-    state.lock().unwrap().fail_wal_write_code = Some(win_codes::ERROR_IO_DEVICE);
+    // Inject I/O device error on WAL append
+    state.lock().unwrap().fail_wal_write_code = Some(TEST_IO_DEVICE_ERR);
     let t1 = Instant::now();
     let err2 = store.commit("usb unplugged").unwrap_err();
     assert!(matches!(err2, StorageError::DeviceUnavailable { .. }));
@@ -367,14 +384,15 @@ fn concurrent_av_locker_thread_causes_zero_lost_commits_across_200_writes() {
     let dir_bg = dir.clone();
     let locks_bg = locks_acquired.clone();
     let locker = std::thread::spawn(move || {
+        #[cfg(windows)]
         use std::os::windows::fs::OpenOptionsExt;
         let target = dir_bg.join("scratchpad.md");
         while !stop_bg.load(Ordering::Relaxed) {
-            if let Ok(f) = std::fs::OpenOptions::new()
-                .read(true)
-                .share_mode(1) // FILE_SHARE_READ only — blocks non-POSIX renames & simulates AV scan
-                .open(&target)
-            {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(windows)]
+            opts.share_mode(1); // FILE_SHARE_READ only — blocks non-POSIX renames & simulates AV scan
+            if let Ok(f) = opts.open(&target) {
                 locks_bg.fetch_add(1, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(2));
                 drop(f);
@@ -610,10 +628,10 @@ fn migration_failure_before_manifest_commit_leaves_legacy_intact_and_recovers() 
         ) -> io::Result<()> {
             let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name == "backup.done" && self.fail_backup.load(Ordering::Acquire) {
-                return Err(io::Error::from_raw_os_error(win_codes::ERROR_DISK_FULL));
+                return Err(io::Error::from_raw_os_error(TEST_DISK_FULL_ERR));
             }
             if name == "manifest.md" && self.fail_manifest.load(Ordering::Acquire) {
-                return Err(io::Error::from_raw_os_error(win_codes::ERROR_DISK_FULL));
+                return Err(io::Error::from_raw_os_error(TEST_DISK_FULL_ERR));
             }
             self.inner.write_and_atomic_replace(tmp, target, data)
         }

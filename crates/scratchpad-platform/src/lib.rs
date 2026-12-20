@@ -1,7 +1,10 @@
 use thiserror::Error;
 
 #[cfg(windows)]
-pub mod windows_adapter;
+pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyModifiers {
@@ -67,28 +70,84 @@ impl HotkeySpec {
         false
     }
 
+    pub fn is_reserved_macos_hotkey(&self) -> bool {
+        let m = self.modifiers;
+        // Cmd+Space (Spotlight), Ctrl+Cmd+Space (Emoji & Symbols), Opt+Cmd+Space (Finder Search)
+        if m.win && !m.shift && self.vk == 0x20 {
+            return true;
+        }
+        // Cmd+Tab / Cmd+Shift+Tab (App Switcher)
+        if m.win && !m.ctrl && !m.alt && self.vk == 0x09 {
+            return true;
+        }
+        // Cmd+Q / Cmd+H / Cmd+M (Quit / Hide / Minimize)
+        if m.win && !m.ctrl && !m.alt && !m.shift && matches!(self.vk, 0x51 | 0x48 | 0x4D) {
+            return true;
+        }
+        // Opt+Cmd+Esc (Force Quit)
+        if m.win && m.alt && !m.ctrl && !m.shift && self.vk == 0x1B {
+            return true;
+        }
+        // Ctrl+Cmd+Q (Lock Screen)
+        if m.win && m.ctrl && !m.alt && !m.shift && self.vk == 0x51 {
+            return true;
+        }
+        // Shift+Cmd+3 / 4 / 5 (Screenshots)
+        if m.win && m.shift && !m.ctrl && !m.alt && matches!(self.vk, 0x33..=0x35) {
+            return true;
+        }
+        false
+    }
+
     pub fn display_label(&self) -> String {
-        let mut parts = Vec::new();
-        if self.modifiers.ctrl {
-            parts.push("Ctrl");
+        #[cfg(target_os = "macos")]
+        {
+            let mut out = String::new();
+            if self.modifiers.ctrl {
+                out.push('⌃');
+            }
+            if self.modifiers.alt {
+                out.push('⌥');
+            }
+            if self.modifiers.shift {
+                out.push('⇧');
+            }
+            if self.modifiers.win {
+                out.push('⌘');
+            }
+            let key = match self.vk {
+                0x20 => "Space".to_owned(),
+                0x41..=0x5A => ((self.vk as u8) as char).to_string(),
+                0x30..=0x39 => ((self.vk as u8) as char).to_string(),
+                other => format!("VK(0x{other:02X})"),
+            };
+            out.push_str(&key);
+            out
         }
-        if self.modifiers.alt {
-            parts.push("Alt");
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut parts = Vec::new();
+            if self.modifiers.ctrl {
+                parts.push("Ctrl");
+            }
+            if self.modifiers.alt {
+                parts.push("Alt");
+            }
+            if self.modifiers.shift {
+                parts.push("Shift");
+            }
+            if self.modifiers.win {
+                parts.push("Win");
+            }
+            let key = match self.vk {
+                0x20 => "Space".to_owned(),
+                0x41..=0x5A => ((self.vk as u8) as char).to_string(),
+                0x30..=0x39 => ((self.vk as u8) as char).to_string(),
+                other => format!("VK(0x{other:02X})"),
+            };
+            parts.push(&key);
+            parts.join("+")
         }
-        if self.modifiers.shift {
-            parts.push("Shift");
-        }
-        if self.modifiers.win {
-            parts.push("Win");
-        }
-        let key = match self.vk {
-            0x20 => "Space".to_owned(),
-            0x41..=0x5A => ((self.vk as u8) as char).to_string(),
-            0x30..=0x39 => ((self.vk as u8) as char).to_string(),
-            other => format!("VK(0x{other:02X})"),
-        };
-        parts.push(&key);
-        parts.join("+")
     }
 }
 
@@ -103,7 +162,52 @@ pub enum HotkeyEvent {
         qpc_at_trigger: i64,
     },
     OpenSettings,
+    OpenPermissions,
     QuitApp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrationCheckState {
+    Ready,
+    Optional,
+    NeedsAttention,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemSettingsPane {
+    Accessibility,
+    LoginItems,
+    KeyboardShortcuts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemIntegrationItem {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub state: IntegrationCheckState,
+    pub badge: String,
+    pub detail: String,
+    pub primary_action_label: Option<&'static str>,
+    pub settings_pane: Option<SystemSettingsPane>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SystemIntegrationReport {
+    pub platform_name: &'static str,
+    pub status_bar_active: bool,
+    pub status_bar_visible: bool,
+    pub accessibility_trusted: bool,
+    pub hotkey_registered: bool,
+    pub login_item_enabled: bool,
+    pub items: Vec<SystemIntegrationItem>,
+}
+
+impl SystemIntegrationReport {
+    pub fn has_attention_items(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| item.state == IntegrationCheckState::NeedsAttention)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -605,4 +709,66 @@ pub fn is_allowed_external_url(url: &str) -> bool {
         || trimmed.starts_with("mailto:"))
         && !trimmed.contains('\0')
         && !trimmed.chars().any(|c| c.is_control())
+}
+
+/// Unified platform facade selecting the active OS adapter (`windows` or `macos`).
+#[cfg(windows)]
+pub mod current {
+    pub use crate::windows::{
+        HotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
+        Win32WindowController as PlatformWindowController,
+        WindowsStartupRegistrar as PlatformStartupRegistrar, init_process_windows as init_process,
+        install_popup_resize_subclass as install_popup_resize_hook, open_url_safe, process_cpu_ms,
+        process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+        request_running_instance_quit, write_cli_stdout, write_clipboard_text,
+    };
+    use crate::{SystemIntegrationReport, SystemSettingsPane};
+
+    pub fn is_accessibility_trusted() -> bool {
+        true
+    }
+
+    pub fn request_accessibility_permission() -> bool {
+        true
+    }
+
+    pub fn open_system_settings(_pane: SystemSettingsPane) -> bool {
+        false
+    }
+
+    pub fn window_corner_radius(_raw_handle: isize) -> f32 {
+        8.0
+    }
+
+    pub fn query_system_integration(
+        status_bar_active: bool,
+        status_bar_visible: bool,
+        hotkey_registered: bool,
+        _hotkey_label: &str,
+        login_item_enabled: bool,
+    ) -> SystemIntegrationReport {
+        SystemIntegrationReport {
+            platform_name: "Windows",
+            status_bar_active,
+            status_bar_visible,
+            accessibility_trusted: true,
+            hotkey_registered,
+            login_item_enabled,
+            items: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod current {
+    pub use crate::macos::{
+        HotkeyService, MacStartupRegistrar as PlatformStartupRegistrar,
+        MacWindowController as PlatformWindowController, SingleInstanceGuard,
+        SingleInstanceOutcome, init_process_macos as init_process,
+        install_popup_resize_observer as install_popup_resize_hook, is_accessibility_trusted,
+        ns_window_from_ns_view, open_system_settings, open_url_safe, process_cpu_ms,
+        process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+        query_system_integration, request_accessibility_permission, request_running_instance_quit,
+        window_corner_radius, write_cli_stdout, write_clipboard_text,
+    };
 }

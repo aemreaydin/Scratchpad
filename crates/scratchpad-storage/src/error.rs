@@ -76,6 +76,16 @@ impl StorageError {
                 _ => Self::Io { op, source: err },
             };
         }
+        #[cfg(unix)]
+        if let Some(code) = err.raw_os_error() {
+            return match code {
+                libc::ENOSPC | libc::EDQUOT => Self::DiskFull { op },
+                libc::EROFS | libc::EIO | libc::ENXIO | libc::ENODEV => {
+                    Self::DeviceUnavailable { op, code }
+                }
+                _ => Self::Io { op, source: err },
+            };
+        }
         let _ = path;
         Self::Io { op, source: err }
     }
@@ -92,7 +102,11 @@ impl StorageError {
                     | ERROR_DELETE_PENDING
             );
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        if let Some(code) = err.raw_os_error() {
+            return matches!(code, libc::EAGAIN | libc::EBUSY | libc::EINTR);
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = err;
         }
@@ -114,7 +128,20 @@ impl StorageError {
                     | ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING
             );
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        if let Some(code) = err.raw_os_error() {
+            return matches!(
+                code,
+                libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EROFS
+                    | libc::EIO
+                    | libc::ENXIO
+                    | libc::ENODEV
+                    | libc::EXDEV
+            );
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = err;
         }

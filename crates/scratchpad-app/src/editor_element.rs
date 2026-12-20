@@ -501,6 +501,11 @@ impl Element for WysiwygEditorElement {
         let mut painted_lines: Vec<PaintedBlockLine> = Vec::with_capacity(doc.blocks().len());
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
 
+        #[cfg(target_os = "macos")]
+        const MONO_FONT_FAMILY: &str = "Menlo";
+        #[cfg(not(target_os = "macos"))]
+        const MONO_FONT_FAMILY: &str = "Cascadia Mono";
+
         let base_font = Font {
             family: typo.font_family.clone(),
             weight: typo.base_weight(),
@@ -508,7 +513,7 @@ impl Element for WysiwygEditorElement {
             ..Default::default()
         };
         let mono_font = Font {
-            family: SharedString::from("Cascadia Mono"),
+            family: SharedString::from(MONO_FONT_FAMILY),
             weight: typo.base_weight(),
             style: FontStyle::Normal,
             ..Default::default()
@@ -671,13 +676,27 @@ impl Element for WysiwygEditorElement {
             let text_x = content_left + px(left_gutter);
             let effective_wrap_width =
                 px((f32::from(content_width) - left_gutter).max(MIN_WRAP_WIDTH));
-            let is_placeholder = doc.is_empty() && idx == 0;
-            let (display_text, runs) = if is_placeholder {
-                let placeholder =
-                    SharedString::from("Start typing…  (# heading, - [ ] task, **bold**)");
+            let placeholder_text = if doc.is_empty() && idx == 0 {
+                Some("Start typing…  (# heading, - [ ] task, **bold**)")
+            } else if block.text.is_empty() {
+                match block.kind {
+                    BlockKind::Heading(1) => Some("Heading 1"),
+                    BlockKind::Heading(2) => Some("Heading 2"),
+                    BlockKind::Heading(3) => Some("Heading 3"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let is_placeholder = placeholder_text.is_some();
+            let (display_text, runs) = if let Some(text) = placeholder_text {
+                let placeholder = SharedString::from(text);
                 let run = TextRun {
                     len: placeholder.len(),
-                    font: base_font.clone(),
+                    font: Font {
+                        weight: base_weight,
+                        ..base_font.clone()
+                    },
                     color: as_hsla(theme.text_placeholder),
                     background_color: None,
                     underline: None,

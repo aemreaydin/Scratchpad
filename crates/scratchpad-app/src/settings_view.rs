@@ -5,9 +5,19 @@ use gpui::{
     MouseButton, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Window, accesskit, actions,
     div, prelude::*, px,
 };
-use scratchpad_platform::StartupRegistrar;
+#[cfg(target_os = "macos")]
+use scratchpad_platform::IntegrationCheckState;
+use scratchpad_platform::{StartupRegistrar, SystemIntegrationReport, SystemSettingsPane};
 use scratchpad_storage::{AppSettings, ThemeId, WindowCorner};
 use std::sync::Arc;
+
+pub trait SystemIntegrationController: Send + Sync {
+    fn query_report(&self, launch_at_login: bool) -> SystemIntegrationReport;
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn trigger_action(&self, item_id: &str) -> Result<Option<String>, String>;
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn open_settings_pane(&self, pane: SystemSettingsPane);
+}
 
 const WINDOW_CORNER_OPTIONS: [WindowCorner; 5] = [
     WindowCorner::BottomLeft,
@@ -42,6 +52,11 @@ actions!(
 );
 
 pub fn bind_settings_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    let close_key = "cmd-w";
+    #[cfg(not(target_os = "macos"))]
+    let close_key = "ctrl-w";
+
     cx.bind_keys([
         KeyBinding::new("up", NavUp, Some("Settings")),
         KeyBinding::new("down", NavDown, Some("Settings")),
@@ -52,7 +67,7 @@ pub fn bind_settings_keys(cx: &mut App) {
         KeyBinding::new("enter", ActivateControl, Some("Settings")),
         KeyBinding::new("space", ActivateSpace, Some("Settings")),
         KeyBinding::new("escape", CloseSettings, Some("Settings")),
-        KeyBinding::new("ctrl-w", CloseSettings, Some("Settings")),
+        KeyBinding::new(close_key, CloseSettings, Some("Settings")),
         KeyBinding::new("tab", FocusNext, Some("Settings")),
         KeyBinding::new("shift-tab", FocusPrev, Some("Settings")),
     ]);
@@ -61,12 +76,24 @@ pub fn bind_settings_keys(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     General,
+    #[cfg(target_os = "macos")]
+    Permissions,
     Typography,
     Appearance,
     ShortcutsPrivacy,
 }
 
 impl SettingsSection {
+    #[cfg(target_os = "macos")]
+    pub const ALL: [Self; 5] = [
+        Self::General,
+        Self::Permissions,
+        Self::Typography,
+        Self::Appearance,
+        Self::ShortcutsPrivacy,
+    ];
+
+    #[cfg(not(target_os = "macos"))]
     pub const ALL: [Self; 4] = [
         Self::General,
         Self::Typography,
@@ -77,6 +104,8 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            #[cfg(target_os = "macos")]
+            Self::Permissions => "Permissions",
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
             Self::ShortcutsPrivacy => "Keybinds",
@@ -122,6 +151,17 @@ const CONTENT_WIDTH_OPTIONS: [(f32, &str); 6] = [
     (680.0, "Wide (680 px)"),
 ];
 
+#[cfg(target_os = "macos")]
+const FALLBACK_FONTS: [&str; 6] = [
+    ".SystemUIFont",
+    "Helvetica Neue",
+    "Avenir Next",
+    "Georgia",
+    "Menlo",
+    "SF Mono",
+];
+
+#[cfg(not(target_os = "macos"))]
 const FALLBACK_FONTS: [&str; 6] = [
     "Segoe UI Variable Text",
     "Segoe UI",
@@ -130,6 +170,19 @@ const FALLBACK_FONTS: [&str; 6] = [
     "Cascadia Mono",
     "Consolas",
 ];
+
+#[cfg(target_os = "macos")]
+const PREVIEW_MONO_FONT: &str = "Menlo";
+#[cfg(not(target_os = "macos"))]
+const PREVIEW_MONO_FONT: &str = "Cascadia Mono";
+
+fn display_font_name(raw: &str) -> &str {
+    if raw == ".SystemUIFont" {
+        "System UI"
+    } else {
+        raw
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusZone {
@@ -156,6 +209,10 @@ pub struct SettingsView {
     pub startup_error: Option<String>,
     pub hotkey_error: Option<String>,
     pub hotkey_label: String,
+    pub integration_report: SystemIntegrationReport,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub integration_feedback: Option<(String, bool)>,
+    pub integration_controller: Arc<dyn SystemIntegrationController>,
     pub startup_registrar: Arc<dyn StartupRegistrar>,
     pub on_apply: ApplySettingsFn,
     pub on_close: CloseSettingsFn,
@@ -165,10 +222,12 @@ impl SettingsView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         initial_settings: AppSettings,
+        initial_section: SettingsSection,
         os_high_contrast: bool,
         hotkey_label: String,
         hotkey_error: Option<String>,
         startup_registrar: Arc<dyn StartupRegistrar>,
+        integration_controller: Arc<dyn SystemIntegrationController>,
         on_apply: ApplySettingsFn,
         on_close: CloseSettingsFn,
         cx: &mut Context<Self>,
@@ -183,12 +242,13 @@ impl SettingsView {
         }
 
         let font_families = enumerate_fonts(cx);
+        let integration_report = integration_controller.query_report(settings.launch_at_login);
 
         Self {
             focus_handle: cx.focus_handle(),
             dropdown_scroll: ScrollHandle::new(),
             content_scroll: ScrollHandle::new(),
-            section: SettingsSection::Typography,
+            section: initial_section,
             focus_zone: FocusZone::Rail,
             settings,
             os_high_contrast,
@@ -200,10 +260,114 @@ impl SettingsView {
             startup_error,
             hotkey_error,
             hotkey_label,
+            integration_report,
+            integration_feedback: None,
+            integration_controller,
             startup_registrar,
             on_apply,
             on_close,
         }
+    }
+
+    pub fn select_section(
+        &mut self,
+        next: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_section(next, window, cx);
+        self.refresh_integration_status(cx);
+    }
+
+    pub fn refresh_integration_status(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
+        if let Ok(exe) = std::env::current_exe()
+            && let Ok(enabled) = self.startup_registrar.is_enabled(&exe)
+            && enabled != self.settings.launch_at_login
+        {
+            self.settings.launch_at_login = enabled;
+            changed = true;
+        }
+        let next = self
+            .integration_controller
+            .query_report(self.settings.launch_at_login);
+        if next != self.integration_report {
+            changed = true;
+        }
+        if next.hotkey_registered {
+            self.hotkey_error = None;
+        }
+        self.integration_report = next;
+        if changed {
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_integration_action(&mut self, item_id: &'static str, cx: &mut Context<Self>) {
+        if item_id == "login_item" {
+            match std::env::current_exe() {
+                Ok(exe) => match self.startup_registrar.set_enabled(true, &exe) {
+                    Ok(()) => {
+                        let enabled = self.startup_registrar.is_enabled(&exe).unwrap_or(false);
+                        self.settings.launch_at_login = enabled;
+                        self.startup_error = None;
+                        self.integration_report = self.integration_controller.query_report(enabled);
+                        self.emit_change(cx);
+                        if enabled {
+                            self.integration_feedback = Some((
+                                "Launch at login enabled via macOS Login Items.".to_owned(),
+                                false,
+                            ));
+                        } else {
+                            self.integration_feedback = Some((
+                                "macOS needs approval in Login Items — opened System Settings."
+                                    .to_owned(),
+                                false,
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format!("Couldn't enable Launch at login: {err}");
+                        self.startup_error = Some(msg.clone());
+                        self.integration_feedback = Some((msg, true));
+                    }
+                },
+                Err(err) => {
+                    let msg = format!("Couldn't locate Scratchpad executable: {err}");
+                    self.startup_error = Some(msg.clone());
+                    self.integration_feedback = Some((msg, true));
+                }
+            }
+            cx.notify();
+            return;
+        }
+        match self.integration_controller.trigger_action(item_id) {
+            Ok(msg) => {
+                self.integration_feedback = msg.map(|m| (m, false));
+            }
+            Err(err) => {
+                self.integration_feedback = Some((err, true));
+            }
+        }
+        self.integration_report = self
+            .integration_controller
+            .query_report(self.settings.launch_at_login);
+        if self.integration_report.hotkey_registered {
+            self.hotkey_error = None;
+        }
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_integration_pane(&mut self, pane: SystemSettingsPane, cx: &mut Context<Self>) {
+        self.integration_controller.open_settings_pane(pane);
+        self.integration_feedback = Some((
+            "Opened macOS System Settings — status refreshes automatically when you return."
+                .to_owned(),
+            false,
+        ));
+        cx.notify();
     }
 
     pub fn effective_theme(&self) -> Theme {
@@ -261,6 +425,8 @@ impl SettingsView {
     fn control_count(&self) -> usize {
         match self.section {
             SettingsSection::General => 1 + WINDOW_CORNER_OPTIONS.len(),
+            #[cfg(target_os = "macos")]
+            SettingsSection::Permissions => self.integration_report.items.len(),
             SettingsSection::Typography => 4,
             SettingsSection::Appearance => Self::appearance_themes().len(),
             SettingsSection::ShortcutsPrivacy => 0,
@@ -293,8 +459,10 @@ impl SettingsView {
         match std::env::current_exe() {
             Ok(exe) => match self.startup_registrar.set_enabled(desired, &exe) {
                 Ok(()) => {
-                    self.settings.launch_at_login = desired;
+                    let actual = self.startup_registrar.is_enabled(&exe).unwrap_or(desired);
+                    self.settings.launch_at_login = actual;
                     self.startup_error = None;
+                    self.integration_report = self.integration_controller.query_report(actual);
                     self.emit_change(cx);
                 }
                 Err(err) => {
@@ -407,6 +575,21 @@ impl SettingsView {
                     WINDOW_CORNER_OPTIONS.get(self.focused_control.saturating_sub(1))
                 {
                     self.select_window_corner(corner, cx);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            SettingsSection::Permissions => {
+                if let Some(item) = self
+                    .integration_report
+                    .items
+                    .get(self.focused_control)
+                    .cloned()
+                {
+                    if item.primary_action_label.is_some() {
+                        self.run_integration_action(item.id, cx);
+                    } else if let Some(pane) = item.settings_pane {
+                        self.open_integration_pane(pane, cx);
+                    }
                 }
             }
             SettingsSection::Typography => match self.focused_control {
@@ -772,7 +955,11 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let items: Vec<String> = match dd {
-            OpenDropdown::FontFamily => self.font_families.clone(),
+            OpenDropdown::FontFamily => self
+                .font_families
+                .iter()
+                .map(|f| display_font_name(f).to_owned())
+                .collect(),
             OpenDropdown::FontSize => FONT_SIZE_OPTIONS
                 .iter()
                 .map(|s| format!("{} px", s.round() as i32))
@@ -1029,7 +1216,13 @@ fn enumerate_fonts(cx: &App) -> Vec<String> {
             list.push(fallback.to_owned());
         }
     }
-    list.sort_by_key(|a| a.to_lowercase());
+    list.sort_by_key(|a| {
+        if a == ".SystemUIFont" {
+            "\0".to_owned()
+        } else {
+            display_font_name(a).to_lowercase()
+        }
+    });
     list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     list
 }
@@ -1122,7 +1315,38 @@ impl Render for SettingsView {
                             } else {
                                 theme.text_muted
                             })
-                            .child(div().min_w_0().truncate().child(sec.label()))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(div().min_w_0().flex_1().truncate().child(sec.label()))
+                                    .when(
+                                        {
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                sec == SettingsSection::Permissions
+                                                    && self.integration_report.has_attention_items()
+                                            }
+                                            #[cfg(not(target_os = "macos"))]
+                                            {
+                                                false
+                                            }
+                                        },
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_none()
+                                                    .size(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(theme.error_text),
+                                            )
+                                        },
+                                    ),
+                            )
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 ent.update(cx, |view, cx| {
                                     view.focus_zone = FocusZone::Rail;
@@ -1428,6 +1652,265 @@ impl Render for SettingsView {
                             ),
                     )
             }
+            #[cfg(target_os = "macos")]
+            SettingsSection::Permissions => {
+                let report = self.integration_report.clone();
+                let feedback = self.integration_feedback.clone();
+                let cards: Vec<_> = report
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let focused =
+                            win_focused && focus_zone == FocusZone::Content && focused_ctrl == idx;
+                        let (badge_bg, badge_fg, badge_border) = match item.state {
+                            IntegrationCheckState::Ready => {
+                                (theme.bg, theme.accent, theme.accent)
+                            }
+                            IntegrationCheckState::Optional => {
+                                (theme.bg, theme.text_muted, theme.border_control)
+                            }
+                            IntegrationCheckState::NeedsAttention => {
+                                (theme.bg, theme.error_text, theme.error_text)
+                            }
+                        };
+                        let item_id = item.id;
+                        let primary_label = item.primary_action_label;
+                        let pane = item.settings_pane;
+                        let ent_act = cx.entity().clone();
+                        let ent_act_a11y = ent_act.clone();
+                        let ent_pane = cx.entity().clone();
+                        let ent_pane_a11y = ent_pane.clone();
+
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(2.0))
+                            .rounded_lg()
+                            .border(px(2.0))
+                            .border_color(if focused {
+                                as_hsla(theme.border_focused)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(14.0))
+                                    .rounded_md()
+                                    .bg(theme.surface_elevated)
+                                    .border(border_w)
+                                    .border_color(if item.state == IntegrationCheckState::NeedsAttention {
+                                        theme.error_text
+                                    } else {
+                                        theme.border_idle
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text_primary)
+                                                    .child(item.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(badge_bg)
+                                                    .border_1()
+                                                    .border_color(badge_border)
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(badge_fg)
+                                                    .child(item.badge.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child(item.detail.clone()),
+                                    )
+                                    .when(primary_label.is_some() || pane.is_some(), |this| {
+                                        this.child(
+                                            div()
+                                                .pt(px(2.0))
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .when_some(primary_label, |row, label| {
+                                                    row.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "perm-action-{item_id}"
+                                                            )))
+                                                            .role(accesskit::Role::Button)
+                                                            .aria_label(format!("{label} for {}", item.title))
+                                                            .px_3()
+                                                            .py(px(5.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .bg(theme.accent)
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.accent_text)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    ent_act.update(cx, |v, cx| {
+                                                                        v.focus_zone = FocusZone::Content;
+                                                                        v.focused_control = idx;
+                                                                        v.run_integration_action(item_id, cx);
+                                                                    });
+                                                                },
+                                                            )
+                                                            .on_a11y_action(
+                                                                accesskit::Action::Click,
+                                                                move |_, _, cx| {
+                                                                    ent_act_a11y.update(cx, |v, cx| {
+                                                                        v.focus_zone = FocusZone::Content;
+                                                                        v.focused_control = idx;
+                                                                        v.run_integration_action(item_id, cx);
+                                                                    });
+                                                                },
+                                                            )
+                                                            .child(label),
+                                                    )
+                                                })
+                                                .when_some(pane, |row, target_pane| {
+                                                    let btn_label = match target_pane {
+                                                        SystemSettingsPane::Accessibility => {
+                                                            "Open Privacy & Security…"
+                                                        }
+                                                        SystemSettingsPane::LoginItems => {
+                                                            "Open Login Items…"
+                                                        }
+                                                        SystemSettingsPane::KeyboardShortcuts => {
+                                                            "Open Keyboard Shortcuts…"
+                                                        }
+                                                    };
+                                                    row.child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "perm-pane-{item_id}"
+                                                            )))
+                                                            .role(accesskit::Role::Button)
+                                                            .aria_label(btn_label)
+                                                            .px_3()
+                                                            .py(px(5.0))
+                                                            .rounded(px(6.0))
+                                                            .cursor_pointer()
+                                                            .bg(theme.bg)
+                                                            .border_1()
+                                                            .border_color(theme.border_control)
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.text_primary)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, _, cx| {
+                                                                    ent_pane.update(cx, |v, cx| {
+                                                                        v.focus_zone = FocusZone::Content;
+                                                                        v.focused_control = idx;
+                                                                        v.open_integration_pane(
+                                                                            target_pane,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                },
+                                                            )
+                                                            .on_a11y_action(
+                                                                accesskit::Action::Click,
+                                                                move |_, _, cx| {
+                                                                    ent_pane_a11y.update(
+                                                                        cx,
+                                                                        |v, cx| {
+                                                                            v.focus_zone =
+                                                                                FocusZone::Content;
+                                                                            v.focused_control = idx;
+                                                                            v.open_integration_pane(
+                                                                                target_pane,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                },
+                                                            )
+                                                            .child(btn_label),
+                                                    )
+                                                }),
+                                        )
+                                    }),
+                            )
+                    })
+                    .collect();
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SECTION_GAP))
+                    .pb_6()
+                    .child(section_header("Permissions & macOS", &theme))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Scratchpad runs silently in your menu bar with no Dock icon. Permissions refresh automatically when you return from System Settings."),
+                    )
+                    .when_some(feedback, |this, (msg, is_err)| {
+                        this.child(
+                            div()
+                                .id("perm-feedback-banner")
+                                .role(accesskit::Role::Status)
+                                .w_full()
+                                .min_w_0()
+                                .p_3()
+                                .rounded_md()
+                                .bg(theme.surface_elevated)
+                                .border(border_w)
+                                .border_color(if is_err {
+                                    theme.error_text
+                                } else {
+                                    theme.accent
+                                })
+                                .text_size(px(12.0))
+                                .text_color(if is_err {
+                                    theme.error_text
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .children(cards),
+                    )
+            }
             SettingsSection::Typography => {
                 let s = self.settings.clone();
                 let preview_font = Font {
@@ -1437,7 +1920,7 @@ impl Render for SettingsView {
                     ..Default::default()
                 };
                 let mono_font = Font {
-                    family: SharedString::from("Cascadia Mono"),
+                    family: SharedString::from(PREVIEW_MONO_FONT),
                     weight: FontWeight(s.font_weight as f32),
                     style: FontStyle::Normal,
                     ..Default::default()
@@ -1447,7 +1930,7 @@ impl Render for SettingsView {
                 let ff_row = self.render_dropdown_field(
                     "ctrl-font-family",
                     "Font",
-                    &s.font_family,
+                    display_font_name(&s.font_family),
                     OpenDropdown::FontFamily,
                     0,
                     false,
@@ -1837,7 +2320,12 @@ impl Render for SettingsView {
                                 .text_size(px(12.0))
                                 .text_color(theme.text_primary)
                                 .child(format!(
-                                    "Windows High Contrast is on. Your saved theme ({}) resumes when turned off.",
+                                    "{} is on. Your saved theme ({}) resumes when turned off.",
+                                    if cfg!(target_os = "macos") {
+                                        "macOS Increase Contrast"
+                                    } else {
+                                        "Windows High Contrast"
+                                    },
                                     theme_catalog::label_for(&stored_theme)
                                 )),
                         )
@@ -1893,26 +2381,98 @@ impl Render for SettingsView {
                         .flex_col()
                         .gap_2()
                         .child(shortcut_row("Show or hide", &self.hotkey_label, &theme))
-                        .child(shortcut_row("Settings", "Ctrl+,", &theme))
-                        .child(shortcut_row("Always on top", "Ctrl+Shift+P", &theme))
-                        .child(shortcut_row("New tab", "Ctrl+T", &theme))
-                        .child(shortcut_row("Close tab", "Ctrl+Shift+W", &theme))
+                        .child(shortcut_row(
+                            "Settings",
+                            if cfg!(target_os = "macos") {
+                                "⌘,"
+                            } else {
+                                "Ctrl+,"
+                            },
+                            &theme,
+                        ))
+                        .child(shortcut_row(
+                            "Always on top",
+                            if cfg!(target_os = "macos") {
+                                "⌘⇧P"
+                            } else {
+                                "Ctrl+Shift+P"
+                            },
+                            &theme,
+                        ))
+                        .child(shortcut_row(
+                            "New tab",
+                            if cfg!(target_os = "macos") {
+                                "⌘T"
+                            } else {
+                                "Ctrl+T"
+                            },
+                            &theme,
+                        ))
+                        .child(shortcut_row(
+                            "Close tab",
+                            if cfg!(target_os = "macos") {
+                                "⌘⇧W"
+                            } else {
+                                "Ctrl+Shift+W"
+                            },
+                            &theme,
+                        ))
                         .child(shortcut_row("Rename tab", "F2", &theme))
                         .child(shortcut_row(
                             "Switch tabs",
-                            "Ctrl/Alt+1–9, Ctrl+Tab",
+                            if cfg!(target_os = "macos") {
+                                "⌘1–9, ⌃Tab, ⌘⇧[ / ]"
+                            } else {
+                                "Ctrl/Alt+1–9, Ctrl+Tab"
+                            },
                             &theme,
                         ))
-                        .child(shortcut_row("Find", "Ctrl+F", &theme))
-                        .child(shortcut_row("Add link", "Ctrl+K", &theme))
-                        .child(shortcut_row("Inline code", "Ctrl+E / Ctrl+`", &theme))
+                        .child(shortcut_row(
+                            "Find",
+                            if cfg!(target_os = "macos") {
+                                "⌘F"
+                            } else {
+                                "Ctrl+F"
+                            },
+                            &theme,
+                        ))
+                        .child(shortcut_row(
+                            "Add link",
+                            if cfg!(target_os = "macos") {
+                                "⌘K"
+                            } else {
+                                "Ctrl+K"
+                            },
+                            &theme,
+                        ))
+                        .child(shortcut_row(
+                            "Inline code",
+                            if cfg!(target_os = "macos") {
+                                "⌘E / ⌘`"
+                            } else {
+                                "Ctrl+E / Ctrl+`"
+                            },
+                            &theme,
+                        ))
                         .child(shortcut_row(
                             "Code block",
-                            "Ctrl+Shift+E, ``` + Enter",
+                            if cfg!(target_os = "macos") {
+                                "⌘⇧E, ``` + Return"
+                            } else {
+                                "Ctrl+Shift+E, ``` + Enter"
+                            },
                             &theme,
                         ))
                         .child(shortcut_row("Hide", "Esc", &theme))
-                        .child(shortcut_row("Quit", "Ctrl+Shift+Q", &theme)),
+                        .child(shortcut_row(
+                            "Quit",
+                            if cfg!(target_os = "macos") {
+                                "⌘Q"
+                            } else {
+                                "Ctrl+Shift+Q"
+                            },
+                            &theme,
+                        )),
                 ),
         };
 
@@ -1926,8 +2486,9 @@ impl Render for SettingsView {
             .flex()
             .flex_row()
             .bg(theme.bg)
-            .border(border_w)
-            .border_color(theme.border_idle)
+            .when(!cfg!(target_os = "macos") || is_hc, |el| {
+                el.border(border_w).border_color(theme.border_idle)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {

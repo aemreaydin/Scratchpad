@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use scratchpad_platform::windows_adapter::{
+use scratchpad_platform::windows::{
     HotkeyService, SingleInstanceGuard, SingleInstanceOutcome, Win32WindowController,
     init_process_windows,
 };
@@ -111,7 +111,7 @@ fn default_ctrl_alt_space_registers_and_delivers_toggle_event() {
     unsafe {
         PostMessageW(
             Some(msg_hwnd),
-            scratchpad_platform::windows_adapter::WM_APP_QUIT,
+            scratchpad_platform::windows::WM_APP_QUIT,
             WPARAM(0),
             LPARAM(0),
         )
@@ -129,7 +129,7 @@ fn default_ctrl_alt_space_registers_and_delivers_toggle_event() {
 
 #[test]
 fn request_named_instance_quit_succeeds_when_not_running() {
-    use scratchpad_platform::windows_adapter::request_named_instance_quit;
+    use scratchpad_platform::windows::request_named_instance_quit;
     use std::time::Duration;
 
     assert!(request_named_instance_quit(
@@ -432,7 +432,7 @@ fn tray_lifecycle_taskbar_created_10x_dpi_and_end_session_cleanup() {
 
 #[test]
 fn startup_command_quoting_and_sandboxed_registry_roundtrip() {
-    use scratchpad_platform::windows_adapter::WindowsStartupRegistrar;
+    use scratchpad_platform::windows::WindowsStartupRegistrar;
     use scratchpad_platform::{
         StartupRegistrar, format_startup_command, startup_command_matches_exe,
     };
@@ -670,7 +670,7 @@ fn large_monitor_resize_is_not_artificially_capped_at_1600x1200() {
 
 #[test]
 fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit() {
-    use scratchpad_platform::windows_adapter::install_popup_resize_subclass;
+    use scratchpad_platform::windows::install_popup_resize_subclass;
     use scratchpad_platform::{MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;

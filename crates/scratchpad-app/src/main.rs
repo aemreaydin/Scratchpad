@@ -8,25 +8,29 @@ mod theme_catalog;
 mod theme_color;
 mod view;
 
-use crate::settings_view::{SettingsView, bind_settings_keys};
+use crate::settings_view::{
+    SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
+};
 use crate::theme::Theme;
 use crate::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use gpui::{
-    App, AppContext, Bounds, GraphicalEnvironment, QuitMode, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, WindowingRequest, px, size,
+    App, AppContext, Bounds, QuitMode, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    WindowingRequest, px, size,
 };
 use gpui_platform::application;
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use scratchpad_platform::windows_adapter::{
-    HotkeyService, SingleInstanceGuard, SingleInstanceOutcome, Win32WindowController,
-    WindowsStartupRegistrar, init_process_windows, install_popup_resize_subclass, process_cpu_ms,
-    process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
-    request_running_instance_quit, write_cli_stdout,
+use scratchpad_platform::current::{
+    HotkeyService, PlatformStartupRegistrar, PlatformWindowController, SingleInstanceGuard,
+    SingleInstanceOutcome, init_process, install_popup_resize_hook, open_system_settings,
+    process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+    query_system_integration, request_accessibility_permission, request_running_instance_quit,
+    write_cli_stdout,
 };
 use scratchpad_platform::{
     HotkeyEvent, HotkeySpec, LogicalSize, MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL,
-    ResizeCommitEvent, StartupRegistrar, VisibilityState, WindowAnchor, WindowController,
+    ResizeCommitEvent, StartupRegistrar, SystemIntegrationReport, SystemSettingsPane,
+    VisibilityState, WindowAnchor, WindowController,
 };
 use scratchpad_storage::{
     SavedWindowPos, StorageBackend, WindowCorner, WorkspaceStorage, default_storage_dir,
@@ -129,13 +133,132 @@ fn install_privacy_panic_hook() {
     }));
 }
 
-async fn ensure_windowed(cx: &mut gpui::AsyncApp) {
-    if cx.update(|cx| cx.graphical_environment()).is_none() {
-        let _ = cx
-            .update(|cx| {
-                cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+struct LiveIntegrationController {
+    hotkey_service: Arc<Mutex<Option<Arc<HotkeyService>>>>,
+    hotkey_label: String,
+    hotkey_error: Arc<Mutex<Option<String>>>,
+}
+
+impl SystemIntegrationController for LiveIntegrationController {
+    fn query_report(&self, launch_at_login: bool) -> SystemIntegrationReport {
+        let guard = self.hotkey_service.lock();
+        #[cfg(target_os = "macos")]
+        let (status_active, status_visible, hk_ok) = guard
+            .as_ref()
+            .map(|svc| {
+                let (a, v) = svc.status_bar_state();
+                (a, v, svc.is_hotkey_registered())
             })
-            .await;
+            .unwrap_or((false, false, false));
+        #[cfg(not(target_os = "macos"))]
+        let (status_active, status_visible, hk_ok) = (
+            guard.is_some(),
+            true,
+            guard.is_some() && self.hotkey_error.lock().is_none(),
+        );
+        query_system_integration(
+            status_active,
+            status_visible,
+            hk_ok,
+            &self.hotkey_label,
+            launch_at_login,
+        )
+    }
+
+    fn trigger_action(&self, item_id: &str) -> Result<Option<String>, String> {
+        match item_id {
+            "accessibility" => {
+                if request_accessibility_permission() {
+                    Ok(Some("Accessibility permission is granted.".to_owned()))
+                } else {
+                    let _ = open_system_settings(SystemSettingsPane::Accessibility);
+                    Ok(Some(
+                        "Opened Privacy & Security → Accessibility. Toggle Scratchpad on (if it's already listed from an older build, remove it with − and re-add it)."
+                            .to_owned(),
+                    ))
+                }
+            }
+            "global_hotkey" => {
+                #[cfg(target_os = "macos")]
+                {
+                    let svc = self.hotkey_service.lock().clone();
+                    if let Some(svc) = svc {
+                        match svc.retry_register_hotkey() {
+                            Ok(()) => {
+                                *self.hotkey_error.lock() = None;
+                                return Ok(Some(format!(
+                                    "Registered {} successfully.",
+                                    self.hotkey_label
+                                )));
+                            }
+                            Err(err) => {
+                                let msg = format!("Couldn't register {}: {err}", self.hotkey_label);
+                                *self.hotkey_error.lock() = Some(msg.clone());
+                                return Err(msg);
+                            }
+                        }
+                    }
+                    Err("Hotkey service is not initialized.".to_owned())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(None)
+                }
+            }
+            "status_bar" => {
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(svc) = self.hotkey_service.lock().clone() {
+                        svc.ensure_status_bar_item();
+                        return Ok(Some("Menu bar icon restored.".to_owned()));
+                    }
+                    Err("Status bar service is not initialized.".to_owned())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn open_settings_pane(&self, pane: SystemSettingsPane) {
+        let _ = open_system_settings(pane);
+    }
+}
+
+async fn ensure_windowed(cx: &mut gpui::AsyncApp) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        if cx.update(|cx| cx.graphical_environment()).is_none() {
+            let _ = cx
+                .update(|cx| {
+                    cx.request_windowing(WindowingRequest::Windowed(
+                        gpui::GraphicalEnvironment::detect(),
+                    ))
+                })
+                .await;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Keep macOS ActivationPolicy::Accessory (menu bar only, no Dock icon).
+        let _ = cx;
+    }
+}
+
+fn extract_raw_window_handle(window: &gpui::Window) -> isize {
+    let Ok(wh) = HasWindowHandle::window_handle(window) else {
+        return 0;
+    };
+    match wh.as_raw() {
+        RawWindowHandle::Win32(h) => h.hwnd.get(),
+        #[cfg(target_os = "macos")]
+        RawWindowHandle::AppKit(h) => {
+            scratchpad_platform::current::ns_window_from_ns_view(h.ns_view.as_ptr())
+        }
+        _ => 0,
     }
 }
 
@@ -159,6 +282,14 @@ async fn open_popup_window(
         )
     });
     let shared_for_view = shared.clone();
+    // On macOS, create the NSPanel hidden first so `configure_popup_chrome` (which adjusts
+    // `styleMask` and hides traffic lights) and `position_popup` run before the window appears,
+    // avoiding center-flash and spurious `windowDidResignKey:` auto-hide on initial open.
+    let open_visible = if cfg!(target_os = "macos") {
+        false
+    } else {
+        show_initially
+    };
     let handle = cx
         .open_window(
             WindowOptions {
@@ -168,11 +299,17 @@ async fn open_popup_window(
                     px(MIN_POPUP_HEIGHT_LOGICAL),
                 )),
                 titlebar: None,
-                kind: WindowKind::PopUp,
+                kind: if cfg!(target_os = "macos") {
+                    // Use a real NSWindow on macOS (not NonactivatingPanel NSPanel) so clicking a
+                    // pinned/unfocused window reliably activates the app and becomes the key window.
+                    WindowKind::Normal
+                } else {
+                    WindowKind::PopUp
+                },
                 is_resizable: true,
                 is_minimizable: false,
-                focus: show_initially,
-                show: show_initially,
+                focus: open_visible,
+                show: open_visible,
                 ..Default::default()
             },
             move |window, cx| {
@@ -180,7 +317,7 @@ async fn open_popup_window(
                     ScratchpadView::new(shared_for_view, theme, high_contrast, hotkey_error, cx)
                 });
                 let focus_handle = view.read(cx).focus_handle.clone();
-                if show_initially {
+                if open_visible {
                     window.focus(&focus_handle, cx);
                 }
                 view
@@ -188,19 +325,53 @@ async fn open_popup_window(
         )
         .await?;
 
-    let (hwnd, pinned) = handle.update(cx, |view, window, cx| {
-        let wh = HasWindowHandle::window_handle(window).expect("win32 window handle");
-        let hwnd = match wh.as_raw() {
-            RawWindowHandle::Win32(h) => h.hwnd.get(),
-            _ => 0,
-        };
+    let (hwnd, pinned) = handle.update(cx, |view, window, _cx| {
+        let hwnd = extract_raw_window_handle(window);
         if hwnd != 0 {
             shared.raw_hwnd.store(hwnd, Ordering::Release);
         }
-        // Auto-hide when losing focus while unpinned (skip while Settings is open, dragging, or resizing).
+        (hwnd, view.pinned)
+    })?;
+
+    // Run platform chrome, resize hooks, positioning, and initial show BEFORE arming the
+    // blur-to-hide observer so synchronous styleMask/position/activation transitions never
+    // immediately dismiss the freshly opened window.
+    if hwnd != 0 {
+        let win_in_size_move = Arc::new(AtomicBool::new(false));
+        *shared.in_size_move.lock() = win_in_size_move.clone();
+        install_popup_resize_hook(hwnd, resize_tx, win_in_size_move);
+        shared.controller.configure_popup_chrome(hwnd, false);
+        let corner = shared.settings.lock().window_corner.normalized();
+        let manual_pos = *shared.manual_window_pos.lock();
+        let live_size = *shared.window_size.lock();
+        position_popup(
+            shared.controller.as_ref(),
+            hwnd,
+            live_size,
+            corner,
+            manual_pos,
+        );
+        shared.controller.set_always_on_top(hwnd, pinned);
+        if show_initially {
+            *shared.suppress_blur_until.lock() = Some(Instant::now() + Duration::from_millis(600));
+            shared.controller.show_and_focus(hwnd);
+        }
+    }
+
+    let _ = handle.update(cx, |view, window, cx| {
+        if show_initially {
+            window.focus(&view.focus_handle, cx);
+        }
+        // Auto-hide when losing focus while unpinned (skip while Settings is open, dragging,
+        // resizing, or during the brief launch/summon activation handoff window).
         let shared_blur = shared.clone();
         cx.observe_window_activation(window, move |view, window, cx| {
+            let in_grace = shared_blur
+                .suppress_blur_until
+                .lock()
+                .is_some_and(|until| Instant::now() < until);
             if !window.is_window_active()
+                && !in_grace
                 && !view.pinned
                 && !shared_blur.settings_open.load(Ordering::Acquire)
                 && !shared_blur.is_dragging.load(Ordering::Acquire)
@@ -226,44 +397,24 @@ async fn open_popup_window(
             }
         })
         .detach();
-        (hwnd, view.pinned)
-    })?;
-
-    // Run Win32 chrome, subclassing, and positioning outside handle.update() so synchronous
-    // WM_SIZE/WM_DPICHANGED callbacks don't hit a re-entrant App/Window borrow error.
-    if hwnd != 0 {
-        let win_in_size_move = Arc::new(AtomicBool::new(false));
-        *shared.in_size_move.lock() = win_in_size_move.clone();
-        install_popup_resize_subclass(hwnd, resize_tx, win_in_size_move);
-        shared.controller.configure_popup_chrome(hwnd, false);
-        let corner = shared.settings.lock().window_corner.normalized();
-        let manual_pos = *shared.manual_window_pos.lock();
-        let live_size = *shared.window_size.lock();
-        position_popup(
-            shared.controller.as_ref(),
-            hwnd,
-            live_size,
-            corner,
-            manual_pos,
-        );
-        shared.controller.set_always_on_top(hwnd, pinned);
-        let _ = handle.update(cx, |_, window, cx| {
-            window.refresh();
-            cx.notify();
-        });
-    }
+        window.refresh();
+        cx.notify();
+    });
 
     Ok(handle)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_or_focus_settings_window(
     cx: &mut gpui::AsyncApp,
     shared: Arc<SharedAppState>,
     popup_slot: Arc<Mutex<Option<WindowHandle<ScratchpadView>>>>,
     settings_slot: Arc<Mutex<Option<WindowHandle<SettingsView>>>>,
     startup_registrar: Arc<dyn StartupRegistrar>,
+    integration_controller: Arc<dyn SystemIntegrationController>,
     hotkey_label: String,
-    hotkey_error: Option<String>,
+    hotkey_error_slot: Arc<Mutex<Option<String>>>,
+    target_section: Option<SettingsSection>,
 ) {
     let a11y = query_accessibility_settings();
 
@@ -272,6 +423,13 @@ async fn open_or_focus_settings_window(
         let alive = handle
             .update(cx, |view, window, cx| {
                 view.os_high_contrast = a11y.high_contrast;
+                view.hotkey_error = hotkey_error_slot.lock().clone();
+                if let Some(sec) = target_section {
+                    view.select_section(sec, window, cx);
+                } else {
+                    view.refresh_integration_status(cx);
+                }
+                cx.activate(true);
                 window.activate_window();
                 window.focus(&view.focus_handle, cx);
                 cx.notify();
@@ -289,6 +447,8 @@ async fn open_or_focus_settings_window(
     ensure_windowed(cx).await;
 
     let initial_settings = shared.settings.lock().clone().sanitized();
+    let initial_section = target_section.unwrap_or(SettingsSection::Typography);
+    let initial_hk_err = hotkey_error_slot.lock().clone();
     let shared_apply = shared.clone();
     let popup_apply = popup_slot.clone();
     let on_apply = Arc::new(
@@ -356,7 +516,7 @@ async fn open_or_focus_settings_window(
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(SETTINGS_MIN_WIDTH), px(SETTINGS_MIN_HEIGHT))),
                 titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("Scratchpad Settings — Typography".into()),
+                    title: Some(initial_section.window_title().into()),
                     ..Default::default()
                 }),
                 kind: WindowKind::Normal,
@@ -370,16 +530,19 @@ async fn open_or_focus_settings_window(
                 let view = cx.new(|cx| {
                     SettingsView::new(
                         initial_settings,
+                        initial_section,
                         a11y.high_contrast,
                         hotkey_label,
-                        hotkey_error,
+                        initial_hk_err,
                         startup_registrar,
+                        integration_controller,
                         on_apply,
                         on_close_for_view,
                         cx,
                     )
                 });
                 let focus_handle = view.read(cx).focus_handle.clone();
+                cx.activate(true);
                 window.focus(&focus_handle, cx);
                 view
             },
@@ -390,20 +553,76 @@ async fn open_or_focus_settings_window(
         return;
     };
 
+    let popup_sync = popup_slot.clone();
+    let hk_err_sync = hotkey_error_slot.clone();
     let _ = handle.update(cx, |_, window, cx| {
         let close_cb = on_close.clone();
         window.on_window_should_close(cx, move |_window, _cx| {
             close_cb();
             true
         });
+        // Auto-refresh macOS permission status when returning from System Settings.
+        let popup_ref = popup_sync.clone();
+        let hk_ref = hk_err_sync.clone();
+        cx.observe_window_activation(window, move |view, window, cx| {
+            if window.is_window_active() {
+                view.refresh_integration_status(cx);
+                if view.integration_report.hotkey_registered {
+                    *hk_ref.lock() = None;
+                    if let Some(ph) = popup_ref.lock().as_ref() {
+                        let _ = ph.update(cx, |pv, _, cx| {
+                            pv.hotkey_error = None;
+                            cx.notify();
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
     });
+
+    // While Settings is open on macOS and waiting for Accessibility or shortcut resolution,
+    // gently refresh live status every 1.5s so side-by-side System Settings toggles reflect immediately.
+    #[cfg(target_os = "macos")]
+    {
+        let poll_handle = handle;
+        let poll_popup = popup_slot.clone();
+        let poll_hk = hotkey_error_slot.clone();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let keep_polling = poll_handle.update(cx, |view, _, cx| {
+                    if view.section == SettingsSection::Permissions {
+                        view.refresh_integration_status(cx);
+                        if view.integration_report.hotkey_registered {
+                            *poll_hk.lock() = None;
+                            if let Some(ph) = poll_popup.lock().as_ref() {
+                                let _ = ph.update(cx, |pv, _, cx| {
+                                    if pv.hotkey_error.is_some() {
+                                        pv.hotkey_error = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+                if keep_polling.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
 
     *settings_slot.lock() = Some(handle);
 }
 
 fn main() {
-    // 1. Per-Monitor V2 DPI + SEM_NOGPFAULTERRORBOX MUST run before GPUI/COM/DirectWrite init.
-    init_process_windows();
+    // 1. OS process init (Per-Monitor V2 DPI on Windows; SIGPIPE ignore on macOS).
+    init_process();
     install_privacy_panic_hook();
     let launch_qpc = qpc_now();
     let cli = parse_cli();
@@ -420,7 +639,7 @@ fn main() {
         return;
     }
 
-    // 2. Single-instance Local\ mutex (skipped in --bench-latency so verification runs alongside any instance).
+    // 2. Single-instance lock (skipped in --bench-latency so verification runs alongside any instance).
     let _single_instance = if cli.bench_latency {
         None
     } else {
@@ -434,7 +653,7 @@ fn main() {
         }
     };
 
-    // 3. Open crash-safe dynamic-tab storage in parallel with GPUI/D3D11/DirectWrite startup.
+    // 3. Open crash-safe dynamic-tab storage in parallel with GPUI graphics startup.
     let storage_dir = cli.data_dir.unwrap_or_else(default_storage_dir);
     let storage_dir_bg = storage_dir.clone();
     let storage_thread = std::thread::Builder::new()
@@ -442,37 +661,50 @@ fn main() {
         .spawn(move || WorkspaceStorage::open(&storage_dir_bg))
         .expect("spawn storage init thread");
 
-    // 4. Start dedicated Win32 hidden host thread (hotkey + Shell_NotifyIconW v4 tray icon).
     let hotkey_spec = HotkeySpec::default();
     let hotkey_label = hotkey_spec.display_label();
-    let (hotkey_service, hotkey_error) = if cli.bench_latency {
-        (None, None)
-    } else {
+    let hotkey_service_slot: Arc<Mutex<Option<Arc<HotkeyService>>>> = Arc::new(Mutex::new(None));
+    let hotkey_error_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    // On Windows, start the dedicated Win32 hidden host thread early; on macOS, AppKit NSStatusBar
+    // and Carbon RegisterEventHotKey initialize on the main thread inside `app.run`.
+    #[cfg(not(target_os = "macos"))]
+    if !cli.bench_latency {
         match HotkeyService::start(hotkey_spec) {
-            Ok(svc) => (Some(Arc::new(svc)), None),
+            Ok(svc) => {
+                *hotkey_service_slot.lock() = Some(Arc::new(svc));
+            }
             Err(err) => {
                 eprintln!("Global hotkey registration warning: {err}");
-                (
-                    None,
-                    Some(format!("Couldn't register {hotkey_label}: {err}")),
-                )
+                *hotkey_error_slot.lock() =
+                    Some(format!("Couldn't register {hotkey_label}: {err}"));
             }
         }
-    };
-    let hotkey_rx = hotkey_service.as_ref().map(|s| s.receiver());
+    }
 
-    let startup_registrar: Arc<dyn StartupRegistrar> = Arc::new(WindowsStartupRegistrar::default());
-    let (open_settings_tx, open_settings_rx) = async_channel::bounded::<()>(4);
+    let startup_registrar: Arc<dyn StartupRegistrar> =
+        Arc::new(PlatformStartupRegistrar::default());
+    let integration_controller: Arc<dyn SystemIntegrationController> =
+        Arc::new(LiveIntegrationController {
+            hotkey_service: hotkey_service_slot.clone(),
+            hotkey_label: hotkey_label.clone(),
+            hotkey_error: hotkey_error_slot.clone(),
+        });
+    let (open_settings_tx, open_settings_rx) = async_channel::bounded::<Option<SettingsSection>>(4);
     let (idle_wake_tx, idle_wake_rx) = async_channel::bounded::<()>(4);
     let (pos_wake_tx, pos_wake_rx) = async_channel::bounded::<()>(1);
     let (resize_tx, resize_rx) = async_channel::bounded::<ResizeCommitEvent>(8);
 
-    let hotkey_for_quit = hotkey_service.clone();
     let startup_a11y = query_accessibility_settings();
     let startup_hc = startup_a11y.high_contrast;
+    #[cfg(target_os = "macos")]
+    let app = application()
+        .with_quit_mode(QuitMode::Explicit)
+        .with_windowing(WindowingRequest::Headless);
+    #[cfg(not(target_os = "macos"))]
     let app = application().with_quit_mode(QuitMode::Explicit);
 
-    // Join storage AFTER application() finishes D3D11/DirectWrite init so disk I/O overlaps graphics init.
+    // Join storage AFTER application() finishes graphics init so disk I/O overlaps startup.
     let storage: Box<dyn StorageBackend> = match storage_thread.join() {
         Ok(Ok(ws)) => Box::new(ws),
         Ok(Err(err)) => {
@@ -489,7 +721,7 @@ fn main() {
 
     let shared = Arc::new(SharedAppState {
         storage: Arc::new(Mutex::new(storage)),
-        controller: Arc::new(Win32WindowController),
+        controller: Arc::new(PlatformWindowController),
         raw_hwnd: AtomicIsize::new(0),
         prev_foreground: AtomicIsize::new(0),
         active_tab_id: Mutex::new(initial_active_id),
@@ -508,14 +740,32 @@ fn main() {
         open_settings_tx,
         idle_wake_tx,
         last_dismiss_instant: Mutex::new(None),
+        suppress_blur_until: Mutex::new(None),
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
     });
     let shared_for_quit = shared.clone();
+    let hk_svc_for_run = hotkey_service_slot.clone();
+    let hk_err_for_run = hotkey_error_slot.clone();
 
     app.run(move |cx: &mut App| {
         bind_scratchpad_keys(cx);
         bind_settings_keys(cx);
+
+        // On macOS, initialize the NSStatusBar icon & Carbon global hotkey on the main thread
+        // now that NSApplication is running.
+        #[cfg(target_os = "macos")]
+        if !cli.bench_latency {
+            let (svc, err) = HotkeyService::start_with_partial_fallback(hotkey_spec);
+            if let Some(e) = err {
+                eprintln!("Global hotkey registration warning: {e}");
+                *hk_err_for_run.lock() = Some(format!("Couldn't register {hotkey_label}: {e}"));
+            }
+            *hk_svc_for_run.lock() = Some(Arc::new(svc));
+        }
+
+        let hotkey_rx = hk_svc_for_run.lock().as_ref().map(|s| s.receiver());
+        let hotkey_for_quit = hk_svc_for_run.clone();
 
         let active_window: Arc<Mutex<Option<WindowHandle<ScratchpadView>>>> =
             Arc::new(Mutex::new(None));
@@ -657,7 +907,7 @@ fn main() {
                 let mut store = quit_shared.storage.lock();
                 let _ = store.save_metadata(&meta);
             }
-            if let Some(svc) = quit_hotkey.as_ref() {
+            if let Some(svc) = quit_hotkey.lock().as_ref() {
                 svc.remove_tray_icon();
             }
             async {}
@@ -679,25 +929,31 @@ fn main() {
         let shared_main = shared.clone();
         let win_slot = active_window.clone();
         let settings_slot = settings_window.clone();
-        let hint_main = hotkey_error.clone();
+        let hk_err_main = hk_err_for_run.clone();
+        #[cfg(target_os = "macos")]
+        let start_hidden = cli.start_hidden || scratchpad_platform::macos::launched_as_login_item();
+        #[cfg(not(target_os = "macos"))]
         let start_hidden = cli.start_hidden;
 
         let shared_set = shared.clone();
         let win_set = active_window.clone();
         let slot_set = settings_window.clone();
         let reg_set = startup_registrar.clone();
+        let int_set = integration_controller.clone();
         let hk_label_set = hotkey_label.clone();
-        let hk_err_set = hotkey_error.clone();
+        let hk_err_set = hk_err_for_run.clone();
         cx.spawn(async move |cx| {
-            while open_settings_rx.recv().await.is_ok() {
+            while let Ok(target_sec) = open_settings_rx.recv().await {
                 open_or_focus_settings_window(
                     cx,
                     shared_set.clone(),
                     win_set.clone(),
                     slot_set.clone(),
                     reg_set.clone(),
+                    int_set.clone(),
                     hk_label_set.clone(),
                     hk_err_set.clone(),
+                    target_sec,
                 )
                 .await;
             }
@@ -705,11 +961,12 @@ fn main() {
         .detach();
 
         cx.spawn(async move |cx| {
+            let initial_hk_err = hk_err_main.lock().clone();
             let handle = match open_popup_window(
                 cx,
                 shared_main.clone(),
                 resize_tx.clone(),
-                hint_main.clone(),
+                initial_hk_err,
                 !start_hidden,
                 Some(startup_hc),
             )
@@ -781,9 +1038,12 @@ fn main() {
                             && set_idle.lock().is_none()
                             && !shared_idle.settings_open.load(Ordering::Acquire)
                         {
-                            let _ = cx
-                                .update(|cx| cx.request_windowing(WindowingRequest::Headless))
-                                .await;
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                let _ = cx
+                                    .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+                                    .await;
+                            }
                             shared_idle.controller.trim_working_set();
                             *shared_idle.last_dismiss_instant.lock() = None;
                         }
@@ -808,8 +1068,29 @@ fn main() {
                                 win_slot.clone(),
                                 settings_slot.clone(),
                                 startup_registrar.clone(),
+                                integration_controller.clone(),
                                 hotkey_label.clone(),
-                                hotkey_error.clone(),
+                                hk_err_main.clone(),
+                                None,
+                            )
+                            .await;
+                            continue;
+                        }
+                        HotkeyEvent::OpenPermissions => {
+                            #[cfg(target_os = "macos")]
+                            let sec = Some(SettingsSection::Permissions);
+                            #[cfg(not(target_os = "macos"))]
+                            let sec = Some(SettingsSection::ShortcutsPrivacy);
+                            open_or_focus_settings_window(
+                                cx,
+                                shared_main.clone(),
+                                win_slot.clone(),
+                                settings_slot.clone(),
+                                startup_registrar.clone(),
+                                integration_controller.clone(),
+                                hotkey_label.clone(),
+                                hk_err_main.clone(),
+                                sec,
                             )
                             .await;
                             continue;
@@ -823,11 +1104,12 @@ fn main() {
                     let has_window = win_slot.lock().is_some();
                     if !has_window {
                         ensure_windowed(cx).await;
+                        let current_hk_err = hk_err_main.lock().clone();
                         if let Ok(new_h) = open_popup_window(
                             cx,
                             shared_main.clone(),
                             resize_tx.clone(),
-                            hint_main.clone(),
+                            current_hk_err,
                             true,
                             None,
                         )
@@ -853,6 +1135,9 @@ fn main() {
                         continue;
                     }
                     let vis = shared_main.controller.visibility_state(hwnd);
+                    #[cfg(target_os = "macos")]
+                    let is_fg = prev_fg == 0 && scratchpad_platform::macos::is_window_key(hwnd);
+                    #[cfg(not(target_os = "macos"))]
                     let is_fg = prev_fg == hwnd;
                     match vis {
                         VisibilityState::VisibleOnCurrentDesktop if is_toggle && is_fg => {
@@ -892,6 +1177,8 @@ fn main() {
                             );
                             let pinned = *shared_main.pinned.lock();
                             shared_main.controller.set_always_on_top(hwnd, pinned);
+                            *shared_main.suppress_blur_until.lock() =
+                                Some(Instant::now() + Duration::from_millis(350));
                             shared_main.controller.show_and_focus(hwnd);
                             if let Some(h) = win_slot.lock().as_ref() {
                                 let s_now = shared_main.settings.lock().clone();
@@ -938,6 +1225,12 @@ async fn run_latency_benchmark(
             .await;
     }
     let first_render_qpc = shared.last_render_qpc.load(Ordering::SeqCst);
+    // Guard against accidentally compiling gpui_platform without a real OS text system (NoopTextSystem).
+    let font_count = cx.update(|cx| cx.text_system().all_font_names().len());
+    assert!(
+        font_count > 0,
+        "GPUI text system reported 0 fonts — ensure gpui_platform `font-kit` feature is enabled on macOS"
+    );
     let cold_ms = qpc_elapsed_ms(launch_qpc, first_render_qpc);
     let hwnd = shared.raw_hwnd.load(Ordering::Acquire);
     let live_size = *shared.window_size.lock();
@@ -985,9 +1278,12 @@ async fn run_latency_benchmark(
     cx.background_executor()
         .timer(Duration::from_millis(50))
         .await;
-    let _ = cx
-        .update(|cx| cx.request_windowing(WindowingRequest::Headless))
-        .await;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cx
+            .update(|cx| cx.request_windowing(WindowingRequest::Headless))
+            .await;
+    }
     shared.controller.trim_working_set();
     cx.background_executor()
         .timer(Duration::from_millis(100))

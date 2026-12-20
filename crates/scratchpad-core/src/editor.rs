@@ -583,9 +583,13 @@ impl SlotDocument {
 
     pub fn backspace(&mut self) -> EditOutcome {
         if !self.selection.is_collapsed() {
+            let full_doc = self.selection_covers_entire_doc();
             self.push_undo();
             self.marked_range = None;
             self.delete_selection_no_undo();
+            if full_doc {
+                self.blocks[0].kind = BlockKind::Paragraph;
+            }
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome {
@@ -679,9 +683,13 @@ impl SlotDocument {
 
     pub fn delete(&mut self) -> EditOutcome {
         if !self.selection.is_collapsed() {
+            let full_doc = self.selection_covers_entire_doc();
             self.push_undo();
             self.marked_range = None;
             self.delete_selection_no_undo();
+            if full_doc {
+                self.blocks[0].kind = BlockKind::Paragraph;
+            }
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome {
@@ -753,11 +761,19 @@ impl SlotDocument {
             return self.backspace();
         }
         let prev = prev_word_boundary(&self.blocks[b].text, off);
+        self.push_undo();
+        self.marked_range = None;
         self.selection = Selection {
             anchor: Position::new(b, prev),
             head: Position::new(b, off),
         };
-        self.backspace()
+        self.delete_selection_no_undo();
+        self.dirty = true;
+        self.sync_active_marks();
+        EditOutcome {
+            mutated: true,
+            trigger_fired: false,
+        }
     }
 
     pub fn delete_word(&mut self) -> EditOutcome {
@@ -770,11 +786,19 @@ impl SlotDocument {
             return self.delete();
         }
         let next = next_word_boundary(&self.blocks[b].text, off);
+        self.push_undo();
+        self.marked_range = None;
         self.selection = Selection {
             anchor: Position::new(b, off),
             head: Position::new(b, next),
         };
-        self.delete()
+        self.delete_selection_no_undo();
+        self.dirty = true;
+        self.sync_active_marks();
+        EditOutcome {
+            mutated: true,
+            trigger_fired: false,
+        }
     }
 
     pub fn toggle_mark(&mut self, mark: InlineMarks) -> bool {
@@ -1454,7 +1478,8 @@ impl SlotDocument {
     }
 
     fn try_block_trigger(&mut self, block_idx: usize) -> bool {
-        if self.blocks[block_idx].kind != BlockKind::Paragraph {
+        let is_heading = matches!(self.blocks[block_idx].kind, BlockKind::Heading(_));
+        if self.blocks[block_idx].kind != BlockKind::Paragraph && !is_heading {
             return false;
         }
         let caret = self.selection.head.offset;
@@ -1463,36 +1488,45 @@ impl SlotDocument {
             return false;
         }
         let prefix = &text[..caret];
-        let matched: Option<(BlockKind, usize)> = match prefix {
-            "# " => Some((BlockKind::Heading(1), 2)),
-            "## " => Some((BlockKind::Heading(2), 3)),
-            "### " => Some((BlockKind::Heading(3), 4)),
-            "- " | "* " => Some((BlockKind::BulletList { indent: 0 }, 2)),
-            "- [ ] " => Some((
-                BlockKind::Checklist {
-                    indent: 0,
-                    checked: false,
-                },
-                6,
-            )),
-            "[] " => Some((
-                BlockKind::Checklist {
-                    indent: 0,
-                    checked: false,
-                },
-                3,
-            )),
-            "- [x] " | "- [X] " => Some((
-                BlockKind::Checklist {
-                    indent: 0,
-                    checked: true,
-                },
-                6,
-            )),
-            "> " => Some((BlockKind::Blockquote, 2)),
-            other => parse_numbered_prefix(other)
-                .filter(|rest| rest.is_empty())
-                .map(|_| (BlockKind::NumberedList { indent: 0 }, other.len())),
+        let matched: Option<(BlockKind, usize)> = if is_heading {
+            match prefix {
+                "# " => Some((BlockKind::Heading(1), 2)),
+                "## " => Some((BlockKind::Heading(2), 3)),
+                "### " => Some((BlockKind::Heading(3), 4)),
+                _ => None,
+            }
+        } else {
+            match prefix {
+                "# " => Some((BlockKind::Heading(1), 2)),
+                "## " => Some((BlockKind::Heading(2), 3)),
+                "### " => Some((BlockKind::Heading(3), 4)),
+                "- " | "* " => Some((BlockKind::BulletList { indent: 0 }, 2)),
+                "- [ ] " => Some((
+                    BlockKind::Checklist {
+                        indent: 0,
+                        checked: false,
+                    },
+                    6,
+                )),
+                "[] " => Some((
+                    BlockKind::Checklist {
+                        indent: 0,
+                        checked: false,
+                    },
+                    3,
+                )),
+                "- [x] " | "- [X] " => Some((
+                    BlockKind::Checklist {
+                        indent: 0,
+                        checked: true,
+                    },
+                    6,
+                )),
+                "> " => Some((BlockKind::Blockquote, 2)),
+                other => parse_numbered_prefix(other)
+                    .filter(|rest| rest.is_empty())
+                    .map(|_| (BlockKind::NumberedList { indent: 0 }, other.len())),
+            }
         };
 
         let Some((new_kind, strip_len)) = matched else {
@@ -1623,6 +1657,15 @@ impl SlotDocument {
     }
 
     // --- Internal helpers ---
+
+    fn selection_covers_entire_doc(&self) -> bool {
+        if self.selection.is_collapsed() {
+            return false;
+        }
+        let (start, end) = self.selection.ordered();
+        let last = self.blocks.len() - 1;
+        start == Position::new(0, 0) && end == Position::new(last, self.blocks[last].text.len())
+    }
 
     fn delete_selection_no_undo(&mut self) {
         if self.selection.is_collapsed() {
