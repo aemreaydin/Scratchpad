@@ -1,3 +1,5 @@
+pub mod sync_os;
+
 use crate::{
     AccessibilitySettings, HotkeyEvent, HotkeySpec, LogicalSize, MIN_POPUP_HEIGHT_LOGICAL,
     MIN_POPUP_WIDTH_LOGICAL, PhysicalRect, PlatformError, ProcessMemorySnapshot, ResizeCommitEvent,

@@ -39,6 +39,19 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Verify zero-network crate boundaries
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked --prefix none --edges normal -p scratchpad-core -p scratchpad-storage -p scratchpad-platform -p scratchpad-crypto -p scratchpad-sync-core
+          $banned = '^(reqwest|hyper|ureq|h2|quinn|noq|iroh|rustls|native-tls|openssl|tungstenite|socket2|tokio) v'
+          $hits = $tree | Where-Object { $_ -match $banned }
+          if ($hits) {
+            Write-Host "FAIL: Banned network crates found in zero-network crates:" -ForegroundColor Red
+            $hits | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+            exit 1
+          }
+          Write-Host "OK: Zero network crates detected in core/storage/platform." -ForegroundColor Green
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
@@ -96,6 +109,14 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Verify zero-network crate boundaries
+        run: |
+          if cargo tree --locked --prefix none --edges normal -p scratchpad-core -p scratchpad-storage -p scratchpad-platform -p scratchpad-crypto -p scratchpad-sync-core | grep -E '^(reqwest|hyper|ureq|h2|quinn|noq|iroh|rustls|native-tls|openssl|tungstenite|socket2|tokio) v'; then
+            echo "FAIL: Banned network crates found in zero-network crates" >&2
+            exit 1
+          fi
+          echo "OK: Zero network crates detected in core/storage/platform."
 
       - name: Run workspace tests
         run: cargo test --workspace --locked

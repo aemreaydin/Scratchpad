@@ -179,3 +179,43 @@ fn macos_diagnostics_and_system_integration_report() {
     assert_eq!(hk_item.state, IntegrationCheckState::NeedsAttention);
     assert_eq!(hk_item.primary_action_label, Some("Retry"));
 }
+
+#[test]
+fn macos_secret_store_and_file_coordinator_roundtrip() {
+    use scratchpad_platform::SecretStore;
+    use scratchpad_platform::current::{
+        PlatformSecretStore, coordinated_read_file, coordinated_write_file,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = PlatformSecretStore::new(tmp.path().to_path_buf());
+    let acct = format!("test-sync-key-{}", std::process::id());
+    let payload = b"top-secret-epoch-key-32-bytes!!!";
+
+    let _ = store.delete_secret(&acct);
+    assert_eq!(store.get_secret(&acct).unwrap(), None);
+    store.set_secret(&acct, payload).unwrap();
+    assert_eq!(
+        store.get_secret(&acct).unwrap().as_deref(),
+        Some(&payload[..])
+    );
+
+    // Update existing entry
+    let payload2 = b"rotated-epoch-key-32-bytes!!!!!!";
+    store.set_secret(&acct, payload2).unwrap();
+    assert_eq!(
+        store.get_secret(&acct).unwrap().as_deref(),
+        Some(&payload2[..])
+    );
+    store.delete_secret(&acct).unwrap();
+    assert_eq!(store.get_secret(&acct).unwrap(), None);
+
+    // Invalid account names must fail closed
+    assert!(store.set_secret("../escape", b"x").is_err());
+
+    // NSFileCoordinator atomic write + read roundtrip
+    let env_path = tmp.path().join("devices").join("dev1").join("000001.senv");
+    coordinated_write_file(&env_path, b"immutable-envelope-payload").unwrap();
+    let read_back = coordinated_read_file(&env_path).unwrap();
+    assert_eq!(read_back, b"immutable-envelope-payload");
+}

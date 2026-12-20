@@ -35,7 +35,30 @@ const MANIFEST_STEM: &str = "manifest";
 const META_STEM: &str = "meta";
 
 pub fn is_safe_tab_id(raw: &str) -> bool {
-    is_safe_storage_id(raw, &["META", "MANIFEST"])
+    is_safe_storage_id(raw, &["META", "MANIFEST", "SYNC"])
+}
+
+const CROCKFORD_BASE32_LOWER: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// Generates a globally unique, NTFS/APFS-case-safe, chronologically sortable tab ID:
+/// `tab-<26-char-lowercase-ulid>` (48-bit Unix ms + 80-bit CSPRNG entropy, 30 ASCII chars).
+pub fn generate_ulid_tab_id() -> String {
+    use rand::RngCore;
+    let ts_ms = now_unix_ms() & 0xFFFF_FFFF_FFFF;
+    let mut rand_bytes = [0u8; 10];
+    rand::rng().fill_bytes(&mut rand_bytes);
+    let mut rand80 = 0u128;
+    for b in rand_bytes {
+        rand80 = (rand80 << 8) | u128::from(b);
+    }
+    let mut val = (u128::from(ts_ms) << 80) | rand80;
+    let mut chars = [0u8; 26];
+    for i in (0..26).rev() {
+        chars[i] = CROCKFORD_BASE32_LOWER[(val & 0x1F) as usize];
+        val >>= 5;
+    }
+    let suffix = std::str::from_utf8(&chars).expect("Crockford base32 is pure ASCII");
+    format!("tab-{suffix}")
 }
 
 fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
@@ -425,9 +448,14 @@ impl TabManifest {
 
     pub fn allocate_id(&mut self) -> String {
         loop {
-            let candidate = format!("tab-{}", self.next_tab_seq.max(1));
+            let candidate = generate_ulid_tab_id();
             self.next_tab_seq = self.next_tab_seq.max(1).saturating_add(1);
-            if !self.tabs.iter().any(|t| t.id == candidate) {
+            if is_safe_tab_id(&candidate)
+                && !self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id.eq_ignore_ascii_case(&candidate))
+            {
                 return candidate;
             }
         }
@@ -462,6 +490,10 @@ pub trait StorageBackend: Send {
     fn set_active_tab(&mut self, id: &str) -> StorageResult<()>;
     fn load_metadata(&self) -> AppMetadata;
     fn save_metadata(&mut self, meta: &AppMetadata) -> StorageResult<()>;
+    /// Atomically applies a reconciled set of synced tabs `(id, custom_title, markdown)` while
+    /// preserving machine-local metadata and keeping the active tab valid.
+    fn apply_synced_tabs(&mut self, tabs: &[(String, Option<String>, String)])
+    -> StorageResult<()>;
 }
 
 /// Dynamic multi-tab workspace storage managing a crash-safe manifest, per-tab WAL stores,
@@ -1332,6 +1364,82 @@ impl StorageBackend for WorkspaceStorage {
         self.metadata = clean;
         Ok(())
     }
+
+    fn apply_synced_tabs(
+        &mut self,
+        tabs: &[(String, Option<String>, String)],
+    ) -> StorageResult<()> {
+        let mut seen = HashSet::new();
+        let mut next_records = Vec::with_capacity(tabs.len().max(1));
+
+        for (id, title, body) in tabs {
+            if !is_safe_tab_id(id) || !seen.insert(id.to_ascii_lowercase()) {
+                continue;
+            }
+            if !self.tab_stores.contains_key(id) {
+                let store = DurableDocStore::open_with_fs(
+                    self.fs.clone(),
+                    self.dir.clone(),
+                    id.clone(),
+                    self.slot_cfg.clone(),
+                )?;
+                self.tab_stores.insert(id.clone(), store);
+            }
+            let store = self.tab_stores.get_mut(id).expect("tab store exists");
+            if store.content() != body.as_str() || (store.seq() == 0 && !body.is_empty()) {
+                store.commit(body)?;
+                match store.checkpoint() {
+                    Ok(()) | Err(StorageError::LockTimeout { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            next_records.push(TabRecord {
+                id: id.clone(),
+                title: title.clone(),
+            });
+        }
+
+        if next_records.is_empty() {
+            let mut tmp_manifest = self.manifest.clone();
+            let replacement_id = self.allocate_fresh_tab_id(&mut tmp_manifest);
+            let store = DurableDocStore::open_with_fs(
+                self.fs.clone(),
+                self.dir.clone(),
+                replacement_id.clone(),
+                self.slot_cfg.clone(),
+            )?;
+            self.tab_stores.insert(replacement_id.clone(), store);
+            next_records.push(TabRecord {
+                id: replacement_id,
+                title: None,
+            });
+        }
+
+        let mut updated = self.manifest.clone();
+        updated.tabs = next_records;
+        if !updated.tabs.iter().any(|t| t.id == updated.active_tab_id) {
+            updated.active_tab_id = updated.tabs[0].id.clone();
+        }
+        self.persist_manifest(&updated, None)?;
+
+        let keep: HashSet<String> = self
+            .manifest
+            .tabs
+            .iter()
+            .map(|t| t.id.to_ascii_lowercase())
+            .collect();
+        let stale_ids: Vec<String> = self
+            .tab_stores
+            .keys()
+            .filter(|id| !keep.contains(&id.to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        for stale in stale_ids {
+            self.tab_stores.remove(&stale);
+            self.remove_tab_files_best_effort(&stale);
+        }
+        Ok(())
+    }
 }
 
 /// Resolves the platform-native application data directory for Scratchpad:
@@ -1574,5 +1682,28 @@ mod tests {
             ThemeId::from_raw("custom:my-theme").custom_slug(),
             Some("my-theme")
         );
+    }
+
+    #[test]
+    fn ulid_tab_ids_are_safe_unique_lowercase_and_sync_is_reserved() {
+        assert!(!is_safe_tab_id("SYNC"));
+        assert!(!is_safe_tab_id("sync"));
+        assert!(!is_safe_tab_id("META"));
+        assert!(!is_safe_tab_id("MANIFEST"));
+
+        let mut manifest = TabManifest::default();
+        let mut seen = HashSet::new();
+        for _ in 0..32 {
+            let id = manifest.allocate_id();
+            assert_eq!(id.len(), 30, "expected tab-<26-char-ulid>, got {id}");
+            assert!(id.starts_with("tab-"));
+            assert!(
+                id.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            );
+            assert!(is_safe_tab_id(&id));
+            assert!(seen.insert(id.clone()));
+            manifest.tabs.push(TabRecord { id, title: None });
+        }
     }
 }

@@ -16,8 +16,10 @@ gpui_platform = { workspace = true }
 parking_lot = { workspace = true }
 raw-window-handle = { workspace = true }
 scratchpad-core = { path = "../scratchpad-core" }
+scratchpad-crypto = { path = "../scratchpad-crypto" }
 scratchpad-platform = { path = "../scratchpad-platform" }
 scratchpad-storage = { path = "../scratchpad-storage" }
+scratchpad-sync-core = { path = "../scratchpad-sync-core" }
 serde_json = { workspace = true }
 
 [dev-dependencies]

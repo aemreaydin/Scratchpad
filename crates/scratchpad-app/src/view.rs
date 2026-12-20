@@ -1,5 +1,6 @@
 use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
 use crate::settings_view::SettingsSection;
+use crate::sync_coordinator::SyncCoordinator;
 use crate::syntax::HighlightCache;
 use crate::theme::{Theme, as_hsla};
 use async_channel::Sender;
@@ -314,6 +315,7 @@ pub enum PositionCommand {
 
 pub struct SharedAppState {
     pub storage: Arc<Mutex<Box<dyn StorageBackend>>>,
+    pub sync_coordinator: Option<Arc<SyncCoordinator>>,
     pub controller: Arc<dyn WindowController>,
     pub raw_hwnd: AtomicIsize,
     pub prev_foreground: AtomicIsize,
@@ -501,6 +503,82 @@ impl ScratchpadView {
                 }
             }
         }
+        drop(store);
+        if let Some(ref sync) = self.shared.sync_coordinator {
+            sync.notify_local_change();
+        }
+    }
+
+    /// Reconciles inbound synced tabs into the live editor without interrupting active IME composition.
+    pub fn apply_remote_tabs(
+        &mut self,
+        tabs: Vec<(String, Option<String>, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if tabs.is_empty() {
+            return;
+        }
+        let active_id = self.workspace.active_tab_id().clone();
+        let active_has_ime = self.workspace.active().marked_range().is_some();
+        let active_prev_md = self.workspace.active().to_markdown();
+        let active_prev_sel = self.workspace.active().selection();
+
+        let incoming: Vec<(TabId, Option<String>, String)> = tabs
+            .into_iter()
+            .map(|(id, title, body)| {
+                if active_has_ime && id == active_id.as_str() {
+                    (TabId(id), title, active_prev_md.clone())
+                } else {
+                    (TabId(id), title, body)
+                }
+            })
+            .collect();
+
+        let mut next_ws = WorkspaceState::from_tabs(incoming, Some(&active_id));
+        if next_ws.active_tab_id() == &active_id && next_ws.active().to_markdown() == active_prev_md
+        {
+            next_ws
+                .active_mut()
+                .set_cursor(active_prev_sel.anchor, false);
+            if active_prev_sel.head != active_prev_sel.anchor {
+                next_ws.active_mut().set_cursor(active_prev_sel.head, true);
+            }
+        }
+        self.workspace = next_ws;
+        *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
+        if self.popover == PopoverMode::Find {
+            self.recompute_find_matches();
+        }
+        self.set_status("Synced updates", cx);
+        cx.notify();
+    }
+
+    fn keep_conflict_tab_as_normal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let idx = self.workspace.active_tab_index();
+        let raw_title = self
+            .workspace
+            .custom_title(idx)
+            .map(|t| t.trim_end_matches(" (Conflict)").trim().to_owned())
+            .filter(|t| !t.is_empty());
+        let body = self.workspace.active().to_markdown();
+        let closing_id = self.workspace.active_tab_id().as_str().to_owned();
+
+        let created = {
+            let mut store = self.shared.storage.lock();
+            store.create_tab(raw_title, &body, true)
+        };
+        if let Ok(new_rec) = created {
+            let _ = self
+                .workspace
+                .create_tab(TabId(new_rec.id), new_rec.title, &body, true);
+            let close_idx = self.workspace.index_of_id(&TabId(closing_id));
+            if let Some(ci) = close_idx {
+                self.close_tab_at(ci, window, cx);
+            } else {
+                self.set_status("Saved conflict copy as a normal tab", cx);
+                cx.notify();
+            }
+        }
     }
 
     fn persist_metadata_bg(&mut self, cx: &mut Context<Self>) {
@@ -536,6 +614,10 @@ impl ScratchpadView {
                 return;
             }
             let storage_bg = storage.clone();
+            let sync_bg = this
+                .read_with(cx, |view, _| view.shared.sync_coordinator.clone())
+                .ok()
+                .flatten();
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -543,6 +625,11 @@ impl ScratchpadView {
                     guard.commit_tab(&tab_id, &snapshot)
                 })
                 .await;
+            if res.is_ok()
+                && let Some(sync) = sync_bg
+            {
+                sync.notify_local_change();
+            }
             if let Err(err) = res {
                 let _ = this.update(cx, |view, cx| {
                     view.set_status(format!("Couldn't save: {err}"), cx);
@@ -681,6 +768,9 @@ impl ScratchpadView {
                     self.popover_input.clear();
                     self.find_matches.clear();
                     self.persist_metadata_bg(cx);
+                    if let Some(ref sync) = self.shared.sync_coordinator {
+                        sync.notify_local_change();
+                    }
                     self.tab_strip_scroll.scroll_to_item(new_idx);
                     window.notify_text_input_changed(&self.focus_handle);
                     cx.notify();
@@ -714,6 +804,9 @@ impl ScratchpadView {
                     self.popover_input.clear();
                     self.find_matches.clear();
                     self.persist_metadata_bg(cx);
+                    if let Some(ref sync) = self.shared.sync_coordinator {
+                        sync.notify_local_change();
+                    }
                     let active_idx = self.workspace.active_tab_index();
                     self.tab_strip_scroll.scroll_to_item(active_idx);
                     window.notify_text_input_changed(&self.focus_handle);
@@ -742,10 +835,14 @@ impl ScratchpadView {
                 .collect();
             let active_id = self.workspace.active_tab_id().as_str().to_owned();
             let storage = self.shared.storage.clone();
+            let sync = self.shared.sync_coordinator.clone();
             cx.background_executor()
                 .spawn(async move {
                     let mut guard = storage.lock();
                     let _ = guard.reorder_tabs(&ordered, &active_id);
+                    if let Some(s) = sync {
+                        s.notify_local_change();
+                    }
                 })
                 .detach();
             self.tab_strip_scroll.scroll_to_item(to);
@@ -759,10 +856,14 @@ impl ScratchpadView {
         self.workspace.rename_tab(idx, title_opt.clone());
         let id = self.workspace.active_tab_id().as_str().to_owned();
         let storage = self.shared.storage.clone();
+        let sync = self.shared.sync_coordinator.clone();
         cx.background_executor()
             .spawn(async move {
                 let mut guard = storage.lock();
                 let _ = guard.rename_tab(&id, title_opt);
+                if let Some(s) = sync {
+                    s.notify_local_change();
+                }
             })
             .detach();
         self.set_status(self.workspace.tab_title(idx), cx);
@@ -2114,6 +2215,92 @@ impl Render for ScratchpadView {
                                                 });
                                             })
                                             .child("×"),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // Non-destructive sync conflict tab banner (shown only on deterministic `tab-cf-*` copies)
+            .when(
+                self.workspace
+                    .active_tab_id()
+                    .as_str()
+                    .starts_with("tab-cf-"),
+                |this| {
+                    let ent_keep = cx.entity().clone();
+                    let ent_del = ent_keep.clone();
+                    this.child(
+                        div()
+                            .id("sync-conflict-banner")
+                            .role(accesskit::Role::Alert)
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .bg(theme.surface_elevated)
+                            .border_b_1()
+                            .border_color(theme.border_focused)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(theme.text_primary)
+                                    .child("Conflict copy from another device"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("sync-conflict-keep-btn")
+                                            .role(accesskit::Role::Button)
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_text)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                ent_keep.update(cx, |v, cx| {
+                                                    v.keep_conflict_tab_as_normal(window, cx);
+                                                });
+                                            })
+                                            .child("Keep as tab"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sync-conflict-delete-btn")
+                                            .role(accesskit::Role::Button)
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(theme.surface_elevated)
+                                            .border_1()
+                                            .border_color(theme.border_idle)
+                                            .text_color(theme.text_muted)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, window, cx| {
+                                                ent_del.update(cx, |v, cx| {
+                                                    let idx = v.workspace.active_tab_index();
+                                                    v.close_tab_at(idx, window, cx);
+                                                });
+                                            })
+                                            .child("Delete copy"),
                                     ),
                             ),
                     )

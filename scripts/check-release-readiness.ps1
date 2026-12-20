@@ -100,7 +100,7 @@ if (-not (Test-Path -LiteralPath $lockPath)) {
 } else {
     $lockRaw = Get-Content -Raw -Path $lockPath
     $lockMismatches = @()
-    foreach ($crate in @("scratchpad-core", "scratchpad-storage", "scratchpad-platform", "scratchpad-app")) {
+    foreach ($crate in @("scratchpad-core", "scratchpad-storage", "scratchpad-platform", "scratchpad-crypto", "scratchpad-sync-core", "scratchpad-app")) {
         $pat = "(?ms)^\[\[package\]\]\s*name\s*=\s*`"$([regex]::Escape($crate))`"\s*version\s*=\s*`"([^`"\r\n]+)`""
         if ($lockRaw -notmatch $pat) {
             $lockMismatches += "$crate (missing)"

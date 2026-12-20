@@ -1,3 +1,4 @@
+use crate::sync_coordinator::SyncUiController;
 use crate::theme::{Theme, as_hsla};
 use crate::theme_catalog::{self, CatalogEntry, ThemePolarity};
 use gpui::{
@@ -7,8 +8,13 @@ use gpui::{
 };
 #[cfg(target_os = "macos")]
 use scratchpad_platform::IntegrationCheckState;
+use scratchpad_platform::current::{
+    pick_sync_folder, reveal_path_in_file_manager, write_clipboard_secret_text,
+};
 use scratchpad_platform::{StartupRegistrar, SystemIntegrationReport, SystemSettingsPane};
 use scratchpad_storage::{AppSettings, ThemeId, WindowCorner};
+use scratchpad_sync_core::{DeviceId, SyncHealth, SyncStatusSnapshot, hex_encode};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub trait SystemIntegrationController: Send + Sync {
@@ -80,24 +86,27 @@ pub enum SettingsSection {
     Permissions,
     Typography,
     Appearance,
+    Sync,
     ShortcutsPrivacy,
 }
 
 impl SettingsSection {
     #[cfg(target_os = "macos")]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Permissions,
         Self::Typography,
         Self::Appearance,
+        Self::Sync,
         Self::ShortcutsPrivacy,
     ];
 
     #[cfg(not(target_os = "macos"))]
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::General,
         Self::Typography,
         Self::Appearance,
+        Self::Sync,
         Self::ShortcutsPrivacy,
     ];
 
@@ -108,6 +117,7 @@ impl SettingsSection {
             Self::Permissions => "Permissions",
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
+            Self::Sync => "Sync",
             Self::ShortcutsPrivacy => "Keybinds",
         }
     }
@@ -213,6 +223,14 @@ pub struct SettingsView {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub integration_feedback: Option<(String, bool)>,
     pub integration_controller: Arc<dyn SystemIntegrationController>,
+    pub sync_controller: Option<Arc<dyn SyncUiController>>,
+    pub sync_status: SyncStatusSnapshot,
+    pub sync_encrypt_new: bool,
+    pub sync_pending_join_folder: Option<PathBuf>,
+    pub sync_recovery_input: String,
+    pub sync_recovery_focused: bool,
+    pub sync_new_recovery_key: Option<String>,
+    pub sync_feedback: Option<(String, bool)>,
     pub startup_registrar: Arc<dyn StartupRegistrar>,
     pub on_apply: ApplySettingsFn,
     pub on_close: CloseSettingsFn,
@@ -228,6 +246,7 @@ impl SettingsView {
         hotkey_error: Option<String>,
         startup_registrar: Arc<dyn StartupRegistrar>,
         integration_controller: Arc<dyn SystemIntegrationController>,
+        sync_controller: Option<Arc<dyn SyncUiController>>,
         on_apply: ApplySettingsFn,
         on_close: CloseSettingsFn,
         cx: &mut Context<Self>,
@@ -243,6 +262,10 @@ impl SettingsView {
 
         let font_families = enumerate_fonts(cx);
         let integration_report = integration_controller.query_report(settings.launch_at_login);
+        let sync_status = sync_controller
+            .as_ref()
+            .map(|c| c.status())
+            .unwrap_or_default();
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -263,10 +286,172 @@ impl SettingsView {
             integration_report,
             integration_feedback: None,
             integration_controller,
+            sync_controller,
+            sync_status,
+            sync_encrypt_new: true,
+            sync_pending_join_folder: None,
+            sync_recovery_input: String::new(),
+            sync_recovery_focused: false,
+            sync_new_recovery_key: None,
+            sync_feedback: None,
             startup_registrar,
             on_apply,
             on_close,
         }
+    }
+
+    pub fn refresh_sync_status(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref ctrl) = self.sync_controller {
+            self.sync_status = ctrl.status();
+            cx.notify();
+        }
+    }
+
+    fn sync_choose_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.sync_controller.clone() else {
+            self.sync_feedback = Some(("Sync engine is unavailable.".to_owned(), true));
+            cx.notify();
+            return;
+        };
+        let Some(folder) = pick_sync_folder(
+            "Choose a Sync Folder (iCloud Drive, OneDrive, Dropbox, Syncthing, or Git)",
+        ) else {
+            return;
+        };
+        match ctrl.inspect_folder(&folder) {
+            Ok(Some(marker)) if marker.encrypted => {
+                self.sync_pending_join_folder = Some(folder);
+                self.sync_recovery_input.clear();
+                self.sync_recovery_focused = true;
+                self.sync_feedback = Some((
+                    "Encrypted Scratchpad vault found. Paste your Recovery Key (SPV1-...) to join."
+                        .to_owned(),
+                    false,
+                ));
+            }
+            Ok(Some(_plain_marker)) => match ctrl.join_existing_vault(folder, None) {
+                Ok(msg) => {
+                    self.sync_pending_join_folder = None;
+                    self.sync_new_recovery_key = None;
+                    self.sync_status = ctrl.status();
+                    self.sync_feedback = Some((msg, false));
+                }
+                Err(err) => {
+                    self.sync_feedback = Some((format!("Couldn't join sync folder: {err}"), true));
+                }
+            },
+            Ok(None) => match ctrl.init_new_vault(folder, self.sync_encrypt_new) {
+                Ok(recovery_key) => {
+                    self.sync_pending_join_folder = None;
+                    self.sync_new_recovery_key = recovery_key;
+                    self.sync_status = ctrl.status();
+                    let msg = if self.sync_new_recovery_key.is_some() {
+                        "Encrypted Sync Folder ready. Save your Recovery Key below — it is shown once."
+                            .to_owned()
+                    } else {
+                        "Unencrypted Sync Folder ready.".to_owned()
+                    };
+                    self.sync_feedback = Some((msg, false));
+                }
+                Err(err) => {
+                    self.sync_feedback =
+                        Some((format!("Couldn't initialize sync folder: {err}"), true));
+                }
+            },
+            Err(err) => {
+                self.sync_feedback = Some((format!("Couldn't inspect folder: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_submit_join(&mut self, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.sync_controller.clone() else {
+            return;
+        };
+        let Some(folder) = self.sync_pending_join_folder.clone() else {
+            return;
+        };
+        let key = self.sync_recovery_input.trim().to_owned();
+        if key.is_empty() {
+            self.sync_feedback = Some(("Paste your SPV1-... Recovery Key first.".to_owned(), true));
+            cx.notify();
+            return;
+        }
+        match ctrl.join_existing_vault(folder, Some(&key)) {
+            Ok(msg) => {
+                self.sync_pending_join_folder = None;
+                self.sync_recovery_input.clear();
+                self.sync_recovery_focused = false;
+                self.sync_status = ctrl.status();
+                self.sync_feedback = Some((msg, false));
+            }
+            Err(err) => {
+                self.sync_feedback = Some((format!("Couldn't unlock vault: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_run_now(&mut self, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.sync_controller.clone() else {
+            return;
+        };
+        match ctrl.sync_now() {
+            Ok(msg) => {
+                self.sync_status = ctrl.status();
+                self.sync_feedback = Some((msg, false));
+            }
+            Err(err) => {
+                self.sync_status = ctrl.status();
+                self.sync_feedback = Some((format!("Sync error: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_disconnect(&mut self, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.sync_controller.clone() else {
+            return;
+        };
+        match ctrl.disconnect() {
+            Ok(()) => {
+                self.sync_new_recovery_key = None;
+                self.sync_pending_join_folder = None;
+                self.sync_recovery_input.clear();
+                self.sync_status = ctrl.status();
+                self.sync_feedback = Some((
+                    "Disconnected from Sync Folder. All local notes remain safely on this device."
+                        .to_owned(),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.sync_feedback = Some((format!("Couldn't disconnect: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_revoke_device(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
+        let Some(ctrl) = self.sync_controller.clone() else {
+            return;
+        };
+        match ctrl.revoke_device(device_id) {
+            Ok(new_epoch) => {
+                self.sync_status = ctrl.status();
+                self.sync_feedback = Some((
+                    format!(
+                        "Device revoked and vault rotated to epoch {new_epoch}. Future edits can no longer be read by that device."
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.sync_feedback = Some((format!("Couldn't revoke device: {err}"), true));
+            }
+        }
+        cx.notify();
     }
 
     pub fn select_section(
@@ -429,6 +614,13 @@ impl SettingsView {
             SettingsSection::Permissions => self.integration_report.items.len(),
             SettingsSection::Typography => 4,
             SettingsSection::Appearance => Self::appearance_themes().len(),
+            SettingsSection::Sync => {
+                if self.sync_status.enabled {
+                    3
+                } else {
+                    2
+                }
+            }
             SettingsSection::ShortcutsPrivacy => 0,
         }
     }
@@ -602,6 +794,29 @@ impl SettingsView {
             SettingsSection::Appearance => {
                 if let Some(entry) = Self::appearance_themes().get(self.focused_control) {
                     self.select_theme(entry.id.clone(), cx);
+                }
+            }
+            SettingsSection::Sync => {
+                if self.sync_status.enabled {
+                    match self.focused_control {
+                        0 => self.sync_run_now(cx),
+                        1 => {
+                            if let Some(ref p) = self.sync_status.sync_folder {
+                                let _ = reveal_path_in_file_manager(p);
+                            }
+                        }
+                        2 => self.sync_disconnect(cx),
+                        _ => {}
+                    }
+                } else {
+                    match self.focused_control {
+                        0 => {
+                            self.sync_encrypt_new = !self.sync_encrypt_new;
+                            cx.notify();
+                        }
+                        1 => self.sync_choose_folder(cx),
+                        _ => {}
+                    }
                 }
             }
             SettingsSection::ShortcutsPrivacy => {}
@@ -872,6 +1087,48 @@ impl SettingsView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.section == SettingsSection::Sync
+            && self.sync_pending_join_folder.is_some()
+            && self.sync_recovery_focused
+        {
+            let mods = &event.keystroke.modifiers;
+            let is_paste =
+                (mods.platform || mods.control) && event.keystroke.key.eq_ignore_ascii_case("v");
+            if is_paste {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    for ch in text.chars() {
+                        if !ch.is_control() && self.sync_recovery_input.len() < 96 {
+                            self.sync_recovery_input.push(ch);
+                        }
+                    }
+                    cx.notify();
+                }
+                return;
+            }
+            if event.keystroke.key.as_str() == "backspace" {
+                self.sync_recovery_input.pop();
+                cx.notify();
+                return;
+            }
+            if event.keystroke.key.as_str() == "enter" {
+                self.sync_submit_join(cx);
+                return;
+            }
+            if !mods.control
+                && !mods.alt
+                && !mods.platform
+                && !mods.function
+                && let Some(ch_str) = &event.keystroke.key_char
+            {
+                for ch in ch_str.chars() {
+                    if !ch.is_control() && self.sync_recovery_input.len() < 96 {
+                        self.sync_recovery_input.push(ch);
+                    }
+                }
+                cx.notify();
+            }
+            return;
+        }
         if self.open_dropdown != OpenDropdown::FontFamily {
             return;
         }
@@ -2342,6 +2599,572 @@ impl Render for SettingsView {
                             .gap_4()
                             .children(group_sections),
                     )
+            }
+            SettingsSection::Sync => {
+                let status = self.sync_status.clone();
+                let backend_label = self
+                    .sync_controller
+                    .as_ref()
+                    .map(|c| c.secret_store_backend_label())
+                    .unwrap_or("Local Protected Storage");
+                let (badge_text, badge_color) = match status.health {
+                    SyncHealth::Off => ("Off", theme.text_muted),
+                    SyncHealth::Synced => ("Synced", theme.accent),
+                    SyncHealth::Syncing => ("Syncing…", theme.accent),
+                    SyncHealth::CloudOffline => ("Cloud Offline", theme.error_text),
+                    SyncHealth::NeedsAttention => ("Needs Attention", theme.error_text),
+                };
+                let folder_display = status
+                    .sync_folder
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "Not connected".to_owned());
+                let mode_display = if !status.enabled {
+                    "Zero-network local storage only".to_owned()
+                } else if status.encrypted {
+                    format!(
+                        "End-to-End Encrypted (XChaCha20-Poly1305) · Epoch {}",
+                        status.epoch
+                    )
+                } else {
+                    "Unencrypted Folder Mode".to_owned()
+                };
+                let encrypt_new = self.sync_encrypt_new;
+                let pending_join = self.sync_pending_join_folder.clone();
+                let recovery_input = self.sync_recovery_input.clone();
+                let recovery_focused = self.sync_recovery_focused;
+                let new_recovery = self.sync_new_recovery_key.clone();
+                let feedback = self.sync_feedback.clone();
+                let local_dev_id = status.local_device_id;
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SECTION_GAP))
+                    .child(section_header("Sync", &theme))
+                    .when_some(feedback, |el, (msg, is_err)| {
+                        el.child(
+                            div()
+                                .id("sync-feedback-banner")
+                                .role(accesskit::Role::Status)
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(theme.surface_elevated)
+                                .border_1()
+                                .border_color(if is_err {
+                                    theme.error_text
+                                } else {
+                                    theme.border_focused
+                                })
+                                .text_size(px(12.0))
+                                .text_color(if is_err {
+                                    theme.error_text
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .p(px(CARD_PAD))
+                            .rounded_lg()
+                            .bg(theme.surface_elevated)
+                            .border(border_w)
+                            .border_color(theme.border_idle)
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child("Accountless Folder Sync"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_sm()
+                                            .bg(theme.bg)
+                                            .border_1()
+                                            .border_color(badge_color)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(badge_color)
+                                            .child(badge_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(
+                                        "Sync across devices without accounts or logins using any folder synced by iCloud Drive, OneDrive, Dropbox, Google Drive, Syncthing, or Git. Scratchpad keeps its local WAL store private on-device and exchanges only immutable per-device envelopes.",
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.bg)
+                                    .border_1()
+                                    .border_color(theme.border_idle)
+                                    .text_size(px(11.5))
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_primary)
+                                            .truncate()
+                                            .child(format!("Folder: {folder_display}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .child(format!("Mode: {mode_display}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(theme.text_muted)
+                                            .child(format!("Key storage: {backend_label}")),
+                                    ),
+                            )
+                            .when(!status.enabled, |card| {
+                                card.child(
+                                    div()
+                                        .id("sync-encrypt-toggle")
+                                        .role(accesskit::Role::CheckBox)
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(theme.border_idle)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.sync_encrypt_new = !view.sync_encrypt_new;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.text_primary)
+                                                        .child("End-to-End Encryption (Recommended)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(
+                                                            "Encrypts envelopes before writing to the folder using a one-time Recovery Key. Disable only for plain inspectable Git/Syncthing folders.",
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_sm()
+                                                .bg(if encrypt_new {
+                                                    theme.accent
+                                                } else {
+                                                    theme.surface_elevated
+                                                })
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if encrypt_new {
+                                                    theme.accent_text
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(if encrypt_new { "ON" } else { "OFF" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("sync-choose-folder-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(6.0))
+                                                .rounded_md()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_text)
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_choose_folder(cx);
+                                                }))
+                                                .child("Choose Sync Folder…"),
+                                        ),
+                                )
+                            })
+                            .when(status.enabled, |card| {
+                                let reveal_path = status.sync_folder.clone();
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("sync-now-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_text)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_run_now(cx);
+                                                }))
+                                                .child("Sync Now"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sync-reveal-folder-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.bg)
+                                                .border_1()
+                                                .border_color(theme.border_idle)
+                                                .text_color(theme.text_primary)
+                                                .text_size(px(12.0))
+                                                .on_click(move |_, _, _| {
+                                                    if let Some(ref p) = reveal_path {
+                                                        let _ = reveal_path_in_file_manager(p);
+                                                    }
+                                                })
+                                                .child("Reveal Folder"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sync-disconnect-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.bg)
+                                                .border_1()
+                                                .border_color(theme.border_idle)
+                                                .text_color(theme.error_text)
+                                                .text_size(px(12.0))
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_disconnect(cx);
+                                                }))
+                                                .child("Disconnect"),
+                                        ),
+                                )
+                            }),
+                    )
+                    .when_some(pending_join, |el, join_dir| {
+                        let shown = if recovery_input.is_empty() {
+                            "Click here and paste SPV1-XXXX-XXXX-...".to_owned()
+                        } else {
+                            recovery_input.clone()
+                        };
+                        let is_placeholder = recovery_input.is_empty();
+                        el.child(
+                            div()
+                                .p(px(CARD_PAD))
+                                .rounded_lg()
+                                .bg(theme.surface_elevated)
+                                .border(border_w)
+                                .border_color(theme.border_focused)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("Join Encrypted Sync Vault"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .truncate()
+                                        .child(format!("Folder: {}", join_dir.display())),
+                                )
+                                .child(
+                                    div()
+                                        .id("sync-recovery-input")
+                                        .cursor_text()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(if recovery_focused {
+                                            theme.border_focused
+                                        } else {
+                                            theme.border_idle
+                                        })
+                                        .font_family(PREVIEW_MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(if is_placeholder {
+                                            theme.text_muted
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.sync_recovery_focused = true;
+                                            cx.notify();
+                                        }))
+                                        .child(shown),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("sync-join-submit-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_text)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_submit_join(cx);
+                                                }))
+                                                .child("Join & Restore Vault"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sync-join-cancel-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.bg)
+                                                .border_1()
+                                                .border_color(theme.border_idle)
+                                                .text_color(theme.text_muted)
+                                                .text_size(px(12.0))
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_pending_join_folder = None;
+                                                    view.sync_recovery_input.clear();
+                                                    view.sync_recovery_focused = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(new_recovery, |el, key_str| {
+                        let copy_key = key_str.clone();
+                        el.child(
+                            div()
+                                .p(px(CARD_PAD))
+                                .rounded_lg()
+                                .bg(theme.surface_elevated)
+                                .border(border_w)
+                                .border_color(theme.border_focused)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child("Save Your One-Time Recovery Key"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(
+                                            "Store this key in a password manager or safe place. You will need it to add another device or restore after losing all devices. Scratchpad never stores it on disk.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(theme.border_idle)
+                                        .font_family(PREVIEW_MONO_FONT)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_primary)
+                                        .child(key_str),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("sync-copy-recovery-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_text)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(move |view, _, _, cx| {
+                                                    let ok = write_clipboard_secret_text(&copy_key);
+                                                    view.sync_feedback = Some((
+                                                        if ok {
+                                                            "Recovery Key copied (excluded from clipboard history)."
+                                                                .to_owned()
+                                                        } else {
+                                                            "Couldn't write Recovery Key to clipboard."
+                                                                .to_owned()
+                                                        },
+                                                        !ok,
+                                                    ));
+                                                    cx.notify();
+                                                }))
+                                                .child("Copy Key"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sync-dismiss-recovery-btn")
+                                                .role(accesskit::Role::Button)
+                                                .cursor_pointer()
+                                                .px_3()
+                                                .py(px(5.0))
+                                                .rounded_md()
+                                                .bg(theme.bg)
+                                                .border_1()
+                                                .border_color(theme.border_idle)
+                                                .text_color(theme.text_primary)
+                                                .text_size(px(12.0))
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.sync_new_recovery_key = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("I've Saved It"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(status.enabled && !status.devices.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .p(px(CARD_PAD))
+                                .rounded_lg()
+                                .bg(theme.surface_elevated)
+                                .border(border_w)
+                                .border_color(theme.border_idle)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(format!("Paired Devices ({})", status.devices.len())),
+                                )
+                                .children(status.devices.into_iter().map(|dev| {
+                                    let is_self = local_dev_id == Some(dev.device_id);
+                                    let short_id = hex_encode(&dev.device_id[..4]);
+                                    let dev_id = dev.device_id;
+                                    let row_id = SharedString::from(format!("sync-dev-{short_id}"));
+                                    let btn_id =
+                                        SharedString::from(format!("sync-revoke-{short_id}"));
+                                    div()
+                                        .id(row_id)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .p_2()
+                                        .rounded_md()
+                                        .bg(theme.bg)
+                                        .border_1()
+                                        .border_color(theme.border_idle)
+                                        .text_size(px(12.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_color(theme.text_primary)
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(if is_self {
+                                                            format!("{} (This device)", dev.label)
+                                                        } else {
+                                                            dev.label
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(format!("Device ID: {short_id}")),
+                                                ),
+                                        )
+                                        .when(!is_self, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(btn_id)
+                                                    .role(accesskit::Role::Button)
+                                                    .cursor_pointer()
+                                                    .px_2()
+                                                    .py(px(3.0))
+                                                    .rounded_sm()
+                                                    .bg(theme.surface_elevated)
+                                                    .border_1()
+                                                    .border_color(theme.border_idle)
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.error_text)
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            view.sync_revoke_device(dev_id, cx);
+                                                        },
+                                                    ))
+                                                    .child("Revoke"),
+                                            )
+                                        })
+                                })),
+                        )
+                    })
             }
             SettingsSection::ShortcutsPrivacy => div()
                 .w_full()

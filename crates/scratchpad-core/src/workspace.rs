@@ -35,6 +35,7 @@ impl TabId {
                 | "NUL"
                 | "META"
                 | "MANIFEST"
+                | "SYNC"
                 | "COM1"
                 | "COM2"
                 | "COM3"

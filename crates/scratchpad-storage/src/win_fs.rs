@@ -1,5 +1,7 @@
 use crate::error::win_codes;
-use crate::fs_ops::{FsOps, LockGuard, WalHandle};
+use crate::fs_ops::{
+    FsOps, LockGuard, PathCloudState, WalHandle, is_microsoft_cloud_placeholder_tag,
+};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -7,13 +9,15 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVA
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateFileW, CreateHardLinkW, DELETE, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_END,
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BEGIN, FILE_END, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
-    FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx,
-    FlushFileBuffers, GetFileAttributesW, GetFileSizeEx, INVALID_FILE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile,
-    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+    FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+    FileRenameInfoEx, FlushFileBuffers, GetFileAttributesW, GetFileInformationByHandleEx,
+    GetFileSizeEx, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    LockFileEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
+    OPEN_EXISTING, ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle,
+    SetFilePointerEx, WriteFile,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 use windows::core::PCWSTR;
@@ -21,6 +25,75 @@ use windows::core::PCWSTR;
 // Win32 SDK winbase.h FILE_RENAME_INFO::Flags values for FileRenameInfoEx.
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
+const FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG: u32 = 0x0004_0000;
+const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG: u32 = 0x0040_0000;
+
+/// Inspects a path's NTFS reparse tag and cloud recall flags without following symlinks
+/// and without triggering Cloud Files hydration (`dwDesiredAccess = 0`).
+pub fn inspect_cloud_path(path: &Path) -> io::Result<PathCloudState> {
+    let wide = to_verbatim_wide(path);
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND.0 as i32)
+            || err.kind() == io::ErrorKind::NotFound
+        {
+            return Ok(PathCloudState::default());
+        }
+        return Err(err);
+    }
+
+    let is_dehydrated = (attrs
+        & (FILE_ATTRIBUTE_RECALL_ON_OPEN_FLAG | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS_FLAG))
+        != 0;
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+        return Ok(PathCloudState {
+            is_unsafe_reparse: false,
+            is_cloud_placeholder: false,
+            is_dehydrated,
+        });
+    }
+
+    let sa = non_inheritable_sa();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            0, // metadata-only query: never hydrates dehydrated cloud placeholders
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            Some(&sa),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+        .map_err(win_to_io)?
+    };
+    let owned = OwnedHandle(handle);
+
+    let mut tag_info = FILE_ATTRIBUTE_TAG_INFO::default();
+    unsafe {
+        GetFileInformationByHandleEx(
+            owned.0,
+            FileAttributeTagInfo,
+            (&mut tag_info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+        .map_err(win_to_io)?;
+    }
+
+    if is_microsoft_cloud_placeholder_tag(tag_info.ReparseTag) {
+        Ok(PathCloudState {
+            is_unsafe_reparse: false,
+            is_cloud_placeholder: true,
+            is_dehydrated,
+        })
+    } else {
+        Ok(PathCloudState {
+            is_unsafe_reparse: true,
+            is_cloud_placeholder: false,
+            is_dehydrated: false,
+        })
+    }
+}
 
 pub struct Win32Fs;
 

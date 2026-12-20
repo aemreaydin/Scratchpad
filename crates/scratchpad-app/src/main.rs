@@ -2,6 +2,7 @@
 
 mod editor_element;
 mod settings_view;
+mod sync_coordinator;
 mod syntax;
 mod theme;
 mod theme_catalog;
@@ -11,6 +12,7 @@ mod view;
 use crate::settings_view::{
     SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
 };
+use crate::sync_coordinator::{SyncCoordinator, SyncUiController};
 use crate::theme::Theme;
 use crate::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use gpui::{
@@ -34,6 +36,7 @@ use scratchpad_platform::{
 };
 use scratchpad_storage::{
     SavedWindowPos, StorageBackend, WindowCorner, WorkspaceStorage, default_storage_dir,
+    set_thread_no_dataless_materialization,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -510,6 +513,10 @@ async fn open_or_focus_settings_window(
     let bounds =
         cx.update(|cx| Bounds::centered(None, size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)), cx));
 
+    let sync_ctrl_for_view: Option<Arc<dyn SyncUiController>> = shared
+        .sync_coordinator
+        .clone()
+        .map(|c| Arc::new(c) as Arc<dyn SyncUiController>);
     let Ok(handle) = cx
         .open_window(
             WindowOptions {
@@ -536,6 +543,7 @@ async fn open_or_focus_settings_window(
                         initial_hk_err,
                         startup_registrar,
                         integration_controller,
+                        sync_ctrl_for_view,
                         on_apply,
                         on_close_for_view,
                         cx,
@@ -624,6 +632,7 @@ fn main() {
     // 1. OS process init (Per-Monitor V2 DPI on Windows; SIGPIPE ignore on macOS).
     init_process();
     install_privacy_panic_hook();
+    set_thread_no_dataless_materialization();
     let launch_qpc = qpc_now();
     let cli = parse_cli();
 
@@ -718,9 +727,24 @@ fn main() {
     };
     let initial_meta = storage.load_metadata().sanitized();
     let initial_active_id = storage.active_tab_id().to_owned();
+    let storage_arc: Arc<Mutex<Box<dyn StorageBackend>>> = Arc::new(Mutex::new(storage));
+    let (inbound_sync_tx, inbound_sync_rx) =
+        async_channel::bounded::<Vec<(String, Option<String>, String)>>(8);
+    let sync_coordinator = if cli.bench_latency {
+        None
+    } else {
+        match SyncCoordinator::open(&storage_dir, storage_arc.clone(), inbound_sync_tx) {
+            Ok(coord) => Some(coord),
+            Err(err) => {
+                eprintln!("Sync coordinator init warning: {err}");
+                None
+            }
+        }
+    };
 
     let shared = Arc::new(SharedAppState {
-        storage: Arc::new(Mutex::new(storage)),
+        storage: storage_arc,
+        sync_coordinator,
         controller: Arc::new(PlatformWindowController),
         raw_hwnd: AtomicIsize::new(0),
         prev_foreground: AtomicIsize::new(0),
@@ -907,10 +931,32 @@ fn main() {
                 let mut store = quit_shared.storage.lock();
                 let _ = store.save_metadata(&meta);
             }
+            if let Some(ref sync) = quit_shared.sync_coordinator {
+                sync.shutdown();
+            }
             if let Some(svc) = quit_hotkey.lock().as_ref() {
                 svc.remove_tray_icon();
             }
             async {}
+        })
+        .detach();
+
+        // Drain inbound reconciled sync tabs from the background sync worker onto the UI thread.
+        let sync_popup_slot = active_window.clone();
+        let sync_settings_slot = settings_window.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(tabs) = inbound_sync_rx.recv().await {
+                if let Some(ph) = sync_popup_slot.lock().as_ref() {
+                    let _ = ph.update(cx, |view, _, cx| {
+                        view.apply_remote_tabs(tabs, cx);
+                    });
+                }
+                if let Some(sh) = sync_settings_slot.lock().as_ref() {
+                    let _ = sh.update(cx, |view, _, cx| {
+                        view.refresh_sync_status(cx);
+                    });
+                }
+            }
         })
         .detach();
 
@@ -1141,6 +1187,9 @@ fn main() {
                     let is_fg = prev_fg == hwnd;
                     match vis {
                         VisibilityState::VisibleOnCurrentDesktop if is_toggle && is_fg => {
+                            if let Some(ref sync) = shared_main.sync_coordinator {
+                                sync.notify_window_shown();
+                            }
                             if let Some(h) = win_slot.lock().as_ref() {
                                 let _ = h.update(cx, |view, _, cx| {
                                     view.flush_sync_all();
@@ -1180,6 +1229,9 @@ fn main() {
                             *shared_main.suppress_blur_until.lock() =
                                 Some(Instant::now() + Duration::from_millis(350));
                             shared_main.controller.show_and_focus(hwnd);
+                            if let Some(ref sync) = shared_main.sync_coordinator {
+                                sync.notify_window_shown();
+                            }
                             if let Some(h) = win_slot.lock().as_ref() {
                                 let s_now = shared_main.settings.lock().clone();
                                 let _ = h.update(cx, |view, window, cx| {

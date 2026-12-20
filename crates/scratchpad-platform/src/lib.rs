@@ -711,9 +711,38 @@ pub fn is_allowed_external_url(url: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretStoreBackend {
+    MacOsDataProtectionKeychain,
+    MacOsLocalFileFallback,
+    WindowsDpapi,
+}
+
+impl SecretStoreBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MacOsDataProtectionKeychain => "macOS Data Protection Keychain",
+            Self::MacOsLocalFileFallback => "macOS Local Protected File (Dev/Unentitled)",
+            Self::WindowsDpapi => "Windows DPAPI (User Scope)",
+        }
+    }
+}
+
+/// OS-native local-only secret storage (never synced via iCloud Keychain or AD roaming).
+pub trait SecretStore: Send + Sync {
+    fn backend(&self) -> SecretStoreBackend;
+    fn get_secret(&self, account: &str) -> Result<Option<Vec<u8>>, PlatformError>;
+    fn set_secret(&self, account: &str, secret: &[u8]) -> Result<(), PlatformError>;
+    fn delete_secret(&self, account: &str) -> Result<(), PlatformError>;
+}
+
 /// Unified platform facade selecting the active OS adapter (`windows` or `macos`).
 #[cfg(windows)]
 pub mod current {
+    pub use crate::windows::sync_os::{
+        WindowsSecretStore as PlatformSecretStore, coordinated_read_file, coordinated_write_file,
+        pick_sync_folder, reveal_path_in_file_manager, write_clipboard_secret_text,
+    };
     pub use crate::windows::{
         HotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
         Win32WindowController as PlatformWindowController,
@@ -761,6 +790,10 @@ pub mod current {
 
 #[cfg(target_os = "macos")]
 pub mod current {
+    pub use crate::macos::sync_os::{
+        MacSecretStore as PlatformSecretStore, coordinated_read_file, coordinated_write_file,
+        pick_sync_folder, reveal_path_in_file_manager, write_clipboard_secret_text,
+    };
     pub use crate::macos::{
         HotkeyService, MacStartupRegistrar as PlatformStartupRegistrar,
         MacWindowController as PlatformWindowController, SingleInstanceGuard,

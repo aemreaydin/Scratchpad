@@ -764,3 +764,51 @@ fn commit_tab_ignores_closed_tab_and_prevents_zombie_resurrection() {
     assert!(!dir.join(format!("{}.wal", t2.id)).exists());
     assert_eq!(ws.load_tabs().len(), 1);
 }
+
+#[test]
+fn cloud_reparse_tag_allowlist_accepts_only_microsoft_cloud_placeholders() {
+    use scratchpad_storage::{
+        IO_REPARSE_TAG_CLOUD, inspect_cloud_path, is_microsoft_cloud_placeholder_tag,
+        set_thread_no_dataless_materialization,
+    };
+
+    // Accept IO_REPARSE_TAG_CLOUD (0x9000001A) through IO_REPARSE_TAG_CLOUD_F (0x9000F01A)
+    for nibble in 0u32..=0xF {
+        let tag = IO_REPARSE_TAG_CLOUD | (nibble << 12);
+        assert!(
+            is_microsoft_cloud_placeholder_tag(tag),
+            "expected cloud tag 0x{tag:08X} to be allowed"
+        );
+    }
+
+    // Fail-closed rejection of symlinks, mount points/junctions, name surrogates, and unknown tags
+    for unsafe_tag in [
+        0xA000_000C, // IO_REPARSE_TAG_SYMLINK
+        0xA000_0003, // IO_REPARSE_TAG_MOUNT_POINT
+        0xB000_001A, // hypothetical tag with NameSurrogate bit set
+        0x8000_001B, // unrelated Microsoft tag
+        0x0000_001A, // non-Microsoft tag
+        0x0000_0000,
+    ] {
+        assert!(
+            !is_microsoft_cloud_placeholder_tag(unsafe_tag),
+            "unsafe tag 0x{unsafe_tag:08X} MUST be rejected"
+        );
+    }
+
+    set_thread_no_dataless_materialization();
+    let tmp = tempfile::tempdir().unwrap();
+    let regular = tmp.path().join("note.md");
+    std::fs::write(&regular, b"hello").unwrap();
+    let st = inspect_cloud_path(&regular).unwrap();
+    assert!(!st.is_unsafe_reparse);
+    assert!(!st.is_dehydrated);
+
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("escape.md");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let link_st = inspect_cloud_path(&link).unwrap();
+        assert!(link_st.is_unsafe_reparse);
+    }
+}
