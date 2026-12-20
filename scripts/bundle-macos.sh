@@ -42,8 +42,9 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Scratchpad"
 chmod +x "$APP_DIR/Contents/MacOS/Scratchpad"
 cp "$REPO_ROOT/crates/scratchpad-app/assets/scratchpad.icns" "$APP_DIR/Contents/Resources/scratchpad.icns"
-sed "s/<string>0\.1\.0<\/string>/<string>${VERSION}<\/string>/g" \
-  "$REPO_ROOT/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
+cp "$REPO_ROOT/packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP_DIR/Contents/Info.plist"
 
 # Sign bundle with the resolved identity; if auto-detected cert signing fails
 # (e.g. locked keychain in a headless shell), fall back to ad-hoc signing.

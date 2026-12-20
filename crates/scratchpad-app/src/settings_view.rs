@@ -13,7 +13,9 @@ use std::sync::Arc;
 
 pub trait SystemIntegrationController: Send + Sync {
     fn query_report(&self, launch_at_login: bool) -> SystemIntegrationReport;
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn trigger_action(&self, item_id: &str) -> Result<Option<String>, String>;
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn open_settings_pane(&self, pane: SystemSettingsPane);
 }
 
@@ -208,6 +210,7 @@ pub struct SettingsView {
     pub hotkey_error: Option<String>,
     pub hotkey_label: String,
     pub integration_report: SystemIntegrationReport,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub integration_feedback: Option<(String, bool)>,
     pub integration_controller: Arc<dyn SystemIntegrationController>,
     pub startup_registrar: Arc<dyn StartupRegistrar>,
