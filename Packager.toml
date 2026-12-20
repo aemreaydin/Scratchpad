@@ -19,6 +19,7 @@ binaries = [
 
 icons = [
     "crates/scratchpad-app/assets/scratchpad.ico",
+    "crates/scratchpad-app/assets/scratchpad.icns",
 ]
 
 [windows]
@@ -36,6 +37,7 @@ displayLanguageSelector = false
 
 [macos]
 minimumSystemVersion = "12.0"
+infoPlistPath = "packaging/macos/Info.plist"
 
 [dmg]
 windowSize = { width = 660, height = 400 }

@@ -9,6 +9,9 @@ use std::sync::Arc;
 pub const LEGACY_SLOT_COUNT: usize = 5;
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FONT_FAMILY: &str = ".SystemUIFont";
+#[cfg(not(target_os = "macos"))]
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 pub const MIN_FONT_SIZE: f32 = 11.0;
@@ -1331,8 +1334,10 @@ impl StorageBackend for WorkspaceStorage {
     }
 }
 
-/// Resolves `%LOCALAPPDATA%\Scratchpad` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)` on Windows
-/// instead of trusting mutable environment variables.
+/// Resolves the platform-native application data directory for Scratchpad:
+/// - Windows: `%LOCALAPPDATA%\Scratchpad` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)`
+/// - macOS: `~/Library/Application Support/Scratchpad`
+/// - Linux/other Unix: `$XDG_DATA_HOME/scratchpad` or `~/.local/share/scratchpad`
 pub fn default_storage_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -1349,11 +1354,49 @@ pub fn default_storage_dir() -> PathBuf {
                 }
             }
         }
+        return std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Scratchpad");
     }
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Scratchpad")
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Scratchpad");
+        }
+        // Fallback via POSIX passwd entry if HOME is unset (e.g. LaunchAgent edge case).
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if !pw.is_null() && !(*pw).pw_dir.is_null() {
+                let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
+                if let Ok(home_str) = cstr.to_str()
+                    && !home_str.is_empty()
+                {
+                    return PathBuf::from(home_str)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("Scratchpad");
+                }
+            }
+        }
+        std::env::temp_dir().join("Scratchpad")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("scratchpad");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("scratchpad");
+        }
+        std::env::temp_dir().join("scratchpad")
+    }
 }
 
 #[cfg(test)]

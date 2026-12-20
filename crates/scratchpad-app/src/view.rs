@@ -1,4 +1,5 @@
 use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
+use crate::settings_view::SettingsSection;
 use crate::syntax::HighlightCache;
 use crate::theme::{Theme, as_hsla};
 use async_channel::Sender;
@@ -106,6 +107,100 @@ actions!(
 );
 
 pub fn bind_scratchpad_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, Some("Scratchpad")),
+        KeyBinding::new("delete", Delete, Some("Scratchpad")),
+        KeyBinding::new("alt-backspace", BackspaceWord, Some("Scratchpad")),
+        KeyBinding::new("alt-delete", DeleteWord, Some("Scratchpad")),
+        KeyBinding::new("enter", Enter, Some("Scratchpad")),
+        KeyBinding::new("shift-enter", SoftBreak, Some("Scratchpad")),
+        KeyBinding::new("left", MoveLeft, Some("Scratchpad")),
+        KeyBinding::new("right", MoveRight, Some("Scratchpad")),
+        KeyBinding::new("alt-left", MoveWordLeft, Some("Scratchpad")),
+        KeyBinding::new("alt-right", MoveWordRight, Some("Scratchpad")),
+        KeyBinding::new("up", MoveUp, Some("Scratchpad")),
+        KeyBinding::new("down", MoveDown, Some("Scratchpad")),
+        KeyBinding::new("shift-left", SelectLeft, Some("Scratchpad")),
+        KeyBinding::new("shift-right", SelectRight, Some("Scratchpad")),
+        KeyBinding::new("alt-shift-left", SelectWordLeft, Some("Scratchpad")),
+        KeyBinding::new("alt-shift-right", SelectWordRight, Some("Scratchpad")),
+        KeyBinding::new("shift-up", SelectUp, Some("Scratchpad")),
+        KeyBinding::new("shift-down", SelectDown, Some("Scratchpad")),
+        KeyBinding::new("home", LineStart, Some("Scratchpad")),
+        KeyBinding::new("end", LineEnd, Some("Scratchpad")),
+        KeyBinding::new("cmd-left", LineStart, Some("Scratchpad")),
+        KeyBinding::new("cmd-right", LineEnd, Some("Scratchpad")),
+        KeyBinding::new("ctrl-a", LineStart, Some("Scratchpad")),
+        KeyBinding::new("ctrl-e", LineEnd, Some("Scratchpad")),
+        KeyBinding::new("shift-home", SelectLineStart, Some("Scratchpad")),
+        KeyBinding::new("shift-end", SelectLineEnd, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-left", SelectLineStart, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-right", SelectLineEnd, Some("Scratchpad")),
+        KeyBinding::new("cmd-up", DocStart, Some("Scratchpad")),
+        KeyBinding::new("cmd-down", DocEnd, Some("Scratchpad")),
+        KeyBinding::new("cmd-home", DocStart, Some("Scratchpad")),
+        KeyBinding::new("cmd-end", DocEnd, Some("Scratchpad")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Scratchpad")),
+        KeyBinding::new("cmd-b", ToggleBold, Some("Scratchpad")),
+        KeyBinding::new("cmd-i", ToggleItalic, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-s", ToggleStrike, Some("Scratchpad")),
+        KeyBinding::new("cmd-e", ToggleCode, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-e", ToggleCodeBlock, Some("Scratchpad")),
+        KeyBinding::new("cmd-`", ToggleCode, Some("Scratchpad")),
+        KeyBinding::new("cmd-\\", ClearFormatting, Some("Scratchpad")),
+        KeyBinding::new("cmd-alt-1", Heading1, Some("Scratchpad")),
+        KeyBinding::new("cmd-alt-2", Heading2, Some("Scratchpad")),
+        KeyBinding::new("cmd-alt-3", Heading3, Some("Scratchpad")),
+        KeyBinding::new("cmd-alt-0", Paragraph, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-8", BulletList, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-7", NumberedList, Some("Scratchpad")),
+        KeyBinding::new("cmd-l", Checklist, Some("Scratchpad")),
+        KeyBinding::new("cmd-enter", ToggleChecklistOrOpenLink, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-.", Blockquote, Some("Scratchpad")),
+        KeyBinding::new("tab", Indent, Some("Scratchpad")),
+        KeyBinding::new("shift-tab", Outdent, Some("Scratchpad")),
+        KeyBinding::new("alt-up", MoveLineUp, Some("Scratchpad")),
+        KeyBinding::new("alt-down", MoveLineDown, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-k", DeleteLine, Some("Scratchpad")),
+        KeyBinding::new("cmd-z", Undo, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-z", Redo, Some("Scratchpad")),
+        KeyBinding::new("cmd-c", Copy, Some("Scratchpad")),
+        KeyBinding::new("cmd-x", Cut, Some("Scratchpad")),
+        KeyBinding::new("cmd-v", Paste, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-v", PasteRaw, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-c", CopyAllMarkdown, Some("Scratchpad")),
+        KeyBinding::new("cmd-alt-c", CopyAllPlain, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-backspace", ClearTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-delete", ClearTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-f", OpenFind, Some("Scratchpad")),
+        KeyBinding::new("cmd-k", OpenLinkPill, Some("Scratchpad")),
+        KeyBinding::new("cmd-,", OpenSettings, Some("Scratchpad")),
+        KeyBinding::new("escape", EscapeAction, Some("Scratchpad")),
+        KeyBinding::new("cmd-w", DismissWindow, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-p", TogglePin, Some("Scratchpad")),
+        KeyBinding::new("cmd-t", NewTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-w", CloseTab, Some("Scratchpad")),
+        KeyBinding::new("f2", RenameTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-pageup", MoveTabLeft, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-pagedown", MoveTabRight, Some("Scratchpad")),
+        KeyBinding::new("cmd-1", Tab1, Some("Scratchpad")),
+        KeyBinding::new("cmd-2", Tab2, Some("Scratchpad")),
+        KeyBinding::new("cmd-3", Tab3, Some("Scratchpad")),
+        KeyBinding::new("cmd-4", Tab4, Some("Scratchpad")),
+        KeyBinding::new("cmd-5", Tab5, Some("Scratchpad")),
+        KeyBinding::new("cmd-6", Tab6, Some("Scratchpad")),
+        KeyBinding::new("cmd-7", Tab7, Some("Scratchpad")),
+        KeyBinding::new("cmd-8", Tab8, Some("Scratchpad")),
+        KeyBinding::new("cmd-9", Tab9, Some("Scratchpad")),
+        KeyBinding::new("ctrl-tab", NextTab, Some("Scratchpad")),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-]", NextTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-shift-[", PrevTab, Some("Scratchpad")),
+        KeyBinding::new("cmd-q", QuitApp, Some("Scratchpad")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("Scratchpad")),
         KeyBinding::new("delete", Delete, Some("Scratchpad")),
@@ -232,9 +327,10 @@ pub struct SharedAppState {
     pub in_size_move: Mutex<Arc<AtomicBool>>,
     pub pending_pos_cmd: Mutex<Option<PositionCommand>>,
     pub pos_wake_tx: Sender<()>,
-    pub open_settings_tx: Sender<()>,
+    pub open_settings_tx: Sender<Option<SettingsSection>>,
     pub idle_wake_tx: Sender<()>,
     pub last_dismiss_instant: Mutex<Option<Instant>>,
+    pub suppress_blur_until: Mutex<Option<Instant>>,
     pub render_count: AtomicUsize,
     pub last_render_qpc: AtomicI64,
 }
@@ -273,6 +369,8 @@ pub struct ScratchpadView {
     pub find_matches: Vec<MatchSpan>,
     pub active_find_index: usize,
     pub status_pill: Option<(String, Instant)>,
+    pub hotkey_error: Option<String>,
+    pub setup_banner_dismissed: bool,
     pub pinned: bool,
     pub pending_save_generation: u64,
     pub highlight_cache: Mutex<HighlightCache>,
@@ -300,7 +398,9 @@ impl ScratchpadView {
         *shared.active_tab_id.lock() = workspace.active_tab_id().as_str().to_owned();
         let meta = shared.snapshot_metadata();
 
-        let initial_status = hotkey_error.map(|msg| (msg, Instant::now()));
+        let initial_status = hotkey_error
+            .as_ref()
+            .map(|msg| (msg.clone(), Instant::now()));
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -321,6 +421,8 @@ impl ScratchpadView {
             find_matches: Vec::new(),
             active_find_index: 0,
             status_pill: initial_status,
+            hotkey_error,
+            setup_banner_dismissed: false,
             pending_save_generation: 0,
             highlight_cache: Mutex::new(HighlightCache::default()),
         }
@@ -667,10 +769,14 @@ impl ScratchpadView {
         ) else {
             return;
         };
-        let scale = window.scale_factor().max(0.5);
+        #[cfg(target_os = "macos")]
+        let coord_scale = 1.0_f32;
+        #[cfg(not(target_os = "macos"))]
+        let coord_scale = window.scale_factor().max(0.5);
+        let _ = window;
         let w = rect.width.max(1) as f32;
         let grab_frac_x = ((cx_px - rect.x) as f32 / w).clamp(0.0, 1.0);
-        let grab_offset_y_logical = ((cy_px - rect.y).max(0) as f32) / scale;
+        let grab_offset_y_logical = ((cy_px - rect.y).max(0) as f32) / coord_scale;
         self.drag_grab = Some((grab_frac_x, grab_offset_y_logical));
         self.shared.is_dragging.store(true, Ordering::Release);
     }
@@ -733,11 +839,15 @@ impl ScratchpadView {
         let (pos, affinity) = self
             .last_layout
             .hit_test_position_with_affinity(event.position);
-        if event.modifiers.control
+        let link_mod = if cfg!(target_os = "macos") {
+            event.modifiers.platform
+        } else {
+            event.modifiers.control
+        };
+        if link_mod
             && let Some(url) = self.workspace.active().blocks()[pos.block].link_at(pos.offset)
         {
-            #[cfg(windows)]
-            scratchpad_platform::windows_adapter::open_url_safe(url);
+            scratchpad_platform::current::open_url_safe(url);
             return;
         }
         self.is_selecting = true;
@@ -901,18 +1011,15 @@ impl ScratchpadView {
     }
 
     fn write_clipboard(&self, text: &str, cx: &mut Context<Self>) {
-        #[cfg(windows)]
+        let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
+        if scratchpad_platform::current::write_clipboard_text(
+            (hwnd != 0).then_some(hwnd),
+            text,
+            false,
+        )
+        .is_ok()
         {
-            let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
-            if scratchpad_platform::windows_adapter::write_clipboard_text(
-                (hwnd != 0).then_some(hwnd),
-                text,
-                false,
-            )
-            .is_ok()
-            {
-                return;
-            }
+            return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     }
@@ -1090,11 +1197,9 @@ impl EntityInputHandler for ScratchpadView {
 impl Render for ScratchpadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.render_count.fetch_add(1, Ordering::SeqCst);
-        #[cfg(windows)]
-        self.shared.last_render_qpc.store(
-            scratchpad_platform::windows_adapter::qpc_now(),
-            Ordering::SeqCst,
-        );
+        self.shared
+            .last_render_qpc
+            .store(scratchpad_platform::current::qpc_now(), Ordering::SeqCst);
 
         let is_focused = self.focus_handle.is_focused(window);
         let theme = self.theme.clone();
@@ -1105,6 +1210,9 @@ impl Render for ScratchpadView {
             theme.border_idle
         };
         let border_width = if is_hc { px(2.0) } else { px(1.0) };
+        let corner_radius = scratchpad_platform::current::window_corner_radius(
+            self.shared.raw_hwnd.load(Ordering::Acquire),
+        );
         let typography = EditorTypography::from(&self.metadata.settings);
 
         let active_idx = self.workspace.active_tab_index();
@@ -1167,7 +1275,12 @@ impl Render for ScratchpadView {
                         .role(accesskit::Role::Tab)
                         .aria_label(a11y_label)
                         .when(idx < 9, |el| {
-                            el.aria_keyshortcuts(format!("Control+{}", idx + 1))
+                            let prefix = if cfg!(target_os = "macos") {
+                                "Meta"
+                            } else {
+                                "Control"
+                            };
+                            el.aria_keyshortcuts(format!("{prefix}+{}", idx + 1))
                         })
                         .aria_selected(is_active)
                         .aria_position_in_set(idx + 1)
@@ -1246,7 +1359,11 @@ impl Render for ScratchpadView {
                             .id(SharedString::from(format!("close-tab-{idx}")))
                             .role(accesskit::Role::Button)
                             .aria_label(format!("Close {full_title}"))
-                            .aria_keyshortcuts("Control+Shift+W")
+                            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                "Meta+Shift+W"
+                            } else {
+                                "Control+Shift+W"
+                            })
                             .flex_none()
                             .size(px(24.0))
                             .rounded(px(4.0))
@@ -1294,7 +1411,11 @@ impl Render for ScratchpadView {
             .id("new-tab-btn")
             .role(accesskit::Role::Button)
             .aria_label("New tab")
-            .aria_keyshortcuts("Control+T")
+            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                "Meta+T"
+            } else {
+                "Control+T"
+            })
             .flex_none()
             .size(px(NEW_TAB_BUTTON_WIDTH_LOGICAL))
             .rounded(px(5.0))
@@ -1326,7 +1447,11 @@ impl Render for ScratchpadView {
             .id("settings-btn")
             .role(accesskit::Role::Button)
             .aria_label("Settings")
-            .aria_keyshortcuts("Control+,")
+            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                "Meta+,"
+            } else {
+                "Control+,"
+            })
             .flex_none()
             .size(px(SETTINGS_BUTTON_WIDTH_LOGICAL))
             .rounded(px(5.0))
@@ -1342,12 +1467,12 @@ impl Render for ScratchpadView {
             })
             .on_click(move |_, _, cx| {
                 ent_set.update(cx, |view, _| {
-                    let _ = view.shared.open_settings_tx.try_send(());
+                    let _ = view.shared.open_settings_tx.try_send(None);
                 });
             })
             .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
                 ent_set_a11y.update(cx, |view, _| {
-                    let _ = view.shared.open_settings_tx.try_send(());
+                    let _ = view.shared.open_settings_tx.try_send(None);
                 });
             })
             .child("\u{2699}\u{fe0e}");
@@ -1490,13 +1615,11 @@ impl Render for ScratchpadView {
             .aria_label("Scratchpad editor")
             .key_context("Scratchpad")
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.bg)
-            .border(border_width)
-            .border_color(border_color)
-            .rounded(px(8.0))
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
@@ -1696,8 +1819,7 @@ impl Render for ScratchpadView {
             .on_action(cx.listener(|v, _: &ToggleChecklistOrOpenLink, w, cx| {
                 if let Some(url) = v.workspace.active().link_at_caret() {
                     let url = url.to_owned();
-                    #[cfg(windows)]
-                    scratchpad_platform::windows_adapter::open_url_safe(&url);
+                    scratchpad_platform::current::open_url_safe(&url);
                     return;
                 }
                 if v.workspace.active_mut().toggle_checklist_checked() {
@@ -1768,7 +1890,14 @@ impl Render for ScratchpadView {
             .on_action(cx.listener(|v, _: &ClearTab, w, cx| {
                 if v.workspace.active_mut().clear_slot() {
                     v.on_mutated(w, cx);
-                    v.set_status("Cleared — Ctrl+Z to undo", cx);
+                    v.set_status(
+                        if cfg!(target_os = "macos") {
+                            "Cleared — ⌘Z to undo"
+                        } else {
+                            "Cleared — Ctrl+Z to undo"
+                        },
+                        cx,
+                    );
                 }
             }))
             .on_action(cx.listener(|v, _: &OpenFind, _, cx| {
@@ -1783,7 +1912,7 @@ impl Render for ScratchpadView {
                 cx.notify();
             }))
             .on_action(cx.listener(|v, _: &OpenSettings, _, _cx| {
-                let _ = v.shared.open_settings_tx.try_send(());
+                let _ = v.shared.open_settings_tx.try_send(None);
             }))
             .on_action(cx.listener(Self::handle_escape))
             .on_action(cx.listener(|v, _: &DismissWindow, _, cx| {
@@ -1856,12 +1985,11 @@ impl Render for ScratchpadView {
                     .id("scratchpad-app-bar")
                     .h(px(DRAG_BAR_HEIGHT_LOGICAL))
                     .w_full()
-                    .px(px(8.0))
+                    .px(px(10.0))
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap(px(APP_BAR_GAP_LOGICAL))
-                    .bg(theme.bg)
                     .border_b_1()
                     .border_color(if is_hc {
                         theme.border_control
@@ -1890,6 +2018,93 @@ impl Render for ScratchpadView {
                     .child(new_tab_btn)
                     .child(settings_btn)
                     .child(drag_handle),
+            )
+            // Non-blocking macOS setup/conflict banner when global shortcut needs attention
+            .when_some(
+                (!self.setup_banner_dismissed)
+                    .then(|| self.hotkey_error.clone())
+                    .flatten(),
+                |this, err| {
+                    let ent_fix = cx.entity().clone();
+                    let ent_dismiss = ent_fix.clone();
+                    this.child(
+                        div()
+                            .id("setup-attention-banner")
+                            .role(accesskit::Role::Alert)
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .bg(theme.surface_elevated)
+                            .border_b_1()
+                            .border_color(theme.error_text)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .text_size(px(11.5))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_color(theme.error_text)
+                                    .child(err),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("setup-banner-fix-btn")
+                                            .role(accesskit::Role::Button)
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .cursor_pointer()
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_text)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                ent_fix.update(cx, |v, _| {
+                                                    #[cfg(target_os = "macos")]
+                                                    let target = Some(SettingsSection::Permissions);
+                                                    #[cfg(not(target_os = "macos"))]
+                                                    let target =
+                                                        Some(SettingsSection::ShortcutsPrivacy);
+                                                    let _ =
+                                                        v.shared.open_settings_tx.try_send(target);
+                                                });
+                                            })
+                                            .child("Fix setup"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("setup-banner-dismiss-btn")
+                                            .role(accesskit::Role::Button)
+                                            .aria_label("Dismiss notice")
+                                            .px(px(4.0))
+                                            .cursor_pointer()
+                                            .text_color(theme.text_muted)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                ent_dismiss.update(cx, |v, cx| {
+                                                    v.setup_banner_dismissed = true;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child("×"),
+                                    ),
+                            ),
+                    )
+                },
             )
             // Main distraction-free writing canvas
             .child(
@@ -1944,6 +2159,15 @@ impl Render for ScratchpadView {
                             .text_color(theme.text_muted)
                             .child(status_text),
                     ),
+            )
+            // Seamless outer border overlay matching native window corner radius (painted above children)
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(px(corner_radius))
+                    .border(border_width)
+                    .border_color(border_color),
             )
     }
 }

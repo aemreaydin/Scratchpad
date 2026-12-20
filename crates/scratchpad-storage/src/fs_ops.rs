@@ -50,10 +50,34 @@ pub mod posix_fs {
     use super::*;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Seek, SeekFrom, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    #[cfg(unix)]
+    use std::os::unix::io::AsRawFd;
 
     pub struct PosixFs;
     struct PosixLock(#[allow(dead_code)] File);
     impl LockGuard for PosixLock {}
+
+    fn sync_file_durable(file: &File) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS APFS/HFS+, F_FULLFSYNC flushes through drive write caches.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) };
+            if rc == 0 {
+                return Ok(());
+            }
+        }
+        file.sync_all()
+    }
+
+    fn sync_parent_dir(path: &Path) {
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+    }
 
     struct PosixWal(File);
     impl WalHandle for PosixWal {
@@ -66,12 +90,12 @@ pub mod posix_fs {
         fn append_and_sync(&mut self, frame: &[u8]) -> io::Result<()> {
             self.0.seek(SeekFrom::End(0))?;
             self.0.write_all(frame)?;
-            self.0.sync_all()
+            sync_file_durable(&self.0)
         }
         fn truncate_and_sync(&mut self, new_len: u64) -> io::Result<()> {
             self.0.set_len(new_len)?;
             self.0.seek(SeekFrom::Start(new_len))?;
-            self.0.sync_all()
+            sync_file_durable(&self.0)
         }
         fn file_len(&mut self) -> io::Result<u64> {
             Ok(self.0.metadata()?.len())
@@ -80,7 +104,16 @@ pub mod posix_fs {
 
     impl FsOps for PosixFs {
         fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
-            std::fs::create_dir_all(dir)
+            #[cfg(unix)]
+            {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(dir)
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::create_dir_all(dir)
+            }
         }
         fn is_reparse_point(&self, path: &Path) -> io::Result<bool> {
             match std::fs::symlink_metadata(path) {
@@ -114,22 +147,30 @@ pub mod posix_fs {
             path: &Path,
             payload: &[u8],
         ) -> io::Result<Box<dyn LockGuard>> {
-            let mut f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(path)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts.open(path)?;
+            #[cfg(unix)]
+            {
+                let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             f.set_len(0)?;
+            f.seek(SeekFrom::Start(0))?;
             f.write_all(payload)?;
-            f.sync_all()?;
+            sync_file_durable(&f)?;
             Ok(Box::new(PosixLock(f)))
         }
         fn open_wal(&self, path: &Path) -> io::Result<Box<dyn WalHandle>> {
-            let f = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(path)?;
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let f = opts.open(path)?;
             Ok(Box::new(PosixWal(f)))
         }
         fn write_and_atomic_replace(
@@ -138,21 +179,31 @@ pub mod posix_fs {
             target: &Path,
             data: &[u8],
         ) -> io::Result<()> {
-            let mut f = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            let mut f = opts.open(tmp)?;
             f.write_all(data)?;
-            f.sync_all()?;
+            sync_file_durable(&f)?;
             drop(f);
-            std::fs::rename(tmp, target)
+            std::fs::rename(tmp, target)?;
+            sync_parent_dir(target);
+            Ok(())
         }
         fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {
             if std::fs::hard_link(src, tmp_link).is_ok() {
-                return std::fs::rename(tmp_link, dst);
+                std::fs::rename(tmp_link, dst)?;
+                sync_parent_dir(dst);
+                return Ok(());
             }
             let data = std::fs::read(src)?;
             self.write_and_atomic_replace(tmp_link, dst, &data)
         }
         fn move_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
-            std::fs::rename(src, dst)
+            std::fs::rename(src, dst)?;
+            sync_parent_dir(dst);
+            Ok(())
         }
     }
 }

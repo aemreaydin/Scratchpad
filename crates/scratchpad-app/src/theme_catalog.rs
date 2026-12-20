@@ -1004,9 +1004,6 @@ fn slugify_stem(stem: &str) -> String {
 }
 
 fn is_reparse_point_meta(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -1015,7 +1012,7 @@ fn is_reparse_point_meta(meta: &std::fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Loads optional user-supplied Ghostty or VS Code JSON theme files from `dir`.

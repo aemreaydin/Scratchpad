@@ -79,19 +79,10 @@ fn normalize_custom_title(raw: Option<String>) -> Option<String> {
 }
 
 /// Derives a normalized tab title from document blocks without mutating document state.
-/// Preference: first non-empty `Heading`, then first non-empty non-`HorizontalRule` block,
-/// else `"Untitled"`.
+/// Uses the first non-empty `Heading` block (`#`, `##`, `###`), otherwise `"Untitled"`.
 pub fn derive_tab_title(blocks: &[Block]) -> String {
     for block in blocks {
         if matches!(block.kind, BlockKind::Heading(_)) {
-            let norm = normalize_title_whitespace(&block.text);
-            if !norm.is_empty() {
-                return norm;
-            }
-        }
-    }
-    for block in blocks {
-        if block.kind != BlockKind::HorizontalRule {
             let norm = normalize_title_whitespace(&block.text);
             if !norm.is_empty() {
                 return norm;

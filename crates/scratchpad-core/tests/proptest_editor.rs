@@ -311,13 +311,19 @@ fn tab_title_derivation_handles_headings_whitespace_empty_and_unicode() {
     let md = "\n\n#   \n\nIntro paragraph\n\n## **Actual**\t\t`Title`  ";
     assert_eq!(derive_tab_title(&from_markdown(md)), "Actual Title");
 
-    // Non-heading note uses first non-empty paragraph (with inline marks stripped by parser).
+    // Non-heading note remains "Untitled" until a heading is added or the tab is manually renamed.
     let plain = "\n\nFirst *note* line\nSecond line";
-    assert_eq!(derive_tab_title(&from_markdown(plain)), "First note line");
+    assert_eq!(
+        derive_tab_title(&from_markdown(plain)),
+        DEFAULT_NEW_TAB_TITLE
+    );
 
-    // Empty heading only falls back to body text.
+    // Empty heading without another heading stays "Untitled" instead of pulling body text.
     let empty_h = "#    \nBody fallback";
-    assert_eq!(derive_tab_title(&from_markdown(empty_h)), "Body fallback");
+    assert_eq!(
+        derive_tab_title(&from_markdown(empty_h)),
+        DEFAULT_NEW_TAB_TITLE
+    );
 
     // Grapheme-safe truncation on CJK, combining marks, and ZWJ emoji.
     let unicode = "# 👨‍👩‍👧‍👦 e\u{0301} 日本語テスト headings";
@@ -817,4 +823,49 @@ fn outdent_clears_ime_marked_range_without_panicking() {
     doc.replace_and_mark_global_utf16_range(None, "にほんご", None);
     doc.assert_invariants();
     assert_eq!(doc.blocks()[0].text, "にほんごにほんご");
+}
+
+#[test]
+fn select_all_delete_resets_heading_to_empty_paragraph_and_retrigger_strips_hashes() {
+    // Select-all + Backspace on a heading resets the document to a clean empty paragraph.
+    let mut doc = SlotDocument::from_markdown("# Old Title\nBody");
+    doc.select_all();
+    doc.backspace();
+    assert_eq!(doc.blocks().len(), 1);
+    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
+    assert!(doc.is_empty());
+
+    // Select-all + Delete behaves the same way.
+    let mut doc2 = SlotDocument::from_markdown("# Title");
+    doc2.select_all();
+    doc2.delete();
+    assert_eq!(doc2.blocks()[0].kind, BlockKind::Paragraph);
+    assert!(doc2.is_empty());
+
+    // Word-backspace on a single-word heading preserves the Heading kind so retyping stays a heading.
+    let mut doc3 = SlotDocument::from_markdown("# Title");
+    doc3.move_doc_end(false);
+    doc3.backspace_word();
+    assert_eq!(doc3.blocks()[0].kind, BlockKind::Heading(1));
+    assert_eq!(doc3.blocks()[0].text, "");
+
+    // Typing "# Sample" into an already-empty Heading strips "# " instead of storing literal "# Sample".
+    doc3.insert_text("#");
+    let triggered = doc3.insert_text(" ");
+    assert!(triggered.trigger_fired);
+    assert_eq!(doc3.blocks()[0].kind, BlockKind::Heading(1));
+    assert_eq!(doc3.blocks()[0].text, "");
+    doc3.insert_text("Sample");
+    assert_eq!(doc3.blocks()[0].text, "Sample");
+    assert_eq!(doc3.to_markdown(), "# Sample");
+
+    // Re-triggering with "## " inside a Heading switches level and supports 1-step Undo.
+    let mut doc4 = SlotDocument::from_markdown("# ");
+    doc4.insert_text("##");
+    assert!(doc4.insert_text(" ").trigger_fired);
+    assert_eq!(doc4.blocks()[0].kind, BlockKind::Heading(2));
+    assert_eq!(doc4.blocks()[0].text, "");
+    assert!(doc4.undo());
+    assert_eq!(doc4.blocks()[0].kind, BlockKind::Heading(1));
+    assert_eq!(doc4.blocks()[0].text, "## ");
 }
