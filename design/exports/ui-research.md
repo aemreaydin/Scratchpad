@@ -15,7 +15,7 @@
 | **Perplexity** | Web (Flow) | Changing answer font | `https://mobbin.com/flows/9bb26cc6-b210-4264-92a7-a2814eacf7ee` | Immediate live application on font choice without a modal Save/Apply button. |
 | **Obvious** | Web (Flow) | Updating reading preferences | `https://mobbin.com/flows/59355c5f-4ca2-4fff-afd6-1810d74a296a` | Instant theme/typography feedback paired directly with readable preview text. |
 
-*(Note: Raycast and Tot are not present in Mobbin's catalog; patterns were grounded solely in the fetched references above and the competitive audit in `docs/architecture-and-reviews.md`.)*
+*(Note: Raycast and Tot are not present in Mobbin's catalog; patterns were grounded solely in the fetched references above.)*
 
 ## Exported FigCraft Artifacts
 

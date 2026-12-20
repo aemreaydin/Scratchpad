@@ -1,10 +1,10 @@
 use thiserror::Error;
 
 #[cfg(windows)]
-pub mod windows_adapter;
+pub mod windows;
 
 #[cfg(target_os = "macos")]
-pub mod macos_adapter;
+pub mod macos;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyModifiers {
@@ -711,10 +711,10 @@ pub fn is_allowed_external_url(url: &str) -> bool {
         && !trimmed.chars().any(|c| c.is_control())
 }
 
-/// Unified platform facade selecting the active OS adapter (`windows_adapter` or `macos_adapter`).
+/// Unified platform facade selecting the active OS adapter (`windows` or `macos`).
 #[cfg(windows)]
 pub mod current {
-    pub use crate::windows_adapter::{
+    pub use crate::windows::{
         HotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
         Win32WindowController as PlatformWindowController,
         WindowsStartupRegistrar as PlatformStartupRegistrar, init_process_windows as init_process,
@@ -761,7 +761,7 @@ pub mod current {
 
 #[cfg(target_os = "macos")]
 pub mod current {
-    pub use crate::macos_adapter::{
+    pub use crate::macos::{
         HotkeyService, MacStartupRegistrar as PlatformStartupRegistrar,
         MacWindowController as PlatformWindowController, SingleInstanceGuard,
         SingleInstanceOutcome, init_process_macos as init_process,

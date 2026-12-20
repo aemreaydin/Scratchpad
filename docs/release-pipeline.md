@@ -20,7 +20,7 @@ Packaging uses a single cross-platform [Packager.toml](../Packager.toml) driven 
 | Platform | Formats | Config | CI status |
 |---|---|---|---|
 | Windows | NSIS per-user installer (`currentUser`, no UAC) | `packaging/nsis/installer.nsi` | Active in `release.yml` |
-| macOS | `.app` + `.dmg` | `[macos]`, `[dmg]` | Ready once `#[cfg(not(windows))]` adapters land |
+| macOS | `.app` + `.dmg` | `[macos]`, `[dmg]`, `scripts/bundle-macos.sh` | Native macOS CI active (`check-macos` in `ci.yml`); local signed `.app` via `scripts/bundle-macos.sh` |
 | Linux | `.deb` + `.AppImage` | `[linux]`, `[deb]`, `[appimage]` | Ready once `#[cfg(not(windows))]` adapters land |
 
 `Packager.toml` keeps `version` as pure SemVer (`0.1.0`, no `+sha`) to satisfy NSIS numeric version checks. Exact commit SHA and build metadata live in `scratchpad.exe` PE `VERSIONINFO` and `--version`.

@@ -299,7 +299,13 @@ async fn open_popup_window(
                     px(MIN_POPUP_HEIGHT_LOGICAL),
                 )),
                 titlebar: None,
-                kind: WindowKind::PopUp,
+                kind: if cfg!(target_os = "macos") {
+                    // Use a real NSWindow on macOS (not NonactivatingPanel NSPanel) so clicking a
+                    // pinned/unfocused window reliably activates the app and becomes the key window.
+                    WindowKind::Normal
+                } else {
+                    WindowKind::PopUp
+                },
                 is_resizable: true,
                 is_minimizable: false,
                 focus: open_visible,
@@ -925,8 +931,7 @@ fn main() {
         let settings_slot = settings_window.clone();
         let hk_err_main = hk_err_for_run.clone();
         #[cfg(target_os = "macos")]
-        let start_hidden =
-            cli.start_hidden || scratchpad_platform::macos_adapter::launched_as_login_item();
+        let start_hidden = cli.start_hidden || scratchpad_platform::macos::launched_as_login_item();
         #[cfg(not(target_os = "macos"))]
         let start_hidden = cli.start_hidden;
 
@@ -1131,7 +1136,7 @@ fn main() {
                     }
                     let vis = shared_main.controller.visibility_state(hwnd);
                     #[cfg(target_os = "macos")]
-                    let is_fg = prev_fg == 0;
+                    let is_fg = prev_fg == 0 && scratchpad_platform::macos::is_window_key(hwnd);
                     #[cfg(not(target_os = "macos"))]
                     let is_fg = prev_fg == hwnd;
                     match vis {

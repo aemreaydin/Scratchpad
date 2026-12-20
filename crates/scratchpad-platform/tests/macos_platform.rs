@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use scratchpad_platform::macos_adapter::{
+use scratchpad_platform::macos::{
     MacStartupRegistrar, SingleInstanceGuard, SingleInstanceOutcome, appkit_rect_to_top_left,
     init_process_macos, process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now,
     query_accessibility_settings, query_system_integration, render_launch_agent_plist,

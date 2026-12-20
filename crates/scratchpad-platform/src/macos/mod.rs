@@ -1398,6 +1398,11 @@ pub fn top_left_rect_to_appkit(rect: PhysicalRect, primary_height: f64) -> (f64,
     (x, y, w, h)
 }
 
+/// Returns `true` when the given `NSWindow` is currently macOS's key window.
+pub fn is_window_key(raw_handle: isize) -> bool {
+    unsafe { ns_window_ref(raw_handle) }.is_some_and(|win| win.isKeyWindow())
+}
+
 /// Returns the native corner radius (in logical points) of the given `NSWindow`.
 /// Queries AppKit's `_cornerRadius` when available (`16.0` on macOS 26+, `10.0` on macOS 12–15).
 pub fn window_corner_radius(raw_handle: isize) -> f32 {

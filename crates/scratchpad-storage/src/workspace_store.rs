@@ -1354,10 +1354,10 @@ pub fn default_storage_dir() -> PathBuf {
                 }
             }
         }
-        return std::env::var_os("LOCALAPPDATA")
+        std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join("Scratchpad");
+            .join("Scratchpad")
     }
     #[cfg(target_os = "macos")]
     {

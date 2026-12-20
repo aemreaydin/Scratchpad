@@ -587,6 +587,24 @@ impl ScratchpadView {
         }
     }
 
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        *self.shared.pinned.lock() = self.pinned;
+        let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            self.shared.controller.set_always_on_top(hwnd, self.pinned);
+        }
+        self.persist_metadata_bg(cx);
+        self.set_status(
+            if self.pinned {
+                "Pinned on top"
+            } else {
+                "Unpinned"
+            },
+            cx,
+        );
+    }
+
     fn dismiss_self(&mut self, cx: &mut Context<Self>) {
         let tab_id = self.workspace.active_tab_id().as_str().to_owned();
         let md = self.workspace.active().to_markdown();
@@ -1220,17 +1238,12 @@ impl Render for ScratchpadView {
         let words = self.workspace.active().word_count();
         let chars = self.workspace.active().char_count();
         let pinned = self.pinned;
+        let show_pinned_pill = pinned && self.status_pill.is_none();
         let status_text = self
             .status_pill
             .as_ref()
             .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| {
-                if pinned {
-                    format!("Pinned · {words}w · {chars}c")
-                } else {
-                    format!("{words}w · {chars}c")
-                }
-            });
+            .unwrap_or_else(|| format!("{words}w · {chars}c"));
 
         let tab_items = (0..tab_count).map(|idx| {
             let is_active = idx == active_idx;
@@ -1623,6 +1636,20 @@ impl Render for ScratchpadView {
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
+            .capture_any_mouse_down(cx.listener(|v, _, window, cx| {
+                if !window.is_window_active() {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let hwnd = v.shared.raw_hwnd.load(Ordering::Acquire);
+                        if hwnd != 0 {
+                            v.shared.controller.show_and_focus(hwnd);
+                        }
+                    }
+                    cx.activate(true);
+                    window.activate_window();
+                    window.focus(&v.focus_handle, cx);
+                }
+            }))
             .on_action(cx.listener(Self::handle_backspace))
             .on_action(cx.listener(|v, _: &Delete, w, cx| {
                 if v.workspace.active_mut().delete().mutated {
@@ -1919,21 +1946,7 @@ impl Render for ScratchpadView {
                 v.dismiss_self(cx);
             }))
             .on_action(cx.listener(|v, _: &TogglePin, _, cx| {
-                v.pinned = !v.pinned;
-                *v.shared.pinned.lock() = v.pinned;
-                let hwnd = v.shared.raw_hwnd.load(Ordering::Acquire);
-                if hwnd != 0 {
-                    v.shared.controller.set_always_on_top(hwnd, v.pinned);
-                }
-                v.persist_metadata_bg(cx);
-                v.set_status(
-                    if v.pinned {
-                        "Pinned on top"
-                    } else {
-                        "Unpinned"
-                    },
-                    cx,
-                );
+                v.toggle_pin(cx);
             }))
             .on_action(cx.listener(|v, _: &NewTab, w, cx| v.create_new_tab(w, cx)))
             .on_action(cx.listener(|v, _: &CloseTab, w, cx| {
@@ -2138,7 +2151,7 @@ impl Render for ScratchpadView {
                         )
                     }),
             )
-            // Non-interactive 22 px micro-footer (status / word & char count only)
+            // Slim 22 px micro-footer (clickable Unpin badge when pinned + word & char count)
             .child(
                 div()
                     .id("scratchpad-footer")
@@ -2148,9 +2161,38 @@ impl Render for ScratchpadView {
                     .min_w_0()
                     .px(px(18.0))
                     .flex()
+                    .flex_row()
                     .items_center()
                     .justify_end()
+                    .gap(px(8.0))
                     .overflow_hidden()
+                    .when(show_pinned_pill, |this| {
+                        let ent_unpin = cx.entity().clone();
+                        let ent_unpin_a11y = ent_unpin.clone();
+                        this.child(
+                            div()
+                                .id("footer-unpin-btn")
+                                .role(accesskit::Role::Button)
+                                .aria_label("Unpin window")
+                                .flex_none()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(theme.accent)
+                                .hover(|s| s.bg(theme.surface_elevated))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    ent_unpin.update(cx, |v, cx| v.toggle_pin(cx));
+                                })
+                                .on_a11y_action(accesskit::Action::Click, move |_, _, cx| {
+                                    ent_unpin_a11y.update(cx, |v, cx| v.toggle_pin(cx));
+                                })
+                                .child("Pinned ×"),
+                        )
+                    })
                     .child(
                         div()
                             .min_w_0()
