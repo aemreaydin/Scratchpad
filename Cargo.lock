@@ -6437,6 +6437,8 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "proptest",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.62.2",

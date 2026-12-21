@@ -5,6 +5,10 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use scratchpad_app::settings_view::{SettingsSection, SettingsView, SystemIntegrationController};
 use scratchpad_app::theme::Theme;
+use scratchpad_app::update_service::{
+    InstallMode, UpdateController, UpdateState, UpdateUiMessage, VerifiedUpdateOffer,
+    new_update_channel,
+};
 use scratchpad_app::view::{PopoverMode, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use scratchpad_platform::{
     LogicalSize, PlatformError, StartupRegistrar, SystemIntegrationReport, SystemSettingsPane,
@@ -40,6 +44,41 @@ impl SystemIntegrationController for MockIntegrationController {
     }
 
     fn open_settings_pane(&self, _pane: SystemSettingsPane) {}
+}
+
+struct MockUpdateController;
+
+impl UpdateController for MockUpdateController {
+    fn install_mode(&self) -> InstallMode {
+        InstallMode::Unsupported
+    }
+    fn current_version(&self) -> &str {
+        "0.3.0"
+    }
+    fn start_check(
+        &self,
+        _settings: &AppSettings,
+        _manual: bool,
+        _tx: async_channel::Sender<UpdateUiMessage>,
+    ) {
+    }
+    fn start_download(
+        &self,
+        _offer: VerifiedUpdateOffer,
+        _tx: async_channel::Sender<UpdateUiMessage>,
+    ) {
+    }
+    fn start_install(
+        &self,
+        _staged_path: std::path::PathBuf,
+        _offer: VerifiedUpdateOffer,
+        _tx: async_channel::Sender<UpdateUiMessage>,
+    ) {
+    }
+    fn cancel(&self) {}
+    fn open_external_url(&self, _url: &str) -> bool {
+        true
+    }
 }
 
 impl StartupRegistrar for MockStartupRegistrar {
@@ -268,6 +307,8 @@ async fn settings_edits_theme_switch_and_error_states(cx: &mut TestAppContext) {
         fail_with: Some("permission denied"),
     });
     let integration: Arc<dyn SystemIntegrationController> = Arc::new(MockIntegrationController);
+    let update_ctrl: Arc<dyn UpdateController> = Arc::new(MockUpdateController);
+    let (update_tx, _update_rx) = new_update_channel();
 
     let (handle, view) = cx
         .update(|cx| {
@@ -281,6 +322,10 @@ async fn settings_edits_theme_switch_and_error_states(cx: &mut TestAppContext) {
                         Some("Hotkey conflict".to_owned()),
                         registrar,
                         integration,
+                        update_ctrl,
+                        update_tx,
+                        UpdateState::Idle,
+                        None,
                         on_apply,
                         on_close,
                         window,
@@ -326,6 +371,14 @@ async fn settings_edits_theme_switch_and_error_states(cx: &mut TestAppContext) {
         });
         window.render_frame(cx);
         assert!(window.try_find("hotkey-error-banner").is_some());
+
+        // Updates renders status card, toggles, and safe Releases link.
+        view.update(cx, |v, cx| v.select_section(SettingsSection::Updates, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("updates-status-card").is_some());
+        assert!(window.try_find("toggle-auto-check-updates").is_some());
+        assert!(window.try_find("toggle-prerelease-updates").is_some());
+        assert!(window.try_find("updates-releases-link").is_some());
     })
     .unwrap();
 

@@ -6,6 +6,10 @@ use scratchpad_app::settings_view::{
     SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
 };
 use scratchpad_app::theme::Theme;
+use scratchpad_app::update_service::{
+    LiveUpdateController, UpdateController, UpdateUiMessage, VerifiedUpdateOffer,
+    new_update_channel,
+};
 use scratchpad_app::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use scratchpad_platform::current::{
     HotkeyService, PlatformWindowController, SingleInstanceGuard, SingleInstanceOutcome,
@@ -420,6 +424,10 @@ async fn open_or_focus_settings_window(
     settings_slot: Arc<Mutex<Option<SettingsWindowSlot>>>,
     startup_registrar: Arc<dyn StartupRegistrar>,
     integration_controller: Arc<dyn SystemIntegrationController>,
+    update_controller: Arc<dyn UpdateController>,
+    update_tx: async_channel::Sender<UpdateUiMessage>,
+    update_state_slot: Arc<Mutex<scratchpad_app::update_service::UpdateState>>,
+    update_offer_slot: Arc<Mutex<Option<VerifiedUpdateOffer>>>,
     hotkey_label: String,
     hotkey_error_slot: Arc<Mutex<Option<String>>>,
     target_section: Option<SettingsSection>,
@@ -459,6 +467,8 @@ async fn open_or_focus_settings_window(
     let initial_settings = shared.settings.lock().clone().sanitized();
     let initial_section = target_section.unwrap_or(SettingsSection::Typography);
     let initial_hk_err = hotkey_error_slot.lock().clone();
+    let initial_update_state = update_state_slot.lock().clone();
+    let initial_update_offer = update_offer_slot.lock().clone();
     let shared_apply = shared.clone();
     let popup_apply = popup_slot.clone();
     let on_apply = Arc::new(
@@ -550,6 +560,10 @@ async fn open_or_focus_settings_window(
                             initial_hk_err,
                             startup_registrar,
                             integration_controller,
+                            update_controller,
+                            update_tx,
+                            initial_update_state,
+                            initial_update_offer,
                             on_apply,
                             on_close_for_view,
                             window,
@@ -715,6 +729,12 @@ fn main() {
             hotkey_error: hotkey_error_slot.clone(),
         });
     let (open_settings_tx, open_settings_rx) = async_channel::bounded::<Option<SettingsSection>>(4);
+    let (update_tx, update_rx) = new_update_channel();
+    let update_controller: Arc<dyn UpdateController> = Arc::new(LiveUpdateController::from_env());
+    let update_state_slot = Arc::new(Mutex::new(
+        scratchpad_app::update_service::UpdateState::Idle,
+    ));
+    let update_offer_slot: Arc<Mutex<Option<VerifiedUpdateOffer>>> = Arc::new(Mutex::new(None));
     let (idle_wake_tx, idle_wake_rx) = async_channel::bounded::<()>(4);
     let (pos_wake_tx, pos_wake_rx) = async_channel::bounded::<()>(1);
     let (resize_tx, resize_rx) = async_channel::bounded::<ResizeCommitEvent>(8);
@@ -974,6 +994,10 @@ fn main() {
         let slot_set = settings_window.clone();
         let reg_set = startup_registrar.clone();
         let int_set = integration_controller.clone();
+        let upd_ctrl_set = update_controller.clone();
+        let upd_tx_set = update_tx.clone();
+        let upd_state_set = update_state_slot.clone();
+        let upd_offer_set = update_offer_slot.clone();
         let hk_label_set = hotkey_label.clone();
         let hk_err_set = hk_err_for_run.clone();
         cx.spawn(async move |cx| {
@@ -985,6 +1009,10 @@ fn main() {
                     slot_set.clone(),
                     reg_set.clone(),
                     int_set.clone(),
+                    upd_ctrl_set.clone(),
+                    upd_tx_set.clone(),
+                    upd_state_set.clone(),
+                    upd_offer_set.clone(),
                     hk_label_set.clone(),
                     hk_err_set.clone(),
                     target_sec,
@@ -993,6 +1021,104 @@ fn main() {
             }
         })
         .detach();
+
+        // Update state-machine event pump (off the UI thread for all network/verify work).
+        let upd_shared_rx = shared_for_quit.clone();
+        let upd_settings_slot = settings_window.clone();
+        let upd_state_rx = update_state_slot.clone();
+        let upd_offer_rx = update_offer_slot.clone();
+        cx.spawn(async move |cx| {
+            while let Ok(msg) = update_rx.recv().await {
+                match msg {
+                    UpdateUiMessage::Event(evt) => {
+                        let next = {
+                            let mut st = upd_state_rx.lock();
+                            let n = scratchpad_app::update_service::transition_state(&st, evt);
+                            *st = n.clone();
+                            n
+                        };
+                        match &next {
+                            scratchpad_app::update_service::UpdateState::UpdateAvailable {
+                                offer,
+                            } => {
+                                *upd_offer_rx.lock() = Some((**offer).clone());
+                            }
+                            scratchpad_app::update_service::UpdateState::Idle
+                            | scratchpad_app::update_service::UpdateState::UpToDate { .. } => {
+                                *upd_offer_rx.lock() = None;
+                            }
+                            _ => {}
+                        }
+                        if let Some((sh, view)) = upd_settings_slot.lock().clone() {
+                            let _ = cx.update_window(sh, |_, _, cx| {
+                                view.update(cx, |v, cx| {
+                                    v.set_update_state(next, cx);
+                                });
+                            });
+                        }
+                    }
+                    UpdateUiMessage::PersistCheckMeta(meta_upd) => {
+                        {
+                            let mut s = upd_shared_rx.settings.lock();
+                            s.last_update_check_unix = Some(meta_upd.checked_at_unix);
+                            if meta_upd.etag.is_some() {
+                                s.last_update_etag = meta_upd.etag;
+                            }
+                            if let Some(seq) = meta_upd.manifest_seq {
+                                s.last_seen_manifest_seq = Some(
+                                    s.last_seen_manifest_seq.map_or(seq, |prev| prev.max(seq)),
+                                );
+                            }
+                            if let Some(ts) = meta_upd.manifest_timestamp {
+                                s.last_seen_manifest_timestamp = Some(
+                                    s.last_seen_manifest_timestamp
+                                        .map_or(ts, |prev| prev.max(ts)),
+                                );
+                            }
+                        }
+                        let meta = upd_shared_rx.snapshot_metadata();
+                        let storage = upd_shared_rx.storage.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let mut guard = storage.lock();
+                                let _ = guard.save_metadata(&meta);
+                            })
+                            .detach();
+                    }
+                    UpdateUiMessage::RequestQuit => {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        // Zero startup/background network traffic unless explicitly opted in.
+        if !cli.bench_latency {
+            let auto_armed = LiveUpdateController::should_auto_check(
+                &shared_for_quit.settings.lock(),
+                scratchpad_app::update_service::now_unix_secs(),
+            );
+            if auto_armed {
+                let upd_shared_auto = shared_for_quit.clone();
+                let upd_ctrl_auto = update_controller.clone();
+                let upd_tx_auto = update_tx.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(15))
+                        .await;
+                    let s_now = upd_shared_auto.settings.lock().clone();
+                    if LiveUpdateController::should_auto_check(
+                        &s_now,
+                        scratchpad_app::update_service::now_unix_secs(),
+                    ) {
+                        upd_ctrl_auto.start_check(&s_now, false, upd_tx_auto);
+                    }
+                })
+                .detach();
+            }
+        }
 
         cx.spawn(async move |cx| {
             let initial_hk_err = hk_err_main.lock().clone();
@@ -1103,6 +1229,10 @@ fn main() {
                                 settings_slot.clone(),
                                 startup_registrar.clone(),
                                 integration_controller.clone(),
+                                update_controller.clone(),
+                                update_tx.clone(),
+                                update_state_slot.clone(),
+                                update_offer_slot.clone(),
                                 hotkey_label.clone(),
                                 hk_err_main.clone(),
                                 None,
@@ -1122,6 +1252,10 @@ fn main() {
                                 settings_slot.clone(),
                                 startup_registrar.clone(),
                                 integration_controller.clone(),
+                                update_controller.clone(),
+                                update_tx.clone(),
+                                update_state_slot.clone(),
+                                update_offer_slot.clone(),
                                 hotkey_label.clone(),
                                 hk_err_main.clone(),
                                 sec,

@@ -22,7 +22,7 @@ cargo test --workspace --locked
 
 ## Non-Negotiable Invariants
 
-- **Zero network / telemetry:** Keep HTTP and network crates out of the workspace.
+- **Zero telemetry & network isolation:** Keep `scratchpad-core` and `scratchpad-storage` 100% network-free and keep third-party HTTP/TLS crates out of the workspace. The sole permitted outbound network path is opt-in update checking/download isolated in `scratchpad-platform::update` via native OS HTTPS (`WinHTTP` on Windows, ephemeral `NSURLSession` on macOS) with zero telemetry, no persistent install ID, no startup/background traffic unless `auto_check_updates = true`, and mandatory detached manifest signature verification.
 - **Privacy panic hook:** Keep `install_privacy_panic_hook()` first after `init_process()`; log only `<file>:<line>:<col>`, never payloads, document text, keystrokes, or clipboard data.
 - **External URLs:** Validate every URL with `is_allowed_external_url` (`https://`, `http://`, `mailto:` only; no NUL or control chars).
 - **ID & symlink safety:** Sanitize tab/theme IDs via `TabId::is_safe` / `is_safe_tab_id` / `is_valid_theme_id` (blocking `META`, `MANIFEST`, Windows device names) and reject symlinks/reparse points (`ReparsePointRejected`).

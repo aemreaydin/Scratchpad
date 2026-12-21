@@ -17,6 +17,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ExpectedVersion,
     [string]$ExpectedCommit = "",
+    [string]$OldInstallerPath = "",
+    [string]$OldVersion = "",
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\Scratchpad"),
     [string]$DataDir = (Join-Path $env:LOCALAPPDATA "Scratchpad"),
     [switch]$EmitStateDiff
@@ -118,8 +120,18 @@ try {
 
     $snapBefore = Get-OsSnapshot $InstallDir $DataDir
 
-    # 1. Fresh silent install (NSIS /S + opt-in /DESKTOP=1)
-    $rc1 = Invoke-InstallerWithTimeout $resolvedInstaller @("/S", "/DESKTOP=1") 60 "Fresh silent install"
+    # 1. Fresh silent install (N-1 installer if provided, otherwise target installer)
+    $seedInstaller = if (-not [string]::IsNullOrWhiteSpace($OldInstallerPath)) {
+        (Resolve-Path -LiteralPath $OldInstallerPath).Path
+    } else {
+        $resolvedInstaller
+    }
+    $installLabel = if (-not [string]::IsNullOrWhiteSpace($OldVersion)) {
+        "Fresh silent install (N-1 baseline $OldVersion)"
+    } else {
+        "Fresh silent install"
+    }
+    $rc1 = Invoke-InstallerWithTimeout $seedInstaller @("/S", "/DESKTOP=1") 60 $installLabel
     Assert ($rc1 -eq 0) "Fresh silent install exited 0 (got $rc1)"
     Assert (Test-Path -LiteralPath $exePath) "Installed binary exists at $exePath"
     Assert (Test-Path -LiteralPath $uninstPath) "Uninstaller exists at $uninstPath"
@@ -131,11 +143,14 @@ try {
     $subsystem = Get-PeSubsystem $exePath
     Assert ($subsystem -eq 2) "Installed exe PE subsystem is WINDOWS_GUI (2), got $subsystem"
 
-    # 3. Seed workspace data in %LOCALAPPDATA%\Scratchpad and enable HKCU\...\Run\Scratchpad
+    # 3. Seed workspace data + WAL sentinel in %LOCALAPPDATA%\Scratchpad and enable HKCU\...\Run\Scratchpad
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     $seedPath = Join-Path $DataDir "lifecycle-sentinel.md"
     $seedContent = "Scratchpad upgrade sentinel — preserve every byte 🚀`nversion=$ExpectedVersion`n"
     [System.IO.File]::WriteAllText($seedPath, $seedContent, [System.Text.UTF8Encoding]::new($false))
+    $walSeedPath = Join-Path $DataDir "lifecycle-sentinel.wal"
+    $walSeedBytes = [System.Text.Encoding]::UTF8.GetBytes("SPWL_LIFECYCLE_SENTINEL_V1")
+    [System.IO.File]::WriteAllBytes($walSeedPath, $walSeedBytes)
 
     $expectedRunCmd = "`"$exePath`" --start-hidden"
     New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Force | Out-Null
@@ -164,6 +179,10 @@ try {
     }
     Assert $relaunched "Scratchpad relaunched with active mutex after silent upgrade"
     Assert ([System.IO.File]::ReadAllText($seedPath, [System.Text.UTF8Encoding]::new($false)) -eq $seedContent) "Seeded user data preserved byte-for-byte across upgrade"
+    if ($null -ne $walSeedBytes) {
+        $walAfter = [System.IO.File]::ReadAllBytes($walSeedPath)
+        Assert (([System.Linq.Enumerable]::SequenceEqual($walSeedBytes, $walAfter))) "Seeded WAL sentinel preserved byte-for-byte across upgrade"
+    }
 
     # 6. Confirm PE FileVersion, --version, and quoted Run entry match
     $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
@@ -181,7 +200,10 @@ try {
     $psi.RedirectStandardOutput = $true
     $psi.CreateNoWindow = $true
     $vp = [System.Diagnostics.Process]::Start($psi)
-    $vp.WaitForExit(10000) | Out-Null
+    if (-not $vp.WaitForExit(10000)) {
+        try { $vp.Kill() } catch {}
+        throw "ASSERTION FAILED: Post-upgrade --version timed out after 10s"
+    }
     $verOut = $vp.StandardOutput.ReadToEnd().Trim()
     Assert ($vp.ExitCode -eq 0 -and $verOut -match ("^scratchpad " + [regex]::Escape($ExpectedVersion) + "\+")) "Post-upgrade --version '$verOut' matches '$ExpectedVersion'"
 
@@ -232,6 +254,9 @@ finally {
     $sentinel = Join-Path $DataDir "lifecycle-sentinel.md"
     if (Test-Path -LiteralPath $sentinel) {
         Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $walSeedBytes -and (Test-Path -LiteralPath $walSeedPath)) {
+        Remove-Item -LiteralPath $walSeedPath -Force -ErrorAction SilentlyContinue
     }
     if ($null -ne $preRunValue) {
         Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -Value $preRunValue -ErrorAction SilentlyContinue
