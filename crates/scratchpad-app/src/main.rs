@@ -8,16 +8,16 @@ use scratchpad_app::settings_view::{
 use scratchpad_app::theme::Theme;
 use scratchpad_app::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use scratchpad_platform::current::{
-    HotkeyService, PlatformStartupRegistrar, PlatformWindowController, SingleInstanceGuard,
-    SingleInstanceOutcome, init_process, install_popup_resize_hook, open_system_settings,
-    process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+    HotkeyService, PlatformWindowController, SingleInstanceGuard, SingleInstanceOutcome,
+    init_process, install_popup_resize_hook, open_system_settings, process_cpu_ms,
+    process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
     query_system_integration, request_accessibility_permission, request_running_instance_quit,
     write_cli_stdout,
 };
 use scratchpad_platform::{
     HotkeyEvent, HotkeySpec, LogicalSize, MIN_POPUP_HEIGHT_LOGICAL, MIN_POPUP_WIDTH_LOGICAL,
     ResizeCommitEvent, StartupRegistrar, SystemIntegrationReport, SystemSettingsPane,
-    VisibilityState, WindowAnchor, WindowController,
+    VisibilityState, WindowAnchor, WindowController, platform_startup_registrar,
 };
 use scratchpad_storage::{
     SavedWindowPos, StorageBackend, WindowCorner, WorkspaceStorage, default_storage_dir,
@@ -707,8 +707,7 @@ fn main() {
         }
     }
 
-    let startup_registrar: Arc<dyn StartupRegistrar> =
-        Arc::new(PlatformStartupRegistrar::default());
+    let startup_registrar = platform_startup_registrar();
     let integration_controller: Arc<dyn SystemIntegrationController> =
         Arc::new(LiveIntegrationController {
             hotkey_service: hotkey_service_slot.clone(),
