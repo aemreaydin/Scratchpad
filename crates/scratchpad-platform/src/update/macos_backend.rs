@@ -242,7 +242,8 @@ unsafe fn parse_http_completion(
     if !is_http {
         return Err(UpdateError::Network("non-HTTP response received".into()));
     }
-    let http: &NSHTTPURLResponse = &*(resp_obj as *const AnyObject).cast::<NSHTTPURLResponse>();
+    let http: &NSHTTPURLResponse =
+        unsafe { &*(resp_obj as *const AnyObject).cast::<NSHTTPURLResponse>() };
     let status = http.statusCode() as u16;
     let etag = http
         .valueForHTTPHeaderField(ns_string!("ETag"))
@@ -268,7 +269,7 @@ unsafe fn parse_http_completion(
     let body = if data.is_null() {
         Vec::new()
     } else {
-        let d = &*data;
+        let d = unsafe { &*data };
         if d.len() > max_bytes {
             return Err(UpdateError::Oversized);
         }
