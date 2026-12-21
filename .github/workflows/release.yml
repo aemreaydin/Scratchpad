@@ -231,9 +231,58 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  build-macos:
+    name: Build & Package macOS DMG (ad-hoc)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+
+      - name: Ensure Xcode Metal Toolchain is available
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+
+      - name: Bundle, ad-hoc sign, and package DMG
+        run: |
+          APP_VER="$(awk '/^\[workspace\.package\]/{p=1} p && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+          bash scripts/bundle-macos.sh release
+          codesign --verify --deep --strict dist/Scratchpad.app
+          DMG_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          cp -R dist/Scratchpad.app "$DMG_STAGE/Scratchpad.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_NAME="Scratchpad-${APP_VER}-macos-arm64.dmg"
+          hdiutil create -volname "Scratchpad" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/${DMG_NAME}"
+          (cd dist && shasum -a 256 "$DMG_NAME" > SHA256SUMS-macos.txt)
+          cat dist/SHA256SUMS-macos.txt
+
+      - name: Upload macOS release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle-macos
+          path: |
+            dist/Scratchpad-*-macos-arm64.dmg
+            dist/SHA256SUMS-macos.txt
+          if-no-files-found: error
+          retention-days: 30
+
   tag-sign-and-publish:
     name: Tag, Sign, Attest & Publish Release
-    needs: build-and-verify
+    needs: [build-and-verify, build-macos]
     if: github.event_name == 'push' && github.ref == 'refs/heads/master' && needs.build-and-verify.outputs.should_publish == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
@@ -256,6 +305,12 @@ jobs:
         uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
         with:
           name: release-bundle
+          path: dist
+
+      - name: Download macOS release bundle
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          name: release-bundle-macos
           path: dist
 
       - name: Guard against duplicate tag or published release
@@ -281,22 +336,23 @@ jobs:
       - name: Verify downloaded bundle integrity against SHA256SUMS.txt
         shell: pwsh
         run: |
-          $sums = Get-Content -Path "dist\SHA256SUMS.txt"
+          $sums = @(Get-Content -Path "dist\SHA256SUMS.txt") + @(Get-Content -Path "dist\SHA256SUMS-macos.txt")
           foreach ($line in $sums) {
             if ($line -match '^([0-9a-f]{64})  (.+)$') {
               $expected = $Matches[1]
               $file = Join-Path "dist" $Matches[2]
               if (-not (Test-Path -LiteralPath $file)) {
-                throw "Missing artifact listed in SHA256SUMS.txt: $file"
+                throw "Missing artifact listed in checksum file: $file"
               }
               $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
               if ($actual -ne $expected) {
                 throw "SHA-256 mismatch for $file (expected $expected, got $actual)"
               }
             } else {
-              throw "Malformed line in SHA256SUMS.txt: $line"
+              throw "Malformed line in checksum file: $line"
             }
           }
+          Remove-Item -LiteralPath "dist\SHA256SUMS-macos.txt" -Force
 
       - name: Authenticode signing hook (fails closed when REQUIRE_SIGNING=true)
         shell: pwsh
@@ -348,6 +404,7 @@ jobs:
           subject-path: |
             dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-setup.exe
             dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-portable.zip
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-macos-arm64.dmg
             dist/scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64.pdb
             dist/update-manifest.json
             dist/update-manifest.json.sig
@@ -366,6 +423,7 @@ jobs:
           files: |
             dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-setup.exe
             dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64-portable.zip
+            dist/Scratchpad-${{ needs.build-and-verify.outputs.version }}-macos-arm64.dmg
             dist/scratchpad-${{ needs.build-and-verify.outputs.version }}-windows-x86_64.pdb
             dist/update-manifest.json
             dist/update-manifest.json.sig
@@ -382,6 +440,7 @@ jobs:
           $required = @(
             "Scratchpad-$($env:APP_VER)-windows-x86_64-setup.exe",
             "Scratchpad-$($env:APP_VER)-windows-x86_64-portable.zip",
+            "Scratchpad-$($env:APP_VER)-macos-arm64.dmg",
             "scratchpad-$($env:APP_VER)-windows-x86_64.pdb",
             "update-manifest.json",
             "update-manifest.json.sig",

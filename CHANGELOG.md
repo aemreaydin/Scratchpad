@@ -3,6 +3,11 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-21
+
+### Added
+- Automated ad-hoc signed macOS Apple Silicon (`arm64`) `.dmg` release packaging (`Scratchpad-0.4.1-macos-arm64.dmg`) with `SHA256SUMS`, provenance attestation, and signed `update-manifest.json` (`mac_os_dmg` / `aarch64`) entries.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added
