@@ -188,6 +188,21 @@ if (Test-Path -LiteralPath $zipPath) {
     })
 }
 
+$macDmgName = "Scratchpad-$Version-macos-arm64.dmg"
+$macDmgPath = Join-Path $resolvedDist $macDmgName
+if (Test-Path -LiteralPath $macDmgPath) {
+    $assets.Add([ordered]@{
+        os                    = "macos"
+        arch                  = "aarch64"
+        kind                  = "mac_os_dmg"
+        filename              = $macDmgName
+        url                   = "$baseDownloadUrl/$macDmgName"
+        size_bytes            = (Get-Item -LiteralPath $macDmgPath).Length
+        sha256_hex            = Get-Sha256Hex $macDmgPath
+        authenticode_required = $false
+    })
+}
+
 if ($assets.Count -eq 0) {
     throw "No release assets found in $resolvedDist for version $Version"
 }
