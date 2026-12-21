@@ -4,7 +4,7 @@ use crate::theme_color::{
     ensure_contrast_against, is_dark_bg, mix_oklab, oklch_to_rgb, opaque, pick_ink_on,
     rgb_to_oklch, simulate_deuteranopia, simulate_protanopia, step_surface, to_hex_rgb, with_alpha,
 };
-use gpui::{Rgba, rgb};
+use gpui_kit::{Rgba, rgb};
 use scratchpad_storage::ThemeId;
 use serde_json::Value;
 use std::collections::HashSet;
