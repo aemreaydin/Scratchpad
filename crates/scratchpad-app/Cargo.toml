@@ -8,11 +8,14 @@ license.workspace = true
 name = "scratchpad"
 path = "src/main.rs"
 
+[features]
+default = []
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 anyhow = { workspace = true }
 async-channel = { workspace = true }
-gpui = { workspace = true }
-gpui_platform = { workspace = true }
+gpui-kit = { workspace = true }
 parking_lot = { workspace = true }
 raw-window-handle = { workspace = true }
 scratchpad-core = { path = "../scratchpad-core" }
@@ -21,5 +24,6 @@ scratchpad-storage = { path = "../scratchpad-storage" }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }

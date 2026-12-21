@@ -563,7 +563,7 @@ impl HotkeyWndState {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_SUMMON, w!("Summon Scratchpad"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_SUMMON, w!("Toggle Scratchpad"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_SETTINGS, w!("Settings (Ctrl+,)"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_QUIT, w!("Quit"));

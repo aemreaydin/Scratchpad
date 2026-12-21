@@ -1,10 +1,46 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 use thiserror::Error;
 
+#[cfg(not(any(windows, target_os = "macos")))]
+pub mod portable_adapter;
 #[cfg(windows)]
 pub mod windows;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+#[cfg(any(windows, target_os = "macos"))]
+pub mod update;
+
+pub fn platform_window_controller() -> Arc<dyn WindowController> {
+    Arc::new(current::PlatformWindowController)
+}
+
+pub fn platform_startup_registrar() -> Arc<dyn StartupRegistrar> {
+    #[cfg(windows)]
+    {
+        Arc::new(windows::WindowsStartupRegistrar::default())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(macos::MacStartupRegistrar::default())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        Arc::new(portable_adapter::PortableStartupRegistrar)
+    }
+}
+
+#[allow(dead_code)]
+fn _assert_resize_signature(
+    _f: fn(isize, async_channel::Sender<ResizeCommitEvent>, Arc<AtomicBool>),
+) {
+}
+
+#[allow(dead_code)]
+fn _keep_duration_used(_: Duration) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyModifiers {
@@ -220,6 +256,9 @@ pub enum PlatformError {
 
     #[error("os error during {op}: {detail}")]
     Os { op: &'static str, detail: String },
+
+    #[error("{feature} is not yet supported on this platform")]
+    Unsupported { feature: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,4 +828,56 @@ pub mod current {
         query_system_integration, request_accessibility_permission, request_running_instance_quit,
         window_corner_radius, write_cli_stdout, write_clipboard_text,
     };
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub mod current {
+    pub use crate::portable_adapter::{
+        HotkeyService, PortableStartupRegistrar as PlatformStartupRegistrar,
+        PortableWindowController as PlatformWindowController, SingleInstanceGuard,
+        SingleInstanceOutcome, init_process,
+        install_popup_resize_subclass as install_popup_resize_hook,
+        monotonic_elapsed_ms as qpc_elapsed_ms, monotonic_now as qpc_now, open_url_safe,
+        process_cpu_ms, process_memory_snapshot, query_accessibility_settings,
+        request_running_instance_quit, write_cli_stdout, write_clipboard_text,
+    };
+    use crate::{DoubleClickMetrics, SystemIntegrationReport, SystemSettingsPane};
+
+    pub fn double_click_metrics_for_dpi(_dpi: u32) -> DoubleClickMetrics {
+        DoubleClickMetrics::default()
+    }
+
+    pub fn is_accessibility_trusted() -> bool {
+        true
+    }
+
+    pub fn request_accessibility_permission() -> bool {
+        true
+    }
+
+    pub fn open_system_settings(_pane: SystemSettingsPane) -> bool {
+        false
+    }
+
+    pub fn window_corner_radius(_raw_handle: isize) -> f32 {
+        8.0
+    }
+
+    pub fn query_system_integration(
+        status_bar_active: bool,
+        status_bar_visible: bool,
+        hotkey_registered: bool,
+        _hotkey_label: &str,
+        login_item_enabled: bool,
+    ) -> SystemIntegrationReport {
+        SystemIntegrationReport {
+            platform_name: "Linux",
+            status_bar_active,
+            status_bar_visible,
+            accessibility_trusted: true,
+            hotkey_registered,
+            login_item_enabled,
+            items: Vec::new(),
+        }
+    }
 }
