@@ -264,7 +264,7 @@ impl StartupRegistrar for PortableStartupRegistrar {
     fn is_enabled(&self, _expected_exe: &Path) -> Result<bool, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            return Ok(xdg_autostart_path().is_some_and(|p| p.is_file()));
+            Ok(xdg_autostart_path().is_some_and(|p| p.is_file()))
         }
         #[cfg(not(target_os = "linux"))]
         {
