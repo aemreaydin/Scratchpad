@@ -98,6 +98,11 @@ jobs:
             .\scripts\check-schema-changelog.ps1
           }
 
+      - name: Verify network isolation and Info.plist metadata guard
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\scripts\check-network-isolation.ps1
+
       - name: Verify version surfaces (develop)
         if: runner.os == 'Windows' && (github.event_name != 'pull_request' || github.base_ref != 'master')
         shell: pwsh

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const LEGACY_SLOT_COUNT: usize = 5;
-pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
+pub const SETTINGS_SCHEMA_VERSION: u32 = 2;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 #[cfg(windows)]
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
@@ -255,6 +255,18 @@ pub struct AppSettings {
     pub theme_id: ThemeId,
     pub window_corner: WindowCorner,
     pub launch_at_login: bool,
+    pub auto_check_updates: bool,
+    pub prerelease_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_update_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_check_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_update_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_manifest_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_manifest_timestamp: Option<i64>,
 }
 
 impl Default for AppSettings {
@@ -268,8 +280,31 @@ impl Default for AppSettings {
             theme_id: ThemeId::dark(),
             window_corner: WindowCorner::BottomLeft,
             launch_at_login: false,
+            auto_check_updates: false,
+            prerelease_updates: false,
+            skipped_update_version: None,
+            last_update_check_unix: None,
+            last_update_etag: None,
+            last_seen_manifest_seq: None,
+            last_seen_manifest_timestamp: None,
         }
     }
+}
+
+fn sanitize_update_string(opt: Option<String>, max_len: usize) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(|c| c.is_control())
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+fn sanitize_non_negative_ts(opt: Option<i64>) -> Option<i64> {
+    opt.filter(|&v| v >= 0)
 }
 
 impl AppSettings {
@@ -298,6 +333,11 @@ impl AppSettings {
         };
         self.theme_id = self.theme_id.normalized();
         self.window_corner = self.window_corner.normalized();
+        self.skipped_update_version = sanitize_update_string(self.skipped_update_version, 64);
+        self.last_update_etag = sanitize_update_string(self.last_update_etag, 256);
+        self.last_update_check_unix = sanitize_non_negative_ts(self.last_update_check_unix);
+        self.last_seen_manifest_timestamp =
+            sanitize_non_negative_ts(self.last_seen_manifest_timestamp);
         self
     }
 
@@ -1458,6 +1498,11 @@ mod tests {
         assert_eq!(meta.settings.window_corner, WindowCorner::BottomLeft);
         assert!(meta.manual_window_pos.is_none());
         assert!(meta.settings.launch_at_login);
+        assert!(!meta.settings.auto_check_updates);
+        assert!(!meta.settings.prerelease_updates);
+        assert!(meta.settings.skipped_update_version.is_none());
+        assert!(meta.settings.last_update_check_unix.is_none());
+        assert!(meta.settings.last_seen_manifest_seq.is_none());
 
         let huge = AppMetadata {
             window_width: f32::INFINITY,

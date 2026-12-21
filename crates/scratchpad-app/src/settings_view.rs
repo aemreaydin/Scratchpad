@@ -1,8 +1,12 @@
 use crate::theme::Theme;
 use crate::theme_catalog::{self, CatalogEntry, ThemePolarity};
+use crate::update_service::{
+    DEFAULT_RELEASES_PAGE_URL, InstallMode, UpdateController, UpdateErrorKind, UpdateEvent,
+    UpdateState, UpdateUiMessage, VerifiedUpdateOffer,
+};
 use crate::view::{alt_mod_label, primary_mod_label};
+use async_channel::Sender;
 use gpui_kit::component::alert::{Alert, AlertVariant};
-#[cfg(target_os = "macos")]
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::radio::{Radio, RadioGroup};
@@ -12,7 +16,9 @@ use gpui_kit::component::setting::{
     SettingsState,
 };
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, h_flex, v_flex,
+};
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
@@ -108,24 +114,27 @@ pub enum SettingsSection {
     Typography,
     Appearance,
     ShortcutsPrivacy,
+    Updates,
 }
 
 impl SettingsSection {
     #[cfg(target_os = "macos")]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Permissions,
         Self::Typography,
         Self::Appearance,
         Self::ShortcutsPrivacy,
+        Self::Updates,
     ];
 
     #[cfg(not(target_os = "macos"))]
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::General,
         Self::Typography,
         Self::Appearance,
         Self::ShortcutsPrivacy,
+        Self::Updates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -136,6 +145,7 @@ impl SettingsSection {
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
             Self::ShortcutsPrivacy => "Keybinds",
+            Self::Updates => "Updates",
         }
     }
 
@@ -186,6 +196,10 @@ pub struct SettingsView {
     integration_feedback: Option<(String, bool)>,
     integration_controller: Arc<dyn SystemIntegrationController>,
     startup_registrar: Arc<dyn StartupRegistrar>,
+    update_controller: Arc<dyn UpdateController>,
+    update_tx: Sender<UpdateUiMessage>,
+    pub update_state: UpdateState,
+    last_verified_offer: Option<VerifiedUpdateOffer>,
     on_apply: ApplySettingsFn,
     on_close: CloseSettingsFn,
 }
@@ -200,6 +214,10 @@ impl SettingsView {
         hotkey_error: Option<String>,
         startup_registrar: Arc<dyn StartupRegistrar>,
         integration_controller: Arc<dyn SystemIntegrationController>,
+        update_controller: Arc<dyn UpdateController>,
+        update_tx: Sender<UpdateUiMessage>,
+        initial_update_state: UpdateState,
+        initial_update_offer: Option<VerifiedUpdateOffer>,
         on_apply: ApplySettingsFn,
         on_close: CloseSettingsFn,
         window: &mut Window,
@@ -394,9 +412,110 @@ impl SettingsView {
             integration_feedback: None,
             integration_controller,
             startup_registrar,
+            update_controller,
+            update_tx,
+            update_state: initial_update_state,
+            last_verified_offer: initial_update_offer,
             on_apply,
             on_close,
         }
+    }
+
+    pub fn set_update_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
+        if let UpdateState::UpdateAvailable { ref offer } = next {
+            self.last_verified_offer = Some((**offer).clone());
+        } else if matches!(next, UpdateState::Idle | UpdateState::UpToDate { .. }) {
+            self.last_verified_offer = None;
+        }
+        if self.update_state != next {
+            self.update_state = next;
+            cx.notify();
+        }
+    }
+
+    fn run_update_primary_action(&mut self, cx: &mut Context<Self>) {
+        let mode = self.update_controller.install_mode();
+        match self.update_state.clone() {
+            UpdateState::Idle | UpdateState::UpToDate { .. } => {
+                self.update_controller
+                    .start_check(&self.settings, true, self.update_tx.clone());
+            }
+            UpdateState::Checking | UpdateState::Downloading { .. } => {
+                self.update_controller.cancel();
+            }
+            UpdateState::UpdateAvailable { offer } => {
+                if mode.supports_in_app_install() {
+                    self.update_controller
+                        .start_download(*offer, self.update_tx.clone());
+                } else {
+                    self.update_controller.open_external_url(&offer.release_url);
+                }
+            }
+            UpdateState::ReadyToInstall {
+                staged_path,
+                release_url,
+                ..
+            } => {
+                if mode.supports_in_app_install()
+                    && let Some(offer) = self.last_verified_offer.clone()
+                {
+                    self.update_controller.start_install(
+                        staged_path,
+                        offer,
+                        self.update_tx.clone(),
+                    );
+                } else {
+                    self.update_controller.open_external_url(&release_url);
+                }
+            }
+            UpdateState::Error {
+                retryable,
+                fallback_url,
+                ..
+            } => {
+                if retryable {
+                    self.update_controller.start_check(
+                        &self.settings,
+                        true,
+                        self.update_tx.clone(),
+                    );
+                } else {
+                    self.update_controller.open_external_url(&fallback_url);
+                }
+            }
+            UpdateState::Verifying { .. } | UpdateState::Installing { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn run_update_secondary_action(&mut self, cx: &mut Context<Self>) {
+        match self.update_state.clone() {
+            UpdateState::UpdateAvailable { offer } => {
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    self.settings.skipped_update_version = Some(offer.version.to_string());
+                }
+                #[cfg(not(any(windows, target_os = "macos")))]
+                {
+                    self.settings.skipped_update_version = Some(offer.version);
+                }
+                self.last_verified_offer = None;
+                self.update_state = UpdateState::Idle;
+                let _ = self
+                    .update_tx
+                    .try_send(UpdateUiMessage::Event(UpdateEvent::Reset));
+                self.emit_change(cx);
+            }
+            UpdateState::ReadyToInstall { release_url, .. }
+            | UpdateState::Error {
+                fallback_url: release_url,
+                ..
+            } => {
+                self.update_controller.open_external_url(&release_url);
+            }
+            _ => {}
+        }
+        cx.notify();
     }
 
     pub fn effective_theme(&self) -> Theme {
@@ -1097,6 +1216,383 @@ impl Render for SettingsView {
         let keybinds_page =
             SettingPage::new(SettingsSection::ShortcutsPrivacy.label()).group(keybinds_group);
 
+        // --- Page: Updates ---
+        let upd_mode = self.update_controller.install_mode();
+        let upd_ver = self.update_controller.current_version().to_owned();
+        let upd_state = self.update_state.clone();
+        let upd_auto = self.settings.auto_check_updates;
+        let upd_pre = self.settings.prerelease_updates;
+        let upd_last_checked = self
+            .settings
+            .last_update_check_unix
+            .map(format_relative_time)
+            .unwrap_or_else(|| "Never checked".to_owned());
+        let ent_upd = ent.clone();
+        let ent_upd_sec = ent.clone();
+        let ent_upd_link = ent.clone();
+        let ent_upd_auto = ent.clone();
+        let ent_upd_pre = ent.clone();
+
+        let upd_status_item = SettingItem::render(move |_, _, cx| {
+            let has_secondary = matches!(upd_state, UpdateState::UpdateAvailable { .. })
+                || matches!(
+                    upd_state,
+                    UpdateState::ReadyToInstall { .. } if upd_mode.supports_in_app_install()
+                )
+                || matches!(
+                    upd_state,
+                    UpdateState::Error {
+                        retryable: true,
+                        ..
+                    }
+                );
+            let is_busy = matches!(
+                upd_state,
+                UpdateState::Verifying { .. } | UpdateState::Installing { .. }
+            );
+            let (title, detail, primary_lbl, secondary_lbl, is_err, progress, progress_lbl) =
+                match &upd_state {
+                    UpdateState::Idle => (
+                        "Ready to check".to_owned(),
+                        if upd_auto {
+                            format!("{upd_last_checked}. Automatic checks are enabled (daily).")
+                        } else {
+                            format!(
+                                "{upd_last_checked}. No requests leave your device unless you check or enable auto-check."
+                            )
+                        },
+                        "Check for updates",
+                        None,
+                        false,
+                        None,
+                        "Update progress",
+                    ),
+                    UpdateState::Checking => (
+                        "Checking for updates…".to_owned(),
+                        "Fetching signed release manifest over HTTPS.".to_owned(),
+                        "Cancel",
+                        None,
+                        false,
+                        None,
+                        "Checking for updates",
+                    ),
+                    UpdateState::UpToDate { .. } => (
+                        format!("Scratchpad {upd_ver} is up to date"),
+                        upd_last_checked.clone(),
+                        "Check again",
+                        None,
+                        false,
+                        None,
+                        "Update progress",
+                    ),
+                    UpdateState::UpdateAvailable { offer } => {
+                        #[cfg(any(windows, target_os = "macos"))]
+                        let sz = offer.asset.size_bytes;
+                        #[cfg(not(any(windows, target_os = "macos")))]
+                        let sz = offer.size_bytes;
+                        let size_txt = format_bytes(sz);
+                        let action = if upd_mode.supports_in_app_install() {
+                            "Download & verify"
+                        } else {
+                            "Open release page"
+                        };
+                        let detail = if upd_mode.supports_in_app_install() {
+                            format!("Signed manifest verified ({size_txt}).")
+                        } else {
+                            format!(
+                                "Signed manifest verified ({size_txt}). Updates are installed manually from GitHub Releases."
+                            )
+                        };
+                        (
+                            format!("Version {} available", offer.version),
+                            detail,
+                            action,
+                            Some("Skip version"),
+                            false,
+                            None,
+                            "Update progress",
+                        )
+                    }
+                    UpdateState::Downloading {
+                        version,
+                        bytes_received,
+                        total_bytes,
+                    } => {
+                        let pct = if *total_bytes > 0 {
+                            ((*bytes_received as f64 / *total_bytes as f64) * 100.0)
+                                .clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        (
+                            format!("Downloading {version}… ({pct:.0}%)"),
+                            format!(
+                                "{} / {}",
+                                format_bytes(*bytes_received),
+                                format_bytes(*total_bytes)
+                            ),
+                            "Cancel",
+                            None,
+                            false,
+                            Some(pct as f32),
+                            "Update download progress",
+                        )
+                    }
+                    UpdateState::Verifying { version } => (
+                        format!("Verifying {version}…"),
+                        "Checking exact size, SHA-256 digest, and OS signature.".to_owned(),
+                        "Verifying…",
+                        None,
+                        false,
+                        Some(100.0),
+                        "Verifying update",
+                    ),
+                    UpdateState::ReadyToInstall {
+                        version,
+                        authenticode_verified,
+                        ..
+                    } => {
+                        let sig = if *authenticode_verified {
+                            "Manifest signature, SHA-256, and Authenticode verified."
+                        } else {
+                            "Manifest signature and SHA-256 verified (installer is Authenticode-unsigned; SmartScreen may warn)."
+                        };
+                        (
+                            format!("Version {version} verified and ready"),
+                            sig.to_owned(),
+                            if upd_mode.supports_in_app_install() {
+                                "Install & restart"
+                            } else {
+                                "Open release page"
+                            },
+                            has_secondary.then_some("Open releases"),
+                            false,
+                            None,
+                            "Update progress",
+                        )
+                    }
+                    UpdateState::Installing { version } => (
+                        format!("Installing {version}…"),
+                        "Scratchpad will close cleanly, upgrade, and preserve your notes."
+                            .to_owned(),
+                        "Installing…",
+                        None,
+                        false,
+                        None,
+                        "Installing update",
+                    ),
+                    UpdateState::Error {
+                        kind,
+                        message,
+                        retryable,
+                        ..
+                    } => {
+                        let heading = match kind {
+                            UpdateErrorKind::Verification
+                            | UpdateErrorKind::HashMismatch
+                            | UpdateErrorKind::CodeSignature
+                            | UpdateErrorKind::ReparsePoint => "Update verification failed",
+                            UpdateErrorKind::RateLimited => "Update check rate limited",
+                            _ => "Update error",
+                        };
+                        (
+                            heading.to_owned(),
+                            message.clone(),
+                            if *retryable { "Retry" } else { "Open releases" },
+                            has_secondary.then_some("Open releases"),
+                            true,
+                            None,
+                            "Update progress",
+                        )
+                    }
+                };
+
+            let ep = ent_upd.clone();
+            let es = ent_upd_sec.clone();
+            let el = ent_upd_link.clone();
+            let mut action_row = h_flex().flex_wrap().items_center().gap_2();
+            action_row = action_row.child(
+                Button::new("updates-primary-btn")
+                    .primary()
+                    .small()
+                    .disabled(is_busy)
+                    .label(primary_lbl)
+                    .on_click(move |_, _, cx| {
+                        ep.update(cx, |v, cx| v.run_update_primary_action(cx));
+                    }),
+            );
+            if let Some(sec_lbl) = secondary_lbl {
+                action_row = action_row.child(
+                    Button::new("updates-secondary-btn")
+                        .outline()
+                        .small()
+                        .label(sec_lbl)
+                        .on_click(move |_, _, cx| {
+                            es.update(cx, |v, cx| v.run_update_secondary_action(cx));
+                        }),
+                );
+            }
+            action_row = action_row.child(
+                Button::new("updates-releases-link")
+                    .ghost()
+                    .small()
+                    .label("GitHub Releases ↗")
+                    .on_click(move |_, _, cx| {
+                        el.update(cx, |v, _| {
+                            v.update_controller
+                                .open_external_url(DEFAULT_RELEASES_PAGE_URL);
+                        });
+                    }),
+            );
+
+            v_flex()
+                .id("updates-status-card")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .gap_3()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border_1()
+                .border_color(if is_err {
+                    cx.theme().danger
+                } else {
+                    cx.theme().border
+                })
+                .child(
+                    v_flex()
+                        .id("updates-live-summary")
+                        .role(if is_err {
+                            accesskit::Role::Alert
+                        } else {
+                            accesskit::Role::Status
+                        })
+                        .w_full()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if is_err {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().foreground
+                                        })
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{upd_ver} · {}", upd_mode.label())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(detail),
+                        ),
+                )
+                .when_some(progress, |this, pct| {
+                    this.child(
+                        div()
+                            .id("updates-progress-bar")
+                            .role(accesskit::Role::ProgressIndicator)
+                            .aria_label(progress_lbl)
+                            .aria_numeric_value(pct as f64)
+                            .aria_min_numeric_value(0.0)
+                            .aria_max_numeric_value(100.0)
+                            .aria_value(format!("{pct:.0}%"))
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(cx.theme().muted)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui_kit::relative(pct / 100.0))
+                                    .bg(cx.theme().primary),
+                            ),
+                    )
+                })
+                .child(action_row)
+        });
+
+        let mut updates_group = SettingGroup::new()
+            .item(upd_status_item)
+            .item(
+                SettingItem::new(
+                    "Check for updates automatically",
+                    SettingField::element(move |_: &RenderOptions, _: &mut Window, _: &mut App| {
+                        let e = ent_upd_auto.clone();
+                        Switch::new("toggle-auto-check-updates")
+                            .checked(upd_auto)
+                            .on_click(move |checked, _, cx| {
+                                let desired = *checked;
+                                e.update(cx, |v, cx| {
+                                    v.settings.auto_check_updates = desired;
+                                    v.emit_change(cx);
+                                    cx.notify();
+                                });
+                            })
+                    }),
+                )
+                .description("Off by default. Zero startup or background traffic unless enabled."),
+            )
+            .item(
+                SettingItem::new(
+                    "Include prerelease versions",
+                    SettingField::element(move |_: &RenderOptions, _: &mut Window, _: &mut App| {
+                        let e = ent_upd_pre.clone();
+                        Switch::new("toggle-prerelease-updates")
+                            .checked(upd_pre)
+                            .on_click(move |checked, _, cx| {
+                                let desired = *checked;
+                                e.update(cx, |v, cx| {
+                                    v.settings.prerelease_updates = desired;
+                                    v.emit_change(cx);
+                                    cx.notify();
+                                });
+                            })
+                    }),
+                )
+                .description("Opt in to alpha, beta, or release-candidate builds."),
+            );
+        if !upd_mode.supports_in_app_install() {
+            let note = match upd_mode {
+                InstallMode::WindowsPortable => {
+                    "Portable builds verify release manifests locally and open GitHub Releases for manual download so your portable folder is never overwritten."
+                }
+                InstallMode::MacOsBundle => {
+                    "macOS builds verify release manifests locally and open GitHub Releases for manual download until notarized Developer ID auto-updates ship."
+                }
+                InstallMode::DevBuild => {
+                    "Development build detected — in-app installation is disabled."
+                }
+                _ => "In-app installation is unavailable for this installation layout.",
+            };
+            updates_group = updates_group.item(SettingItem::render(move |_, _, _| {
+                Alert::new("updates-mode-note", note)
+                    .with_variant(AlertVariant::Info)
+                    .w_full()
+            }));
+        }
+        let updates_page = SettingPage::new(SettingsSection::Updates.label()).group(updates_group);
+
         let mut settings_widget = Settings::new("scratchpad-settings")
             .searchable(false)
             .sidebar_width(rems(11.5).to_pixels(rem))
@@ -1109,7 +1605,8 @@ impl Render for SettingsView {
         settings_widget = settings_widget
             .page(typography_page)
             .page(appearance_page)
-            .page(keybinds_page);
+            .page(keybinds_page)
+            .page(updates_page);
 
         div()
             .id("scratchpad-settings-root")
@@ -1122,5 +1619,36 @@ impl Render for SettingsView {
             .bg(cx.theme().background)
             .on_action(cx.listener(Self::on_close_settings))
             .child(settings_widget)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    } else if bytes as f64 >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_relative_time(ts_unix: i64) -> String {
+    let now = crate::update_service::now_unix_secs();
+    let delta = now.saturating_sub(ts_unix).max(0);
+    if delta < 60 {
+        "Last checked just now".to_owned()
+    } else if delta < 3600 {
+        format!("Last checked {} min ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("Last checked {} hr ago", delta / 3600)
+    } else {
+        let days = delta / 86_400;
+        if days == 1 {
+            "Last checked 1 day ago".to_owned()
+        } else {
+            format!("Last checked {days} days ago")
+        }
     }
 }

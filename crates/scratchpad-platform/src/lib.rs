@@ -11,6 +11,9 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(any(windows, target_os = "macos"))]
+pub mod update;
+
 pub fn platform_window_controller() -> Arc<dyn WindowController> {
     Arc::new(current::PlatformWindowController)
 }

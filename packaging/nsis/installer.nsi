@@ -88,6 +88,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 !insertmacro MUI_LANGUAGE "English"
 
 Var WasRunningBeforeInstall
+Var RelaunchRequested
 Var HadStartupEntryBeforeInstall
 Var CreateDesktopIcon
 
@@ -137,7 +138,9 @@ Function ${UN}StopRunningScratchpad
       System::Call 'user32::FindWindowExW(p 0, p 0, w "${HOTKEY_WINDOW_CLASS}", p 0) p.r1'
       ${If} $1 != 0
         System::Call 'user32::PostMessageW(p r1, i ${WM_APP_QUIT}, p 0, p 0) i.r4'
-        StrCpy $2 1
+        ${If} $4 != 0
+          StrCpy $2 1
+        ${EndIf}
       ${EndIf}
     ${EndIf}
     Sleep 50
@@ -202,6 +205,15 @@ Function .onInit
     ${EndIf}
   ${EndIf}
 
+  ; Explicit relaunch flag from in-app updater (avoids race when parent exits before mutex check).
+  StrCpy $RelaunchRequested 0
+  ${GetOptions} $CMDLINE "/RELAUNCH=" $0
+  ${IfNot} ${Errors}
+    ${If} $0 == "1"
+      StrCpy $RelaunchRequested 1
+    ${EndIf}
+  ${EndIf}
+
   ; Block silent downgrades when allowDowngrades is false.
   !if "${ALLOWDOWNGRADES}" == "false"
     ReadRegStr $0 HKCU "${UNINSTKEY}" "DisplayVersion"
@@ -237,6 +249,15 @@ Section Install
     ${EndIf}
   ${EndIf}
 
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
+  ${If} $1 != ${INVALID_FILE_ATTRIBUTES}
+    IntOp $2 $1 & ${FILE_ATTRIBUTE_REPARSE_POINT}
+    ${If} $2 != 0
+      MessageBox MB_ICONSTOP|MB_OK "Install directory is a symlink or reparse point and was rejected." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
   File "${MAINBINARYSRCPATH}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -268,6 +289,7 @@ SectionEnd
 Function .onInstSuccess
   IfSilent 0 done
   ${If} $WasRunningBeforeInstall == 1
+  ${OrIf} $RelaunchRequested == 1
     ExecShell "open" "$INSTDIR\${MAINBINARYNAME}.exe" "--start-hidden"
   ${EndIf}
 done:
