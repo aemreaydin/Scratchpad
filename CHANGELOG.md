@@ -3,7 +3,7 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-21
 
 ### Added
 - Signed, zero-telemetry update subsystem in `scratchpad-platform::update` using native OS HTTPS (`WinHTTP` on Windows, ephemeral `NSURLSession` on macOS) and OS-native ECDSA P-256 + SHA-256 manifest verification (`BCrypt` / `Security.framework`) with Authenticode (`WinVerifyTrust`) and macOS `SecStaticCode` verification helpers.
@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Sem
 - CI guards rejecting network crates in `scratchpad-core` / `scratchpad-storage` and enforcing signed `update-manifest.json` + `update-manifest.json.sig` emission/self-verification in `release.yml`.
 
 ### Changed
+- Migrated UI to `gpui-kit 1.0.0` with updated Settings layout and semantic theme tokens.
 - Bumped `SETTINGS_SCHEMA_VERSION` from `1` to `2` to persist update preferences and anti-rollback high-water marks (`auto_check_updates`, `prerelease_updates`, `skipped_update_version`, `last_update_check_unix`, `last_update_etag`, `last_seen_manifest_seq`, `last_seen_manifest_timestamp`). Seamless forward migration: `#[serde(default)]` populates defaults for v1 metadata files with `auto_check_updates = false` and `prerelease_updates = false`; older v1 readers ignore unknown fields safely.
 
 ## [0.3.0] - 2026-12-20
