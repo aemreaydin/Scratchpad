@@ -45,7 +45,7 @@ Unicode true
 !define WM_APP_QUIT 0x8005
 !define SYNCHRONIZE 0x00100000
 !define FILE_ATTRIBUTE_REPARSE_POINT 0x00000400
-!define INVALID_FILE_ATTRIBUTES 0xFFFFFFFF
+!define INVALID_FILE_ATTRIBUTES -1
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -250,7 +250,7 @@ Section Install
   ${EndIf}
 
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
-  ${If} $1 != ${INVALID_FILE_ATTRIBUTES}
+  ${If} $1 <> ${INVALID_FILE_ATTRIBUTES}
     IntOp $2 $1 & ${FILE_ATTRIBUTE_REPARSE_POINT}
     ${If} $2 != 0
       MessageBox MB_ICONSTOP|MB_OK "Install directory is a symlink or reparse point and was rejected." /SD IDOK
@@ -325,7 +325,7 @@ Section Uninstall
   ${IfNot} ${Errors}
     ${If} $0 == "1"
       System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\Scratchpad") i.r1'
-      ${If} $1 != ${INVALID_FILE_ATTRIBUTES}
+      ${If} $1 <> ${INVALID_FILE_ATTRIBUTES}
         IntOp $2 $1 & ${FILE_ATTRIBUTE_REPARSE_POINT}
         ${If} $2 == 0
           RMDir /r "$LOCALAPPDATA\Scratchpad"
