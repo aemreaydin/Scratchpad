@@ -123,8 +123,6 @@ pub struct HotkeyService {
 
 impl HotkeyService {
     pub fn start(_spec: HotkeySpec) -> Result<Self, PlatformError> {
-        let (_tx, rx) = async_channel::bounded(1);
-        let _ = rx;
         Err(PlatformError::Unsupported {
             feature: "Global hotkey and system tray",
         })

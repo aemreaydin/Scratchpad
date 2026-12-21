@@ -28,8 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Orderin
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment,
-    QuitMode, WindowBounds, WindowKind, WindowOptions, WindowingRequest, px, size,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WindowBounds,
+    WindowKind, WindowOptions, WindowingRequest, px, size,
 };
 
 const SETTINGS_WIDTH: f32 = 740.0;
@@ -229,7 +229,9 @@ async fn ensure_windowed(cx: &mut AsyncApp) {
         if cx.update(|cx| cx.graphical_environment()).is_none() {
             let _ = cx
                 .update(|cx| {
-                    cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
+                    cx.request_windowing(WindowingRequest::Windowed(
+                        gpui_kit::GraphicalEnvironment::detect(),
+                    ))
                 })
                 .await;
         }
