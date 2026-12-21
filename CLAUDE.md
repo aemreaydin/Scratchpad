@@ -30,7 +30,7 @@ cargo test --workspace --locked
 
 ## Branch, Schema & Release Workflow
 
-- **Branches:** Commit to `develop` with Conventional Commits; merge `develop` → `master` via PR (pushes to `master` auto-build, sign, attest, tag, and publish a GitHub Release).
+- **Branches:** Commit to `develop` with Conventional Commits; before pushing to `develop`, ask the user about versioning and which version bump is needed (`patch`, `minor`, `major`, prerelease, or none). Merge `develop` → `master` via PR (pushes to `master` auto-build, sign, attest, tag, and publish a GitHub Release).
 - **Schema guard:** Do not bump `WAL_VERSION`, `SNAPSHOT_VERSION`, `SETTINGS_SCHEMA_VERSION`, or `MANIFEST_SCHEMA_VERSION` without naming the constant and documenting migration in the top `CHANGELOG.md` section (`scripts/check-schema-changelog.ps1`).
 - **Releases:** Sync `Cargo.toml`, `Cargo.lock`, `Packager.toml` (pure SemVer, no `+sha`), and `CHANGELOG.md` via `.\scripts\prepare-release.ps1 -Version X.Y.Z`.
 

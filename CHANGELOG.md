@@ -3,6 +3,18 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- Unified pointer and selection gesture state machine (`crates/scratchpad-core/src/pointer.rs`) with explicit hit-region classification (`EditorHitRegion`), cursor mapping (`EditorCursor`), multi-click word/line selection, Shift+click extension, edge auto-scrolling, and `CancelReason::Blur` cancellation.
+- Cross-platform OS double-click metrics (`double_click_metrics_for_dpi`) via `scratchpad_platform::current` on Windows (`GetDoubleClickTime` / `GetSystemMetricsForDpi`) and macOS (`NSEvent::doubleClickInterval` + DPI-scaled `4pt` tolerance), with DPI-scaling tests on both platforms.
+- Expanded pointer gesture and Unicode word-boundary property tests (`proptest_editor.rs`) and Win32 resize-cancel tests (`win32_platform.rs`).
+
+### Fixed
+- Used platform-appropriate link modifier (`Cmd` on macOS, `Ctrl` on Windows) for both link hover cursor hitboxes and click activation via `link_modifier_held`.
+- Cleared IME marked text on selection range changes and checklist toggles, and canceled Win32 size-move state cleanly on `WM_CAPTURECHANGED`, `WM_CANCELMODE`, and `WM_KILLFOCUS`.
+- Preserved macOS `coord_scale`, launch blur-suppression grace window, and `capture_any_mouse_down` pinned-window focus activation alongside pointer gesture cancellation.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
