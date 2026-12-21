@@ -457,18 +457,20 @@ pub fn prev_word_boundary(s: &str, offset: usize) -> usize {
     if clamped == 0 {
         return 0;
     }
-    let prefix = &s[..clamped];
-    let trimmed = prefix.trim_end();
-    if trimmed.is_empty() {
-        return 0;
-    }
-    let mut last_start = 0;
-    for (idx, _) in trimmed.split_word_bound_indices() {
-        if idx < trimmed.len() {
-            last_start = idx;
+    let mut prev_non_ws_start = None;
+    for (idx, part) in s.split_word_bound_indices() {
+        if idx >= clamped {
+            break;
+        }
+        let seg_end = (idx + part.len()).min(clamped);
+        let slice = &s[idx..seg_end];
+        if !slice.chars().all(char::is_whitespace) {
+            prev_non_ws_start = Some(idx);
         }
     }
-    clamp_to_grapheme_boundary(s, last_start)
+    prev_non_ws_start
+        .map(|i| clamp_to_grapheme_boundary(s, i))
+        .unwrap_or(0)
 }
 
 pub fn next_word_boundary(s: &str, offset: usize) -> usize {
@@ -476,14 +478,80 @@ pub fn next_word_boundary(s: &str, offset: usize) -> usize {
     if clamped >= s.len() {
         return s.len();
     }
-    let suffix = &s[clamped..];
-    for (idx, part) in suffix.split_word_bound_indices() {
-        let end = clamped + idx + part.len();
-        if !part.chars().all(char::is_whitespace) {
+    for (idx, part) in s.split_word_bound_indices() {
+        let end = idx + part.len();
+        if end <= clamped {
+            continue;
+        }
+        let start = idx.max(clamped);
+        let slice = &s[start..end];
+        if !slice.chars().all(char::is_whitespace) {
             return clamp_to_grapheme_boundary(s, end);
         }
     }
     s.len()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentClass {
+    Word,
+    Whitespace,
+    Punct,
+}
+
+fn classify_word_segment(seg: &str) -> SegmentClass {
+    if seg.chars().all(char::is_whitespace) {
+        SegmentClass::Whitespace
+    } else if seg.chars().any(|c| c.is_alphanumeric() || c == '_') {
+        SegmentClass::Word
+    } else {
+        SegmentClass::Punct
+    }
+}
+
+/// Returns the `(start, end)` byte range of the double-click unit at `offset`.
+/// Uses full-string UAX #29 segmentation, groups contiguous whitespace/punctuation runs,
+/// and prefers an adjacent word when `offset` sits on a word boundary.
+pub fn word_range_at(s: &str, offset: usize) -> (usize, usize) {
+    if s.is_empty() {
+        return (0, 0);
+    }
+    let clamped = clamp_to_grapheme_boundary(s, offset);
+    let mut runs: Vec<(usize, usize, SegmentClass)> = Vec::new();
+    for (idx, part) in s.split_word_bound_indices() {
+        let end = idx + part.len();
+        let class = classify_word_segment(part);
+        if let Some(last) = runs.last_mut()
+            && last.2 == class
+            && class != SegmentClass::Word
+        {
+            last.1 = end;
+        } else {
+            runs.push((idx, end, class));
+        }
+    }
+    if runs.is_empty() {
+        return (0, s.len());
+    }
+    // Prefer a word run when clicking exactly on its leading or trailing edge.
+    let chosen = if clamped == s.len() {
+        runs.last().copied().unwrap()
+    } else if let Some(word_run) = runs
+        .iter()
+        .copied()
+        .find(|&(lo, hi, class)| class == SegmentClass::Word && clamped >= lo && clamped <= hi)
+    {
+        word_run
+    } else {
+        runs.iter()
+            .copied()
+            .find(|&(lo, hi, _)| clamped >= lo && clamped < hi)
+            .unwrap_or_else(|| runs.last().copied().unwrap())
+    };
+    (
+        clamp_to_grapheme_boundary(s, chosen.0),
+        clamp_to_grapheme_boundary(s, chosen.1),
+    )
 }
 
 pub fn utf8_to_utf16(s: &str, utf8_offset: usize) -> usize {

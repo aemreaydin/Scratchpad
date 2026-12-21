@@ -2,9 +2,10 @@
 
 use scratchpad_platform::macos::{
     MacStartupRegistrar, SingleInstanceGuard, SingleInstanceOutcome, appkit_rect_to_top_left,
-    init_process_macos, process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now,
-    query_accessibility_settings, query_system_integration, render_launch_agent_plist,
-    request_instance_quit_at, system_settings_url, top_left_rect_to_appkit, vk_to_macos_keycode,
+    double_click_metrics_for_dpi, init_process_macos, process_cpu_ms, process_memory_snapshot,
+    qpc_elapsed_ms, qpc_now, query_accessibility_settings, query_system_integration,
+    render_launch_agent_plist, request_instance_quit_at, system_settings_url,
+    top_left_rect_to_appkit, vk_to_macos_keycode,
 };
 use scratchpad_platform::{
     HotkeyModifiers, HotkeySpec, IntegrationCheckState, LogicalSize, PhysicalRect,
@@ -178,4 +179,20 @@ fn macos_diagnostics_and_system_integration_report() {
         .unwrap();
     assert_eq!(hk_item.state, IntegrationCheckState::NeedsAttention);
     assert_eq!(hk_item.primary_action_label, Some("Retry"));
+}
+
+#[test]
+fn double_click_metrics_scale_with_dpi() {
+    let m96 = double_click_metrics_for_dpi(96);
+    let m144 = double_click_metrics_for_dpi(144);
+    let m192 = double_click_metrics_for_dpi(192);
+
+    assert!(m96.interval_ms > 0);
+    assert_eq!(m96.interval_ms, m144.interval_ms);
+    assert_eq!(m96.interval_ms, m192.interval_ms);
+    assert!(m96.width_px >= 2 && m96.height_px >= 2);
+    assert!(m144.width_px >= m96.width_px);
+    assert!(m192.width_px >= m144.width_px);
+    assert!(m144.height_px >= m96.height_px);
+    assert!(m192.height_px >= m144.height_px);
 }

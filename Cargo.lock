@@ -4109,7 +4109,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "scratchpad-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -4127,7 +4127,7 @@ dependencies = [
 
 [[package]]
 name = "scratchpad-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4136,7 +4136,7 @@ dependencies = [
 
 [[package]]
 name = "scratchpad-platform"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "scratchpad-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32c",
  "libc",

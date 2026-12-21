@@ -1,4 +1,6 @@
-use crate::editor_element::{EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement};
+use crate::editor_element::{
+    EditorLayoutSnapshot, EditorTypography, WysiwygEditorElement, link_modifier_held,
+};
 use crate::settings_view::SettingsSection;
 use crate::syntax::HighlightCache;
 use crate::theme::{Theme, as_hsla};
@@ -10,7 +12,10 @@ use gpui::{
     prelude::*, px,
 };
 use parking_lot::Mutex;
-use scratchpad_core::{BlockKind, InlineMarks, LineAffinity, MatchSpan, TabId, WorkspaceState};
+use scratchpad_core::{
+    BlockKind, CancelReason, InlineMarks, LineAffinity, MatchSpan, PointerDownInput,
+    PointerEffects, PointerGestureMachine, PointerTarget, TabId, WindowDragAction, WorkspaceState,
+};
 use scratchpad_platform::{
     APP_BAR_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, DRAG_GRIP_MARGIN_LEFT_LOGICAL,
     DRAG_GRIP_WIDTH_LOGICAL, EDITOR_PAD_BOTTOM_LOGICAL, EDITOR_PAD_TOP_LOGICAL, LogicalSize,
@@ -360,8 +365,11 @@ pub struct ScratchpadView {
     pub theme: Theme,
     pub high_contrast: bool,
     pub last_layout: EditorLayoutSnapshot,
-    pub is_selecting: bool,
-    pub drag_grab: Option<(f32, f32)>,
+    pub gesture: PointerGestureMachine,
+    gesture_epoch: Instant,
+    auto_scroll_active: bool,
+    last_pointer_pt: Point<Pixels>,
+    last_ctrl_held: bool,
     pub pending_scroll_to_caret: bool,
     pub scroll_y: f32,
     pub popover: PopoverMode,
@@ -412,8 +420,11 @@ impl ScratchpadView {
             theme,
             high_contrast,
             last_layout: EditorLayoutSnapshot::default(),
-            is_selecting: false,
-            drag_grab: None,
+            gesture: PointerGestureMachine::default(),
+            gesture_epoch: Instant::now(),
+            auto_scroll_active: false,
+            last_pointer_pt: Point::default(),
+            last_ctrl_held: false,
             pending_scroll_to_caret: false,
             scroll_y: 0.0,
             popover: PopoverMode::None,
@@ -553,6 +564,7 @@ impl ScratchpadView {
     }
 
     fn on_mutated(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_pointer_gesture(CancelReason::DocMutated);
         if self.popover == PopoverMode::Find {
             self.recompute_find_matches();
         }
@@ -633,6 +645,7 @@ impl ScratchpadView {
         if idx >= self.workspace.tab_count() {
             return;
         }
+        self.cancel_pointer_gesture(CancelReason::TabChange);
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let old_id = self.workspace.active_tab_id().as_str().to_owned();
         let old_md = self.workspace.active().to_markdown();
@@ -662,6 +675,7 @@ impl ScratchpadView {
     }
 
     fn create_new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_pointer_gesture(CancelReason::TabChange);
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let old_id = self.workspace.active_tab_id().as_str().to_owned();
         let old_md = self.workspace.active().to_markdown();
@@ -696,8 +710,9 @@ impl ScratchpadView {
         let Some(entry) = self.workspace.tab(idx) else {
             return;
         };
-        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let closing_id = entry.id.as_str().to_owned();
+        self.cancel_pointer_gesture(CancelReason::TabChange);
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let res = {
             let mut store = self.shared.storage.lock();
             store.close_tab(&closing_id, true)
@@ -769,14 +784,170 @@ impl ScratchpadView {
         cx.notify();
     }
 
-    // --- Window drag handlers ---
+    // --- Window drag & pointer gesture handlers ---
+
+    fn build_pointer_target(&self, pt: Point<Pixels>, ctrl_held: bool) -> PointerTarget {
+        let doc = self.workspace.active();
+        let (region, pos, affinity) = self.last_layout.classify_point(pt, ctrl_held, |p| {
+            doc.blocks()
+                .get(p.block)
+                .is_some_and(|b| b.link_at(p.offset).is_some())
+        });
+        let word_range = doc.word_range_at(pos);
+        let line_range = doc.block_range(pos.block);
+        let doc_range = doc.doc_range();
+        PointerTarget {
+            region,
+            pos,
+            affinity,
+            word_range,
+            line_range,
+            doc_range,
+        }
+    }
+
+    fn auto_scroll_dir_for(&self, pt: Point<Pixels>) -> i8 {
+        let cb = self.last_layout.canvas_bounds;
+        if cb.size.height <= px(0.0) {
+            return 0;
+        }
+        if pt.y < cb.top() {
+            -1
+        } else if pt.y > cb.bottom() {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn cancel_pointer_gesture(&mut self, reason: CancelReason) {
+        let effects = self.gesture.cancel(reason);
+        if let Some(WindowDragAction::End) = effects.window_drag {
+            self.finish_window_drag();
+        }
+    }
+
+    fn sync_double_click_params(&mut self, window: &Window) {
+        let dpi = (window.scale_factor().max(0.5) * 96.0).round() as u32;
+        let m = scratchpad_platform::current::double_click_metrics_for_dpi(dpi);
+        self.gesture
+            .set_double_click_params(m.interval_ms as u64, m.width_px, m.height_px);
+    }
+
+    fn apply_pointer_effects(
+        &mut self,
+        effects: PointerEffects,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = effects.window_drag {
+            match action {
+                WindowDragAction::Move {
+                    grab_frac_x,
+                    grab_offset_y_logical,
+                } => {
+                    *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragMove {
+                        grab_frac_x,
+                        grab_offset_y_logical,
+                    });
+                    let _ = self.shared.pos_wake_tx.try_send(());
+                }
+                WindowDragAction::End => {
+                    self.finish_window_drag();
+                }
+            }
+        }
+        if let Some(block_idx) = effects.toggle_checkbox {
+            let had_marked = self.workspace.active().marked_range().is_some();
+            if self
+                .workspace
+                .active_mut()
+                .toggle_checklist_at_block(block_idx)
+            {
+                if self.popover == PopoverMode::Find {
+                    self.recompute_find_matches();
+                }
+                self.schedule_debounced_save(cx);
+                window.notify_text_input_changed(&self.focus_handle);
+                cx.notify();
+            } else if had_marked {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
+            return;
+        }
+        if let Some(block_idx) = effects.open_link {
+            let url_opt = {
+                let target = self.build_pointer_target(self.last_pointer_pt, true);
+                let doc = self.workspace.active();
+                doc.blocks()
+                    .get(block_idx)
+                    .and_then(|b| b.link_at(target.pos.offset).map(str::to_owned))
+            };
+            if let Some(url) = url_opt {
+                scratchpad_platform::current::open_url_safe(&url);
+            }
+            return;
+        }
+        if let Some((anchor, head, affinity)) = effects.selection {
+            let had_marked = self.workspace.active().marked_range().is_some();
+            self.workspace
+                .active_mut()
+                .set_selection_range(anchor, head, affinity);
+            if had_marked {
+                window.notify_text_input_changed(&self.focus_handle);
+            }
+            self.on_selection_changed(window, cx);
+        }
+        if effects.auto_scroll_dir != 0 && self.gesture.is_selecting() && !self.auto_scroll_active {
+            self.auto_scroll_active = true;
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(32))
+                        .await;
+                    let keep_going = this
+                        .update_in(cx, |view, window, cx| {
+                            if !view.gesture.is_selecting() {
+                                view.auto_scroll_active = false;
+                                return false;
+                            }
+                            let dir = view.gesture.auto_scroll_dir();
+                            if dir == 0 {
+                                view.auto_scroll_active = false;
+                                return false;
+                            }
+                            let max_scroll = view.last_layout.max_scroll();
+                            let next = (view.scroll_y + dir as f32 * 18.0).clamp(0.0, max_scroll);
+                            if (next - view.scroll_y).abs() > 0.5 {
+                                view.scroll_y = next;
+                                let pt = view.last_pointer_pt;
+                                let target = view.build_pointer_target(pt, view.last_ctrl_held);
+                                let eff = view.gesture.pointer_move(target, true, dir);
+                                view.apply_pointer_effects(eff, window, cx);
+                                cx.notify();
+                                true
+                            } else {
+                                view.auto_scroll_active = false;
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
 
     fn on_start_window_drag(
         &mut self,
         _event: &MouseDownEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        cx.stop_propagation();
         let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
         if hwnd == 0 {
             return;
@@ -795,42 +966,57 @@ impl ScratchpadView {
         let w = rect.width.max(1) as f32;
         let grab_frac_x = ((cx_px - rect.x) as f32 / w).clamp(0.0, 1.0);
         let grab_offset_y_logical = ((cy_px - rect.y).max(0) as f32) / coord_scale;
-        self.drag_grab = Some((grab_frac_x, grab_offset_y_logical));
+        self.gesture
+            .start_window_drag(grab_frac_x, grab_offset_y_logical);
         self.shared.is_dragging.store(true, Ordering::Release);
     }
 
-    fn on_root_mouse_move(
+    pub fn handle_global_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        if let Some((grab_frac_x, grab_offset_y_logical)) = self.drag_grab {
-            if event.pressed_button != Some(MouseButton::Left) {
-                self.finish_window_drag();
-            } else {
-                *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragMove {
-                    grab_frac_x,
-                    grab_offset_y_logical,
-                });
-                let _ = self.shared.pos_wake_tx.try_send(());
+        let link_mod = link_modifier_held(&event.modifiers);
+        let ctrl_changed = self.last_ctrl_held != link_mod;
+        self.last_pointer_pt = event.position;
+        self.last_ctrl_held = link_mod;
+        if self.gesture.is_idle() {
+            if ctrl_changed {
+                cx.notify();
             }
+            return;
         }
+        let left_pressed = event.pressed_button == Some(MouseButton::Left);
+        let dir = if self.gesture.is_selecting() {
+            self.auto_scroll_dir_for(event.position)
+        } else {
+            0
+        };
+        let target = self.build_pointer_target(event.position, link_mod);
+        let effects = self.gesture.pointer_move(target, left_pressed, dir);
+        self.apply_pointer_effects(effects, window, cx);
     }
 
-    fn on_root_mouse_up(
+    pub fn handle_global_mouse_up(
         &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        if self.drag_grab.is_some() {
-            self.finish_window_drag();
+        if event.button != MouseButton::Left || self.gesture.is_idle() {
+            return;
         }
+        let link_mod = link_modifier_held(&event.modifiers);
+        self.last_pointer_pt = event.position;
+        self.last_ctrl_held = link_mod;
+        let target = self.build_pointer_target(event.position, link_mod);
+        let effects = self.gesture.pointer_up(target.region);
+        self.apply_pointer_effects(effects, window, cx);
     }
 
     fn finish_window_drag(&mut self) {
-        self.drag_grab = None;
+        self.shared.is_dragging.store(false, Ordering::Release);
         *self.shared.pending_pos_cmd.lock() = Some(PositionCommand::DragEnd);
         let _ = self.shared.pos_wake_tx.try_send(());
     }
@@ -844,61 +1030,26 @@ impl ScratchpadView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.focus_handle, cx);
-        if let Some(block_idx) = self.last_layout.hit_test_checkbox(event.position) {
-            if self
-                .workspace
-                .active_mut()
-                .toggle_checklist_at_block(block_idx)
-            {
-                self.on_mutated(window, cx);
-            }
-            return;
-        }
-        let (pos, affinity) = self
-            .last_layout
-            .hit_test_position_with_affinity(event.position);
-        let link_mod = if cfg!(target_os = "macos") {
-            event.modifiers.platform
-        } else {
-            event.modifiers.control
-        };
-        if link_mod
-            && let Some(url) = self.workspace.active().blocks()[pos.block].link_at(pos.offset)
-        {
-            scratchpad_platform::current::open_url_safe(url);
-            return;
-        }
-        self.is_selecting = true;
-        self.workspace
-            .active_mut()
-            .set_cursor_with_affinity(pos, event.modifiers.shift, affinity);
-        self.on_selection_changed(window, cx);
-    }
-
-    fn on_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_selecting {
-            return;
-        }
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.is_selecting = false;
-            return;
-        }
-        let (pos, affinity) = self
-            .last_layout
-            .hit_test_position_with_affinity(event.position);
-        self.workspace
-            .active_mut()
-            .set_cursor_with_affinity(pos, true, affinity);
-        self.on_selection_changed(window, cx);
-    }
-
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.is_selecting = false;
+        self.sync_double_click_params(window);
+        let link_mod = link_modifier_held(&event.modifiers);
+        self.last_pointer_pt = event.position;
+        self.last_ctrl_held = link_mod;
+        let target = self.build_pointer_target(event.position, link_mod);
+        let scale = window.scale_factor().max(0.5);
+        let x_px = (f32::from(event.position.x) * scale).round() as i32;
+        let y_px = (f32::from(event.position.y) * scale).round() as i32;
+        let now_ms = self.gesture_epoch.elapsed().as_millis() as u64;
+        let current_anchor = self.workspace.active().selection().anchor;
+        let effects = self.gesture.pointer_down(PointerDownInput {
+            target,
+            shift: event.modifiers.shift,
+            ctrl: link_mod,
+            current_anchor,
+            x: x_px,
+            y: y_px,
+            now_ms,
+        });
+        self.apply_pointer_effects(effects, window, cx);
     }
 
     fn on_scroll_wheel(
@@ -967,6 +1118,11 @@ impl ScratchpadView {
     }
 
     fn handle_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gesture.is_idle() {
+            self.cancel_pointer_gesture(CancelReason::Escape);
+            cx.notify();
+            return;
+        }
         if self.has_open_popover() {
             self.popover = PopoverMode::None;
             self.popover_input.clear();
@@ -1148,6 +1304,9 @@ impl EntityInputHandler for ScratchpadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_popover() {
+            return;
+        }
         if self
             .workspace
             .active_mut()
@@ -1538,6 +1697,9 @@ impl Render for ScratchpadView {
                     .id("popover-find")
                     .role(accesskit::Role::Search)
                     .aria_label("Find in tab")
+                    .occlude()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .max_w_full()
                     .min_w_0()
                     .flex()
@@ -1571,6 +1733,9 @@ impl Render for ScratchpadView {
                     .id("popover-link")
                     .role(accesskit::Role::TextInput)
                     .aria_label("Link URL")
+                    .occlude()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .max_w_full()
                     .min_w_0()
                     .flex()
@@ -1598,6 +1763,9 @@ impl Render for ScratchpadView {
                     .id("popover-rename-tab")
                     .role(accesskit::Role::TextInput)
                     .aria_label("Rename tab")
+                    .occlude()
+                    .cursor_text()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .max_w_full()
                     .min_w_0()
                     .flex()
@@ -1634,8 +1802,6 @@ impl Render for ScratchpadView {
             .flex_col()
             .bg(theme.bg)
             .overflow_hidden()
-            .on_mouse_move(cx.listener(Self::on_root_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .capture_any_mouse_down(cx.listener(|v, _, window, cx| {
                 if !window.is_window_active() {
                     #[cfg(target_os = "macos")]
@@ -1673,53 +1839,65 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &MoveLeft, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 v.workspace.active_mut().move_left(false);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveRight, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 v.workspace.active_mut().move_right(false);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveWordLeft, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 v.workspace.active_mut().move_word_left(false);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveWordRight, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 v.workspace.active_mut().move_word_right(false);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveUp, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 let layout = v.last_layout.clone();
                 v.workspace.active_mut().move_up_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveDown, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
                 let layout = v.last_layout.clone();
                 v.workspace.active_mut().move_down_visual(false, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectLeft, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 v.workspace.active_mut().move_left(true);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectRight, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 v.workspace.active_mut().move_right(true);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectWordLeft, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 v.workspace.active_mut().move_word_left(true);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectWordRight, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 v.workspace.active_mut().move_word_right(true);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectUp, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 let layout = v.last_layout.clone();
                 v.workspace.active_mut().move_up_visual(true, &layout);
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &SelectDown, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: true });
                 let layout = v.last_layout.clone();
                 v.workspace.active_mut().move_down_visual(true, &layout);
                 v.on_selection_changed(w, cx);
@@ -1891,11 +2069,13 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Undo, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::DocMutated);
                 if v.workspace.active_mut().undo() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &Redo, w, cx| {
+                v.cancel_pointer_gesture(CancelReason::DocMutated);
                 if v.workspace.active_mut().redo() {
                     v.on_mutated(w, cx);
                 }
@@ -2129,9 +2309,8 @@ impl Render for ScratchpadView {
                     .pt(px(EDITOR_PAD_TOP_LOGICAL))
                     .pb(px(EDITOR_PAD_BOTTOM_LOGICAL))
                     .overflow_hidden()
+                    .cursor_text()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-                    .on_mouse_move(cx.listener(Self::on_mouse_move))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll_wheel))
                     .child(WysiwygEditorElement {
                         view: cx.entity().clone(),

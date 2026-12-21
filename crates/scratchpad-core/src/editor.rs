@@ -5,7 +5,7 @@ use crate::markdown::{
 use crate::model::{
     Block, BlockKind, InlineMarks, InlineSpan, MAX_LIST_INDENT, Position, Selection,
     clamp_to_grapheme_boundary, next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary,
-    prev_word_boundary, utf8_to_utf16, utf16_to_utf8,
+    prev_word_boundary, utf8_to_utf16, utf16_to_utf8, word_range_at,
 };
 use std::ops::Range;
 
@@ -269,6 +269,8 @@ impl SlotDocument {
     }
 
     pub fn set_selection_from_global_utf16(&mut self, range: Range<usize>, reversed: bool) {
+        self.marked_range = None;
+        self.preferred_x = None;
         let start = self.global_utf16_to_pos(range.start);
         let end = self.global_utf16_to_pos(range.end);
         self.selection = if reversed {
@@ -981,6 +983,7 @@ impl SlotDocument {
             return false;
         };
         self.push_undo();
+        self.marked_range = None;
         self.blocks[block_idx].kind = BlockKind::Checklist {
             indent,
             checked: !checked,
@@ -1178,6 +1181,47 @@ impl SlotDocument {
             self.selection = Selection::collapsed(clamped);
         }
         self.sync_active_marks();
+    }
+
+    pub fn set_selection_range(
+        &mut self,
+        anchor: Position,
+        head: Position,
+        affinity: LineAffinity,
+    ) {
+        self.marked_range = None;
+        self.preferred_x = None;
+        self.caret_affinity = affinity;
+        self.selection = Selection {
+            anchor: self.clamp_position(anchor),
+            head: self.clamp_position(head),
+        };
+        self.sync_active_marks();
+    }
+
+    pub fn word_range_at(&self, pos: Position) -> (Position, Position) {
+        let clamped = self.clamp_position(pos);
+        let (lo, hi) = word_range_at(&self.blocks[clamped.block].text, clamped.offset);
+        (
+            Position::new(clamped.block, lo),
+            Position::new(clamped.block, hi),
+        )
+    }
+
+    pub fn block_range(&self, block_idx: usize) -> (Position, Position) {
+        let idx = block_idx.min(self.blocks.len() - 1);
+        (
+            Position::new(idx, 0),
+            Position::new(idx, self.blocks[idx].text.len()),
+        )
+    }
+
+    pub fn doc_range(&self) -> (Position, Position) {
+        let last = self.blocks.len() - 1;
+        (
+            Position::new(0, 0),
+            Position::new(last, self.blocks[last].text.len()),
+        )
     }
 
     pub fn collapse_selection(&mut self) -> bool {
@@ -1918,6 +1962,18 @@ impl SlotDocument {
                 clamp_to_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
                 pos.offset,
                 "selection offset not on grapheme boundary"
+            );
+        }
+        if let Some((b_idx, ref mr)) = self.marked_range {
+            assert!(b_idx < self.blocks.len(), "marked_range block OOB");
+            let text = &self.blocks[b_idx].text;
+            assert!(
+                mr.start <= mr.end && mr.end <= text.len(),
+                "marked_range OOB"
+            );
+            assert!(
+                text.is_char_boundary(mr.start) && text.is_char_boundary(mr.end),
+                "marked_range not on UTF-8 char boundary"
             );
         }
     }

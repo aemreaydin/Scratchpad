@@ -223,6 +223,23 @@ pub enum PlatformError {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleClickMetrics {
+    pub interval_ms: u32,
+    pub width_px: i32,
+    pub height_px: i32,
+}
+
+impl Default for DoubleClickMetrics {
+    fn default() -> Self {
+        Self {
+            interval_ms: 500,
+            width_px: 4,
+            height_px: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessibilitySettings {
     pub high_contrast: bool,
     pub reduced_motion: bool,
@@ -717,7 +734,8 @@ pub mod current {
     pub use crate::windows::{
         HotkeyService, SingleInstanceGuard, SingleInstanceOutcome,
         Win32WindowController as PlatformWindowController,
-        WindowsStartupRegistrar as PlatformStartupRegistrar, init_process_windows as init_process,
+        WindowsStartupRegistrar as PlatformStartupRegistrar, double_click_metrics_for_dpi,
+        init_process_windows as init_process,
         install_popup_resize_subclass as install_popup_resize_hook, open_url_safe, process_cpu_ms,
         process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
         request_running_instance_quit, write_cli_stdout, write_clipboard_text,
@@ -764,7 +782,7 @@ pub mod current {
     pub use crate::macos::{
         HotkeyService, MacStartupRegistrar as PlatformStartupRegistrar,
         MacWindowController as PlatformWindowController, SingleInstanceGuard,
-        SingleInstanceOutcome, init_process_macos as init_process,
+        SingleInstanceOutcome, double_click_metrics_for_dpi, init_process_macos as init_process,
         install_popup_resize_observer as install_popup_resize_hook, is_accessibility_trusted,
         ns_window_from_ns_view, open_system_settings, open_url_safe, process_cpu_ms,
         process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,

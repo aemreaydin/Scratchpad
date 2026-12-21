@@ -58,8 +58,8 @@ use windows::Win32::UI::HiDpi::{
     GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    GetDoubleClickTime, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, IVirtualDesktopManager, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
@@ -75,17 +75,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
     LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CXVIRTUALSCREEN, SM_CYSMICON,
-    SM_CYVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_GETCLIENTAREAANIMATION,
-    SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage,
-    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONUP,
-    WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP,
-    WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
-    WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    RegisterClassW, RegisterWindowMessageW, SM_CXDOUBLECLK, SM_CXSMICON, SM_CXVIRTUALSCREEN,
+    SM_CYDOUBLECLK, SM_CYSMICON, SM_CYVIRTUALSCREEN, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW, SetForegroundWindow,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONUP, WM_NCCALCSIZE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZING, WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
+    WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -1658,6 +1659,21 @@ impl StartupRegistrar for WindowsStartupRegistrar {
     }
 }
 
+/// Returns OS double-click interval and DPI-scaled spatial tolerance.
+pub fn double_click_metrics_for_dpi(dpi: u32) -> crate::DoubleClickMetrics {
+    let eff_dpi = dpi.max(96);
+    unsafe {
+        let interval_ms = GetDoubleClickTime();
+        let w = GetSystemMetricsForDpi(SM_CXDOUBLECLK, eff_dpi);
+        let h = GetSystemMetricsForDpi(SM_CYDOUBLECLK, eff_dpi);
+        crate::DoubleClickMetrics {
+            interval_ms: if interval_ms == 0 { 500 } else { interval_ms },
+            width_px: w.max(2),
+            height_px: h.max(2),
+        }
+    }
+}
+
 const POPUP_RESIZE_SUBCLASS_ID: usize = 0x5350_525A;
 
 struct PopupResizeState {
@@ -1837,14 +1853,15 @@ unsafe extern "system" fn popup_resize_subclass_proc(
             if !state_ptr.is_null() {
                 let entry_rect = unsafe { (*state_ptr).entry_rect.take() };
                 unsafe { (*state_ptr).in_size_move.store(false, Ordering::Release) };
+                let Some(e) = entry_rect else {
+                    return res;
+                };
                 let mut r = RECT::default();
                 if unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() {
-                    let unchanged = entry_rect.is_some_and(|e| {
-                        e.left == r.left
-                            && e.top == r.top
-                            && e.right == r.right
-                            && e.bottom == r.bottom
-                    });
+                    let unchanged = e.left == r.left
+                        && e.top == r.top
+                        && e.right == r.right
+                        && e.bottom == r.bottom;
                     if !unchanged {
                         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
                         let scale = dpi as f32 / 96.0;
@@ -1869,6 +1886,15 @@ unsafe extern "system" fn popup_resize_subclass_proc(
                 }
             }
             res
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    (*state_ptr).entry_rect = None;
+                    (*state_ptr).in_size_move.store(false, Ordering::Release);
+                }
+            }
+            unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
         }
         WM_NCDESTROY => {
             let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
