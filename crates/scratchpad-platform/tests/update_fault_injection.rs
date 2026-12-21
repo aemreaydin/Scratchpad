@@ -3,11 +3,11 @@
 use proptest::prelude::*;
 use scratchpad_platform::update::crypto::{decode_hex, encode_hex_lower};
 use scratchpad_platform::update::{
-    AssetKind, CheckParams, CodeSignOutcome, CodeSignatureVerifier, CryptoProvider, HttpTransport,
-    InstallMode, KeyStatus, LockedStagedFile, ManifestAsset, ManifestSignature,
-    ManifestVerifyError, ReleaseManifest, SemVer, StagingGuard, TrustedManifestKey, UpdateChannel,
-    UpdateConfig, UpdateEngine, UpdateError, UpdateEvent, UpdateState, bounded_backoff_secs,
-    transition_state,
+    AssetKind, CheckParams, CodeSignOutcome, CodeSignatureVerifier, CryptoProvider,
+    HttpFetchResult, HttpTransport, InstallMode, KeyStatus, LockedStagedFile, ManifestAsset,
+    ManifestSignature, ManifestVerifyError, ReleaseManifest, SemVer, StagingGuard,
+    TrustedManifestKey, UpdateChannel, UpdateConfig, UpdateEngine, UpdateError, UpdateEvent,
+    UpdateState, bounded_backoff_secs, transition_state,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -331,6 +331,49 @@ impl StagingGuard for MockStaging {
     }
 }
 
+// macOS production transport refuses download_stream (check-only platform); adapt loopback tests via get_bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct BufferedStreamTransport<T>(T);
+
+impl<T: HttpTransport> HttpTransport for BufferedStreamTransport<T> {
+    fn get_bytes(
+        &self,
+        url: &str,
+        if_none_match: Option<&str>,
+        timeout: Duration,
+        max_bytes: usize,
+        cancel: &AtomicBool,
+    ) -> Result<HttpFetchResult, UpdateError> {
+        self.0
+            .get_bytes(url, if_none_match, timeout, max_bytes, cancel)
+    }
+
+    fn download_stream(
+        &self,
+        url: &str,
+        timeout: Duration,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), UpdateError>,
+    ) -> Result<(), UpdateError> {
+        let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        match self.0.get_bytes(url, None, timeout, cap, cancel)? {
+            HttpFetchResult::Ok { body, .. } => on_chunk(&body),
+            HttpFetchResult::NotModified { .. } => {
+                Err(UpdateError::Network("unexpected 304 for asset".into()))
+            }
+            HttpFetchResult::RateLimited {
+                retry_after_secs,
+                status,
+            } => Err(UpdateError::RateLimited {
+                retry_after_secs,
+                status,
+            }),
+            HttpFetchResult::HttpError { status } => Err(UpdateError::HttpStatus(status)),
+        }
+    }
+}
+
 fn native_transport() -> Box<dyn HttpTransport> {
     #[cfg(windows)]
     {
@@ -338,7 +381,9 @@ fn native_transport() -> Box<dyn HttpTransport> {
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(scratchpad_platform::update::macos_backend::NsUrlSessionTransport::new(true))
+        Box::new(BufferedStreamTransport(
+            scratchpad_platform::update::macos_backend::NsUrlSessionTransport::new(true),
+        ))
     }
 }
 
@@ -1038,6 +1083,18 @@ fn rejects_all_manifest_and_download_faults() {
         assert_eq!(tamper_spawns.load(Ordering::Acquire), 0);
 
         // 18. Mismatched install mode refuses in-app install
+        #[cfg(target_os = "macos")]
+        assert!(matches!(
+            scratchpad_platform::update::macos_backend::NsUrlSessionTransport::new(true)
+                .download_stream(
+                    &format!("{base}/asset.exe"),
+                    Duration::from_secs(3),
+                    1024,
+                    &cancel,
+                    &mut |_| Ok(()),
+                ),
+            Err(UpdateError::InstallModeMismatch(InstallMode::MacOsBundle))
+        ));
         for mode in [
             InstallMode::WindowsPortable,
             InstallMode::MacOsBundle,
