@@ -1,4 +1,4 @@
-use gpui::Rgba;
+use gpui_kit::Rgba;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Oklab {

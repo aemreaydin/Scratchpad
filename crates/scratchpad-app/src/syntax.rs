@@ -1,5 +1,5 @@
 use crate::theme::SyntaxPalette;
-use gpui::Rgba;
+use gpui_kit::Rgba;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
