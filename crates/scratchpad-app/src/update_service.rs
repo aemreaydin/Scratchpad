@@ -12,7 +12,11 @@ pub use scratchpad_platform::update::{
 
 #[cfg(not(any(windows, target_os = "macos")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum InstallMode {
+    WindowsPortable,
+    MacOsBundle,
+    DevBuild,
     Unsupported,
 }
 
@@ -97,7 +101,7 @@ pub enum UpdateEvent {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn transition_state(current: &UpdateState, event: UpdateEvent) -> UpdateState {
+pub fn transition_state(_current: &UpdateState, event: UpdateEvent) -> UpdateState {
     match event {
         UpdateEvent::Reset => UpdateState::Idle,
         UpdateEvent::Fail {
