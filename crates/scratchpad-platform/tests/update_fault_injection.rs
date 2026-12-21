@@ -5,9 +5,10 @@ use scratchpad_platform::update::crypto::{decode_hex, encode_hex_lower};
 use scratchpad_platform::update::{
     AssetKind, CheckParams, CodeSignOutcome, CodeSignatureVerifier, CryptoProvider,
     HttpFetchResult, HttpTransport, InstallMode, KeyStatus, LockedStagedFile, ManifestAsset,
-    ManifestSignature, ManifestVerifyError, ReleaseManifest, SemVer, StagingGuard,
-    TrustedManifestKey, UpdateChannel, UpdateConfig, UpdateEngine, UpdateError, UpdateEvent,
-    UpdateState, bounded_backoff_secs, transition_state,
+    ManifestSignature, ManifestVerifyError, PostUpdateHandoff, ReconcileOutcome, ReleaseManifest,
+    SemVer, StagingGuard, TrustedManifestKey, UpdateChannel, UpdateConfig, UpdateEngine,
+    UpdateError, UpdateEvent, UpdateState, bounded_backoff_secs, cleanup_staging_dir,
+    is_safe_staging_cleanup_name, reconcile_post_update, transition_state,
 };
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -1212,4 +1213,143 @@ proptest! {
         prop_assert_eq!(transition_state(&verifying, UpdateEvent::Cancel), verifying);
         prop_assert_eq!(transition_state(&UpdateState::Checking, UpdateEvent::Cancel), UpdateState::Idle);
     }
+
+    #[test]
+    fn reconcile_post_update_never_false_positives(
+        m1 in 0u64..10,
+        n1 in 0u64..10,
+        p1 in 0u64..10,
+        m2 in 0u64..10,
+        n2 in 0u64..10,
+        p2 in 0u64..10,
+    ) {
+        let prev = SemVer { major: m1, minor: n1, patch: p1, pre: Vec::new() };
+        let cur = SemVer { major: m2, minor: n2, patch: p2, pre: Vec::new() };
+        let prev_s = prev.to_string();
+        let handoff = PostUpdateHandoff {
+            from_version: prev_s.clone(),
+            target_version: cur.to_string(),
+            staged_filename: None,
+        };
+
+        let out_h = reconcile_post_update(&cur, Some(&prev_s), Some(&handoff));
+        let out_n = reconcile_post_update(&cur, Some(&prev_s), None);
+
+        if cur > prev {
+            let h_ok = matches!(out_h, ReconcileOutcome::Updated { clear_skipped: true, .. });
+            let n_ok = matches!(out_n, ReconcileOutcome::Updated { clear_skipped: true, .. });
+            prop_assert!(h_ok);
+            prop_assert!(n_ok);
+            // Consumed restart fires at most once.
+            prop_assert_eq!(
+                reconcile_post_update(&cur, Some(&cur.to_string()), None),
+                ReconcileOutcome::NoChange
+            );
+        } else if cur < prev {
+            let h_ok = matches!(out_h, ReconcileOutcome::Downgraded { .. });
+            let n_ok = matches!(out_n, ReconcileOutcome::Downgraded { .. });
+            prop_assert!(h_ok);
+            prop_assert!(n_ok);
+        } else {
+            let h_ok = matches!(out_h, ReconcileOutcome::InstallFailed { .. });
+            prop_assert!(h_ok);
+            prop_assert_eq!(out_n, ReconcileOutcome::NoChange);
+        }
+    }
+}
+
+#[test]
+fn reconcile_handles_first_run_and_corrupt_handoff_cleanly() {
+    let cur = SemVer::parse("0.5.0").unwrap();
+    assert_eq!(
+        reconcile_post_update(&cur, None, None),
+        ReconcileOutcome::FirstRun
+    );
+
+    let corrupt = PostUpdateHandoff {
+        from_version: "0.4.0\u{202E}evil".into(),
+        target_version: "0.5.0".into(),
+        staged_filename: None,
+    };
+    assert_eq!(
+        reconcile_post_update(&cur, None, Some(&corrupt)),
+        ReconcileOutcome::FirstRun
+    );
+    assert_eq!(
+        reconcile_post_update(&cur, Some("0.4.1"), Some(&corrupt)),
+        ReconcileOutcome::Updated {
+            from_version: "0.4.1".into(),
+            to_version: "0.5.0".into(),
+            clear_skipped: true,
+        }
+    );
+}
+
+#[test]
+fn just_updated_state_transitions_and_semver_caps() {
+    let s = transition_state(
+        &UpdateState::Idle,
+        UpdateEvent::PostUpdateConfirmed {
+            from_version: Some("0.4.0".into()),
+            version: "0.4.1".into(),
+        },
+    );
+    assert_eq!(
+        s,
+        UpdateState::JustUpdated {
+            from_version: Some("0.4.0".into()),
+            version: "0.4.1".into(),
+        }
+    );
+    assert_eq!(
+        transition_state(&s, UpdateEvent::AcknowledgeUpdated),
+        UpdateState::Idle
+    );
+    assert_eq!(
+        transition_state(&s, UpdateEvent::StartCheck),
+        UpdateState::Checking
+    );
+    assert!(SemVer::parse("1.2.3-\u{202E}rc.1").is_err());
+    assert!(SemVer::parse(&format!("1.2.3-{}", "a".repeat(33))).is_err());
+    assert!(SemVer::parse("1.2.3-a.b.c.d.e.f.g.h.i").is_err());
+}
+
+#[test]
+fn staging_cleanup_respects_allowlist_and_protected_dirs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let staging = tmp.path().join("updates");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&staging).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::create_dir_all(staging.join("subdir.exe")).unwrap();
+    fs::write(staging.join("Scratchpad-0.4.1-setup.exe"), b"exe").unwrap();
+    fs::write(staging.join("Scratchpad-0.4.1-setup.exe.partial"), b"part").unwrap();
+    fs::write(staging.join("notes.md"), b"keep").unwrap();
+    fs::write(staging.join("helper.dll"), b"keep").unwrap();
+    fs::write(data.join("old.exe"), b"keep").unwrap();
+
+    assert!(!is_safe_staging_cleanup_name("CON.exe"));
+    assert!(!is_safe_staging_cleanup_name("NUL.exe.partial"));
+    assert!(!is_safe_staging_cleanup_name("../evil.exe"));
+    assert!(!is_safe_staging_cleanup_name("notes.md"));
+    assert!(is_safe_staging_cleanup_name("Scratchpad-0.4.1-setup.exe"));
+    assert!(is_safe_staging_cleanup_name(
+        "Scratchpad-0.4.1-setup.exe.partial"
+    ));
+
+    #[cfg(windows)]
+    let guard = scratchpad_platform::update::windows_backend::WinStagingGuard;
+    #[cfg(target_os = "macos")]
+    let guard = scratchpad_platform::update::macos_backend::PosixStagingGuard;
+
+    // Overlap with protected dir must delete nothing.
+    assert_eq!(cleanup_staging_dir(&guard, &data, &[data.as_path()]), 0);
+    assert!(data.join("old.exe").exists());
+
+    assert_eq!(cleanup_staging_dir(&guard, &staging, &[data.as_path()]), 2);
+    assert!(!staging.join("Scratchpad-0.4.1-setup.exe").exists());
+    assert!(!staging.join("Scratchpad-0.4.1-setup.exe.partial").exists());
+    assert!(staging.join("notes.md").exists());
+    assert!(staging.join("helper.dll").exists());
+    assert!(staging.join("subdir.exe").is_dir());
 }

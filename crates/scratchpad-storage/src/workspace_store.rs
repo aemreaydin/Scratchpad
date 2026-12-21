@@ -291,10 +291,143 @@ impl Default for AppSettings {
     }
 }
 
+fn is_disallowed_format_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
 fn sanitize_update_string(opt: Option<String>, max_len: usize) -> Option<String> {
     opt.and_then(|s| {
         let trimmed = s.trim();
-        if trimmed.is_empty() || trimmed.len() > max_len || trimmed.chars().any(|c| c.is_control())
+        if trimmed.is_empty()
+            || trimmed.len() > max_len
+            || trimmed.chars().any(is_disallowed_format_char)
+        {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// Validates and normalizes a strict pure SemVer string (no `+build`, ASCII only, length-capped).
+pub fn sanitize_semver_string(raw: &str) -> Option<String> {
+    if raw.chars().any(is_disallowed_format_char) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    let s = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if s.is_empty()
+        || s.len() > 64
+        || s.contains('+')
+        || !s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return None;
+    }
+    let (core, pre_raw) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    for _ in 0..3 {
+        let p = parts.next()?;
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || (p.len() > 1 && p.starts_with('0'))
+        {
+            return None;
+        }
+        p.parse::<u64>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    if let Some(p) = pre_raw {
+        if p.is_empty() {
+            return None;
+        }
+        let mut count = 0usize;
+        for ident in p.split('.') {
+            count += 1;
+            if count > 8
+                || ident.is_empty()
+                || ident.len() > 32
+                || !ident
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            if ident.bytes().all(|b| b.is_ascii_digit()) {
+                if ident.len() > 1 && ident.starts_with('0') {
+                    return None;
+                }
+                ident.parse::<u64>().ok()?;
+            }
+        }
+    }
+    Some(s.to_owned())
+}
+
+fn is_safe_installer_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".zip") || lower.ends_with(".dmg")
+}
+
+fn sanitize_section_slug(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         {
             None
         } else {
@@ -333,7 +466,9 @@ impl AppSettings {
         };
         self.theme_id = self.theme_id.normalized();
         self.window_corner = self.window_corner.normalized();
-        self.skipped_update_version = sanitize_update_string(self.skipped_update_version, 64);
+        self.skipped_update_version = self
+            .skipped_update_version
+            .and_then(|v| sanitize_semver_string(&v));
         self.last_update_etag = sanitize_update_string(self.last_update_etag, 256);
         self.last_update_check_unix = sanitize_non_negative_ts(self.last_update_check_unix);
         self.last_seen_manifest_timestamp =
@@ -349,6 +484,48 @@ impl AppSettings {
     }
 }
 
+/// Ephemeral local-only receipt written immediately before launching an in-app installer
+/// and consumed once on next startup. Contains zero document content, paths, URLs, or IDs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpdateHandoffReceipt {
+    pub from_version: String,
+    pub target_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_filename: Option<String>,
+    pub popup_visible: bool,
+    pub settings_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_section: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_anchor: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_y: Option<f32>,
+}
+
+impl UpdateHandoffReceipt {
+    pub fn sanitized(mut self) -> Option<Self> {
+        self.from_version = sanitize_semver_string(&self.from_version)?;
+        self.target_version = sanitize_semver_string(&self.target_version)?;
+        self.staged_filename = self
+            .staged_filename
+            .filter(|name| is_safe_installer_filename(name));
+        self.settings_section = sanitize_section_slug(self.settings_section);
+        self.active_tab_id = self.active_tab_id.filter(|id| is_safe_tab_id(id));
+        self.cursor_offset = self.cursor_offset.filter(|&n| n <= crate::MAX_DOC_BYTES);
+        self.selection_anchor = self.selection_anchor.filter(|&n| n <= crate::MAX_DOC_BYTES);
+        self.scroll_y = self
+            .scroll_y
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(1_000_000.0));
+        Some(self)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct AppMetadata {
@@ -361,6 +538,12 @@ pub struct AppMetadata {
     pub window_width: f32,
     pub window_height: f32,
     pub manual_window_pos: Option<SavedWindowPos>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_update_handoff: Option<UpdateHandoffReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_update_notice_version: Option<String>,
     pub settings: AppSettings,
 }
 
@@ -373,6 +556,9 @@ impl Default for AppMetadata {
             window_width: DEFAULT_WINDOW_WIDTH,
             window_height: DEFAULT_WINDOW_HEIGHT,
             manual_window_pos: None,
+            last_run_version: None,
+            pending_update_handoff: None,
+            pending_update_notice_version: None,
             settings: AppSettings::default(),
         }
     }
@@ -393,6 +579,15 @@ impl AppMetadata {
         } else {
             DEFAULT_WINDOW_HEIGHT
         };
+        self.last_run_version = self
+            .last_run_version
+            .and_then(|v| sanitize_semver_string(&v));
+        self.pending_update_handoff = self
+            .pending_update_handoff
+            .and_then(UpdateHandoffReceipt::sanitized);
+        self.pending_update_notice_version = self
+            .pending_update_notice_version
+            .and_then(|v| sanitize_semver_string(&v));
         self.settings = self.settings.sanitized();
         self
     }
@@ -570,9 +765,20 @@ impl WorkspaceStorage {
             META_STEM.to_owned(),
             slot_cfg.clone(),
         )?;
-        let mut metadata = serde_json::from_str::<AppMetadata>(meta_store.content())
-            .unwrap_or_default()
-            .sanitized();
+        let mut metadata = match serde_json::from_str::<AppMetadata>(meta_store.content()) {
+            Ok(parsed) => parsed.sanitized(),
+            Err(_) if meta_store.content().trim().is_empty() => AppMetadata::default(),
+            Err(_) => {
+                // Preserve corrupt metadata rather than dropping it silently.
+                let raw_path = dir.join(format!("{META_STEM}.md"));
+                if let Ok(bytes) = fs.read_all(&raw_path) {
+                    let quarantine = dir.join(format!("{META_STEM}.md.corrupt.{}", now_unix_ms()));
+                    let tmp = dir.join(format!("{META_STEM}.md.corrupt.{}.tmp", now_unix_ms()));
+                    let _ = fs.write_and_atomic_replace(&tmp, &quarantine, &bytes);
+                }
+                recover_metadata_from_backups(&*fs, &dir).unwrap_or_default()
+            }
+        };
 
         let mut manifest_store = DurableDocStore::open_with_fs(
             fs.clone(),
@@ -975,6 +1181,25 @@ fn parse_valid_manifest(raw: &str) -> Option<TabManifest> {
     Some(parsed.sanitized())
 }
 
+fn recover_metadata_from_backups(fs: &dyn FsOps, dir: &Path) -> Option<AppMetadata> {
+    let mut best: Option<(u64, AppMetadata)> = None;
+    for generation in 1..=3 {
+        let p = dir.join(format!("{META_STEM}.md.bak.{generation}"));
+        if !fs.exists(&p) {
+            continue;
+        }
+        if let Ok(bytes) = fs.read_all(&p)
+            && let crate::format::ParsedSnapshot::Valid { seq, body, .. } =
+                crate::format::parse_snapshot(&bytes)
+            && let Ok(meta) = serde_json::from_str::<AppMetadata>(&body)
+            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
+        {
+            best = Some((seq, meta.sanitized()));
+        }
+    }
+    best.map(|(_, m)| m)
+}
+
 fn recover_manifest_from_backups(fs: &dyn FsOps, dir: &Path) -> Option<TabManifest> {
     let mut best: Option<(u64, TabManifest)> = None;
     for generation in 1..=3 {
@@ -1196,19 +1421,7 @@ impl StorageBackend for WorkspaceStorage {
                 }
             }
         }
-        if let Some(err) = first_err
-            && (flushed.is_empty()
-                || metadata.is_some()
-                    && self.meta_store.content()
-                        != metadata
-                            .and_then(|m| {
-                                let mut clean = m.clone().sanitized();
-                                clean.active_tab_id = Some(self.manifest.active_tab_id.clone());
-                                clean.active_slot = None;
-                                serde_json::to_string(&clean).ok()
-                            })
-                            .unwrap_or_default())
-        {
+        if let Some(err) = first_err {
             return Err(err);
         }
         Ok(flushed)

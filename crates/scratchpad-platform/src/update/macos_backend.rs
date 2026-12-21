@@ -449,6 +449,16 @@ pub struct PosixStagingGuard;
 
 impl StagingGuard for PosixStagingGuard {
     fn ensure_safe_dir(&self, dir: &Path) -> Result<(), UpdateError> {
+        for ancestor in dir.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if self.is_reparse_point(ancestor)? {
+                return Err(UpdateError::ReparsePointRejected {
+                    path: ancestor.to_path_buf(),
+                });
+            }
+        }
         std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
         if self.is_reparse_point(dir)? {
             return Err(UpdateError::ReparsePointRejected {
@@ -480,7 +490,19 @@ impl StagingGuard for PosixStagingGuard {
         &self,
         path: &Path,
     ) -> Result<Box<dyn LockedStagedFile>, UpdateError> {
-        let file = File::open(path).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        if !meta.file_type().is_file() {
+            return Err(UpdateError::ReparsePointRejected {
+                path: path.to_path_buf(),
+            });
+        }
         Ok(Box::new(PosixLockedFile {
             path: path.to_path_buf(),
             file,
@@ -488,7 +510,11 @@ impl StagingGuard for PosixStagingGuard {
     }
 
     fn remove_file_best_effort(&self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_file()
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn spawn_verified_installer(&self, _locked: &dyn LockedStagedFile) -> Result<(), UpdateError> {

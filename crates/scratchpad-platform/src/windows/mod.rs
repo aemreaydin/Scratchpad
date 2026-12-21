@@ -62,10 +62,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
-    DefSubclassProc, IVirtualDesktopManager, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW,
-    VirtualDesktopManager,
+    DefSubclassProc, IVirtualDesktopManager, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
+    NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK,
+    NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass,
+    Shell_NotifyIconW, ShellExecuteW, VirtualDesktopManager,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, BringWindowToTop, CreatePopupMenu, CreateWindowExW,
@@ -99,6 +99,7 @@ const WM_APP_REBIND: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_APP_REMOVE_TRAY: u32 = WM_APP + 4;
 pub const WM_APP_QUIT: u32 = WM_APP + 5;
+const WM_APP_NOTIFY: u32 = WM_APP + 6;
 const MENU_CMD_SUMMON: usize = 1001;
 const MENU_CMD_SETTINGS: usize = 1002;
 const MENU_CMD_QUIT: usize = 1003;
@@ -398,6 +399,7 @@ pub struct HotkeyService {
     msg_hwnd: Arc<AtomicIsize>,
     rx: Receiver<HotkeyEvent>,
     tray_stats: Arc<TrayStats>,
+    pending_balloon: Arc<std::sync::Mutex<Option<(String, String)>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -411,6 +413,7 @@ struct HotkeyWndState {
     msg_hwnd_slot: Arc<AtomicIsize>,
     taskbar_created_msg: u32,
     tray_stats: Arc<TrayStats>,
+    pending_balloon: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
 impl HotkeyWndState {
@@ -487,6 +490,20 @@ impl HotkeyWndState {
                 uVersion: NOTIFYICON_VERSION_4,
             },
             ..Default::default()
+        }
+    }
+
+    fn show_balloon(&self, hwnd: HWND, title: &str, body: &str) {
+        if !self.tray_enabled || !self.tray_icon_active {
+            return;
+        }
+        let mut nid = self.make_nid(hwnd);
+        nid.uFlags |= NIF_INFO;
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        write_utf16_bounded(&mut nid.szInfoTitle, title);
+        write_utf16_bounded(&mut nid.szInfo, body);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
         }
     }
 
@@ -629,6 +646,9 @@ impl HotkeyService {
         let hwnd_clone = msg_hwnd.clone();
         let tray_stats = Arc::new(TrayStats::default());
         let stats_clone = tray_stats.clone();
+        let pending_balloon: Arc<std::sync::Mutex<Option<(String, String)>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let balloon_clone = pending_balloon.clone();
         // Encode class name to owned UTF-16 so it can cross thread boundary cleanly.
         let class_u16: Vec<u16> = unsafe {
             let mut len = 0;
@@ -647,6 +667,7 @@ impl HotkeyService {
                     enable_tray,
                     tx,
                     stats_clone,
+                    balloon_clone,
                     init_tx,
                     hwnd_clone,
                 );
@@ -661,6 +682,7 @@ impl HotkeyService {
                 msg_hwnd,
                 rx,
                 tray_stats,
+                pending_balloon,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -706,6 +728,25 @@ impl HotkeyService {
                     Some(&mut result),
                 );
             }
+        }
+    }
+
+    /// Displays a non-focus-stealing tray balloon notification (`NIF_INFO`).
+    pub fn show_tray_notification(&self, title: &str, body: &str) {
+        let raw = self.msg_hwnd.load(Ordering::Acquire);
+        if raw == 0 {
+            return;
+        }
+        if let Ok(mut slot) = self.pending_balloon.lock() {
+            *slot = Some((title.to_owned(), body.to_owned()));
+        }
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_APP_NOTIFY,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 
@@ -766,12 +807,29 @@ fn to_win_modifiers(spec: HotkeySpec) -> HOT_KEY_MODIFIERS {
     mods
 }
 
+fn write_utf16_bounded(dst: &mut [u16], text: &str) {
+    dst.fill(0);
+    let max_units = dst.len().saturating_sub(1);
+    let mut pos = 0usize;
+    for ch in text.chars() {
+        let mut enc = [0u16; 2];
+        let units = ch.encode_utf16(&mut enc);
+        if pos + units.len() > max_units {
+            break;
+        }
+        dst[pos..pos + units.len()].copy_from_slice(units);
+        pos += units.len();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_hotkey_thread(
     spec: HotkeySpec,
     class_u16: Vec<u16>,
     enable_tray: bool,
     tx: Sender<HotkeyEvent>,
     tray_stats: Arc<TrayStats>,
+    pending_balloon: Arc<std::sync::Mutex<Option<(String, String)>>>,
     init_tx: std::sync::mpsc::Sender<Result<isize, PlatformError>>,
     msg_hwnd_slot: Arc<AtomicIsize>,
 ) {
@@ -848,6 +906,7 @@ fn run_hotkey_thread(
             msg_hwnd_slot: msg_hwnd_slot.clone(),
             taskbar_created_msg,
             tray_stats,
+            pending_balloon,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut HotkeyWndState;
@@ -930,7 +989,24 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 x if x == WM_CONTEXTMENU || x == WM_RBUTTONUP => unsafe {
                     (*ptr).show_tray_context_menu(hwnd);
                 },
+                x if x == NIN_BALLOONUSERCLICK => unsafe {
+                    let _ = AllowSetForegroundWindow(std::process::id());
+                    let _ = (*ptr).tx.try_send(HotkeyEvent::OpenSettings);
+                },
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_APP_NOTIFY if !ptr.is_null() => {
+            let msg = unsafe {
+                (*ptr)
+                    .pending_balloon
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.take())
+            };
+            if let Some((title, body)) = msg {
+                unsafe { (*ptr).show_balloon(hwnd, &title, &body) };
             }
             LRESULT(0)
         }

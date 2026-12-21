@@ -160,6 +160,31 @@ impl SettingsSection {
     pub fn from_index(ix: usize) -> Self {
         Self::ALL[ix.min(Self::ALL.len() - 1)]
     }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::General => "general",
+            #[cfg(target_os = "macos")]
+            Self::Permissions => "permissions",
+            Self::Typography => "typography",
+            Self::Appearance => "appearance",
+            Self::ShortcutsPrivacy => "shortcuts_privacy",
+            Self::Updates => "updates",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug {
+            "general" => Some(Self::General),
+            #[cfg(target_os = "macos")]
+            "permissions" => Some(Self::Permissions),
+            "typography" => Some(Self::Typography),
+            "appearance" => Some(Self::Appearance),
+            "shortcuts_privacy" => Some(Self::ShortcutsPrivacy),
+            "updates" => Some(Self::Updates),
+            _ => None,
+        }
+    }
 }
 
 fn corner_slug(corner: WindowCorner) -> &'static str {
@@ -421,10 +446,20 @@ impl SettingsView {
         }
     }
 
+    pub fn sync_external_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+        if self.settings != settings {
+            self.settings = settings;
+            cx.notify();
+        }
+    }
+
     pub fn set_update_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
         if let UpdateState::UpdateAvailable { ref offer } = next {
             self.last_verified_offer = Some((**offer).clone());
-        } else if matches!(next, UpdateState::Idle | UpdateState::UpToDate { .. }) {
+        } else if matches!(
+            next,
+            UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::JustUpdated { .. }
+        ) {
             self.last_verified_offer = None;
         }
         if self.update_state != next {
@@ -436,7 +471,7 @@ impl SettingsView {
     fn run_update_primary_action(&mut self, cx: &mut Context<Self>) {
         let mode = self.update_controller.install_mode();
         match self.update_state.clone() {
-            UpdateState::Idle | UpdateState::UpToDate { .. } => {
+            UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::JustUpdated { .. } => {
                 self.update_controller
                     .start_check(&self.settings, true, self.update_tx.clone());
             }
@@ -459,11 +494,10 @@ impl SettingsView {
                 if mode.supports_in_app_install()
                     && let Some(offer) = self.last_verified_offer.clone()
                 {
-                    self.update_controller.start_install(
+                    let _ = self.update_tx.try_send(UpdateUiMessage::PrepareAndInstall {
                         staged_path,
-                        offer,
-                        self.update_tx.clone(),
-                    );
+                        offer: Box::new(offer),
+                    });
                 } else {
                     self.update_controller.open_external_url(&release_url);
                 }
@@ -1381,6 +1415,28 @@ impl Render for SettingsView {
                         None,
                         "Installing update",
                     ),
+                    UpdateState::JustUpdated {
+                        from_version,
+                        version,
+                    } => {
+                        let detail = match from_version {
+                            Some(prev) => format!(
+                                "Upgraded from {prev} to {version}. Your notes and settings were preserved."
+                            ),
+                            None => format!(
+                                "Now running version {version}. Your notes and settings were preserved."
+                            ),
+                        };
+                        (
+                            format!("Updated to Scratchpad {version}"),
+                            detail,
+                            "Check for updates",
+                            None,
+                            false,
+                            None,
+                            "Update complete",
+                        )
+                    }
                     UpdateState::Error {
                         kind,
                         message,

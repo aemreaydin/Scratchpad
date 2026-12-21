@@ -801,10 +801,15 @@ pub struct WinStagingGuard;
 
 impl StagingGuard for WinStagingGuard {
     fn ensure_safe_dir(&self, dir: &Path) -> Result<(), UpdateError> {
-        if self.is_reparse_point(dir)? {
-            return Err(UpdateError::ReparsePointRejected {
-                path: dir.to_path_buf(),
-            });
+        for ancestor in dir.ancestors() {
+            if ancestor.as_os_str().is_empty() {
+                continue;
+            }
+            if self.is_reparse_point(ancestor)? {
+                return Err(UpdateError::ReparsePointRejected {
+                    path: ancestor.to_path_buf(),
+                });
+            }
         }
         std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
         if self.is_reparse_point(dir)? {
@@ -835,6 +840,7 @@ impl StagingGuard for WinStagingGuard {
             .write(true)
             .create_new(true)
             .share_mode(0) // Exclusive write handle prevents concurrent tampering while streaming.
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(path)
             .map_err(|e| UpdateError::Io(e.to_string()))?;
         Ok(Box::new(file))
@@ -863,7 +869,12 @@ impl StagingGuard for WinStagingGuard {
     }
 
     fn remove_file_best_effort(&self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+        if matches!(self.is_reparse_point(path), Ok(false))
+            && let Ok(meta) = std::fs::symlink_metadata(path)
+            && meta.file_type().is_file()
+        {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     fn spawn_verified_installer(&self, locked: &dyn LockedStagedFile) -> Result<(), UpdateError> {

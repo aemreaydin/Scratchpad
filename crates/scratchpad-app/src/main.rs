@@ -7,8 +7,9 @@ use scratchpad_app::settings_view::{
 };
 use scratchpad_app::theme::Theme;
 use scratchpad_app::update_service::{
-    LiveUpdateController, UpdateController, UpdateUiMessage, VerifiedUpdateOffer,
-    new_update_channel,
+    DEFAULT_RELEASES_PAGE_URL, LiveUpdateController, PostUpdateHandoff, ReconcileOutcome,
+    UpdateController, UpdateErrorKind, UpdateState, UpdateUiMessage, VerifiedUpdateOffer,
+    new_update_channel, reconcile_post_update,
 };
 use scratchpad_app::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use scratchpad_platform::current::{
@@ -24,11 +25,12 @@ use scratchpad_platform::{
     VisibilityState, WindowAnchor, WindowController, platform_startup_registrar,
 };
 use scratchpad_storage::{
-    SavedWindowPos, StorageBackend, WindowCorner, WorkspaceStorage, default_storage_dir,
+    SavedWindowPos, StorageBackend, UpdateHandoffReceipt, WindowCorner, WorkspaceStorage,
+    default_storage_dir,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
@@ -80,6 +82,7 @@ struct CliOptions {
     data_dir: Option<PathBuf>,
     bench_latency: bool,
     start_hidden: bool,
+    post_update: bool,
     version: bool,
     quit: bool,
 }
@@ -89,6 +92,7 @@ fn parse_cli() -> CliOptions {
         data_dir: None,
         bench_latency: false,
         start_hidden: false,
+        post_update: false,
         version: false,
         quit: false,
     };
@@ -97,6 +101,7 @@ fn parse_cli() -> CliOptions {
         match arg.as_str() {
             "--bench-latency" => opts.bench_latency = true,
             "--start-hidden" => opts.start_hidden = true,
+            "--post-update" => opts.post_update = true,
             "--version" | "-V" => opts.version = true,
             "--quit" => opts.quit = true,
             "--data-dir" => {
@@ -473,10 +478,19 @@ async fn open_or_focus_settings_window(
     let popup_apply = popup_slot.clone();
     let on_apply = Arc::new(
         move |new_settings: scratchpad_storage::AppSettings, cx: &mut App| {
-            let clean = new_settings.sanitized();
+            let mut clean = new_settings.sanitized();
             let hc = query_accessibility_settings().high_contrast;
-            let prev_corner = shared_apply.settings.lock().window_corner.normalized();
-            *shared_apply.settings.lock() = clean.clone();
+            let prev_corner = {
+                let mut cur = shared_apply.settings.lock();
+                // Preserve authoritative update metadata written off-window by PersistCheckMeta.
+                clean.last_update_check_unix = cur.last_update_check_unix;
+                clean.last_update_etag = cur.last_update_etag.clone();
+                clean.last_seen_manifest_seq = cur.last_seen_manifest_seq;
+                clean.last_seen_manifest_timestamp = cur.last_seen_manifest_timestamp;
+                let prev = cur.window_corner.normalized();
+                *cur = clean.clone();
+                prev
+            };
 
             let should_snap_corner = clean.window_corner != WindowCorner::Free
                 && (clean.window_corner != prev_corner
@@ -501,12 +515,12 @@ async fn open_or_focus_settings_window(
                 let _ = shared_apply.pos_wake_tx.try_send(());
             }
 
-            let storage = shared_apply.storage.clone();
             let meta = shared_apply.snapshot_metadata();
+            let save_gen = shared_apply.next_meta_save_gen();
+            let shared_bg = shared_apply.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let mut guard = storage.lock();
-                    let _ = guard.save_metadata(&meta);
+                    shared_bg.save_metadata_ordered(&meta, save_gen);
                 })
                 .detach();
         },
@@ -679,15 +693,29 @@ fn main() {
     }
 
     // 2. Single-instance lock (skipped in --bench-latency so verification runs alongside any instance).
+    // On --post-update relaunch, wait briefly for the exiting previous version to release its mutex.
     let _single_instance = if cli.bench_latency {
         None
     } else {
-        match SingleInstanceGuard::acquire_or_notify() {
-            Ok(SingleInstanceOutcome::Primary(guard)) => Some(guard),
-            Ok(SingleInstanceOutcome::AlreadyRunningNotified) => return,
-            Err(err) => {
-                eprintln!("Single-instance check failed: {err}");
-                return;
+        let deadline = cli
+            .post_update
+            .then(|| Instant::now() + Duration::from_secs(3));
+        loop {
+            match SingleInstanceGuard::acquire_or_notify() {
+                Ok(SingleInstanceOutcome::Primary(guard)) => break Some(guard),
+                Ok(SingleInstanceOutcome::AlreadyRunningNotified) => {
+                    if let Some(dl) = deadline
+                        && Instant::now() < dl
+                    {
+                        std::thread::sleep(Duration::from_millis(75));
+                        continue;
+                    }
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("Single-instance check failed: {err}");
+                    return;
+                }
             }
         }
     };
@@ -695,9 +723,23 @@ fn main() {
     // 3. Open crash-safe dynamic-tab storage in parallel with GPUI graphics startup.
     let storage_dir = cli.data_dir.unwrap_or_else(default_storage_dir);
     let storage_dir_bg = storage_dir.clone();
+    let storage_post_update = cli.post_update;
     let storage_thread = std::thread::Builder::new()
         .name("ScratchpadStorageInit".to_owned())
-        .spawn(move || WorkspaceStorage::open(&storage_dir_bg))
+        .spawn(move || {
+            let deadline = storage_post_update.then(|| Instant::now() + Duration::from_secs(3));
+            loop {
+                match WorkspaceStorage::open(&storage_dir_bg) {
+                    Ok(ws) => return Ok(ws),
+                    Err(scratchpad_storage::StorageError::AlreadyLocked { .. })
+                        if deadline.is_some_and(|dl| Instant::now() < dl) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(75));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        })
         .expect("spawn storage init thread");
 
     let hotkey_spec = HotkeySpec::default();
@@ -753,7 +795,7 @@ fn main() {
         .with_quit_mode(QuitMode::Explicit);
 
     // Join storage AFTER application() finishes graphics init so disk I/O overlaps startup.
-    let storage: Box<dyn StorageBackend> = match storage_thread.join() {
+    let mut storage: Box<dyn StorageBackend> = match storage_thread.join() {
         Ok(Ok(ws)) => Box::new(ws),
         Ok(Err(err)) => {
             eprintln!("Failed to open storage at {}: {err}", storage_dir.display());
@@ -764,7 +806,134 @@ fn main() {
             return;
         }
     };
-    let initial_meta = storage.load_metadata().sanitized();
+    let mut initial_meta = storage.load_metadata().sanitized();
+    let consumed_handoff = initial_meta.pending_update_handoff.take();
+    let current_ver_str = env!("SCRATCHPAD_VERSION").to_owned();
+    let mut initial_update_state = UpdateState::Idle;
+    let mut restore_settings_section: Option<SettingsSection> = None;
+    let mut restore_popup_visible = false;
+    let mut post_update_balloon: Option<String> = None;
+
+    if !cli.bench_latency {
+        let handoff_cmp = consumed_handoff.as_ref().map(|h| PostUpdateHandoff {
+            from_version: h.from_version.clone(),
+            target_version: h.target_version.clone(),
+            staged_filename: h.staged_filename.clone(),
+        });
+        #[cfg(any(windows, target_os = "macos"))]
+        let outcome = {
+            let cur_sv = scratchpad_app::update_service::SemVer::parse(&current_ver_str).unwrap_or(
+                scratchpad_app::update_service::SemVer {
+                    major: 0,
+                    minor: 0,
+                    patch: 0,
+                    pre: Vec::new(),
+                },
+            );
+            reconcile_post_update(
+                &cur_sv,
+                initial_meta.last_run_version.as_deref(),
+                handoff_cmp.as_ref(),
+            )
+        };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let outcome = reconcile_post_update(
+            &current_ver_str,
+            initial_meta.last_run_version.as_deref(),
+            handoff_cmp.as_ref(),
+        );
+
+        let mut meta_dirty = consumed_handoff.is_some();
+        if initial_meta.last_run_version.as_deref() != Some(current_ver_str.as_str()) {
+            initial_meta.last_run_version = Some(current_ver_str.clone());
+            meta_dirty = true;
+        }
+        match outcome {
+            ReconcileOutcome::Updated {
+                from_version,
+                to_version,
+                clear_skipped,
+            } => {
+                if clear_skipped {
+                    let _ = initial_meta.settings.skipped_update_version.take();
+                }
+                initial_meta.pending_update_notice_version = Some(to_version.clone());
+                meta_dirty = true;
+                initial_update_state = UpdateState::JustUpdated {
+                    from_version: Some(from_version),
+                    version: to_version.clone(),
+                };
+                post_update_balloon = Some(to_version);
+                if let Some(ref h) = consumed_handoff {
+                    restore_popup_visible = h.popup_visible;
+                    if h.settings_open {
+                        restore_settings_section = h
+                            .settings_section
+                            .as_deref()
+                            .and_then(SettingsSection::from_slug)
+                            .or(Some(SettingsSection::Updates));
+                    }
+                }
+            }
+            ReconcileOutcome::InstallFailed {
+                from_version,
+                target_version,
+            } => {
+                initial_update_state = UpdateState::Error {
+                    kind: UpdateErrorKind::Io,
+                    message: format!(
+                        "Update from {from_version} to {target_version} did not complete. Still running {from_version}."
+                    ),
+                    retryable: true,
+                    fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
+                };
+                if let Some(ref h) = consumed_handoff {
+                    restore_popup_visible = h.popup_visible;
+                    if h.settings_open {
+                        restore_settings_section = Some(SettingsSection::Updates);
+                    }
+                }
+            }
+            ReconcileOutcome::FirstRun
+            | ReconcileOutcome::NoChange
+            | ReconcileOutcome::Downgraded { .. } => {}
+        }
+        if meta_dirty {
+            let _ = storage.save_metadata(&initial_meta);
+        }
+
+        // Clean stale/verified installer artifacts off the UI thread with reparse/containment guards.
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let cleanup_ctrl = LiveUpdateController::from_env();
+            let data_dir_guard = storage_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name("ScratchpadUpdateCleanup".to_owned())
+                .spawn(move || {
+                    let exe_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                    let mut protected: Vec<&std::path::Path> = vec![data_dir_guard.as_path()];
+                    if let Some(ref d) = exe_dir {
+                        protected.push(d.as_path());
+                    }
+                    let _ = cleanup_ctrl.cleanup_staging(&protected);
+                });
+        }
+    }
+
+    #[cfg(windows)]
+    if let Some(ref ver) = post_update_balloon
+        && let Some(svc) = hotkey_service_slot.lock().as_ref()
+    {
+        svc.show_tray_notification(
+            "Scratchpad updated",
+            &format!("Updated to version {ver}. Your notes and settings were preserved."),
+        );
+    }
+
+    *update_state_slot.lock() = initial_update_state;
+
     let initial_active_id = storage.active_tab_id().to_owned();
     let initial_theme = Theme::effective(&initial_meta.settings.theme_id, startup_hc);
 
@@ -781,6 +950,9 @@ fn main() {
         }),
         manual_window_pos: Mutex::new(initial_meta.manual_window_pos),
         settings: Mutex::new(initial_meta.settings),
+        last_run_version: Mutex::new(initial_meta.last_run_version),
+        pending_update_notice: Mutex::new(initial_meta.pending_update_notice_version),
+        meta_save_gen: AtomicU64::new(0),
         settings_open: AtomicBool::new(false),
         is_dragging: AtomicBool::new(false),
         in_size_move: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -859,11 +1031,11 @@ fn main() {
                     });
                 }
                 let meta = rsz_shared.snapshot_metadata();
-                let storage = rsz_shared.storage.clone();
+                let save_gen = rsz_shared.next_meta_save_gen();
+                let shared_bg = rsz_shared.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        let mut guard = storage.lock();
-                        let _ = guard.save_metadata(&meta);
+                        shared_bg.save_metadata_ordered(&meta, save_gen);
                     })
                     .detach();
             }
@@ -872,6 +1044,7 @@ fn main() {
 
         let pos_shared = shared_for_quit.clone();
         let pos_window = active_window.clone();
+        let pos_settings = settings_window.clone();
         cx.spawn(async move |cx| {
             while pos_wake_rx.recv().await.is_ok() {
                 let Some(cmd) = pos_shared.pending_pos_cmd.lock().take() else {
@@ -923,12 +1096,20 @@ fn main() {
                                     });
                                 });
                             }
+                            if let Some((sh, sv)) = pos_settings.lock().clone() {
+                                let s_sync = s_now.clone();
+                                let _ = cx.update_window(sh, |_, _, cx| {
+                                    sv.update(cx, |v, cx| {
+                                        v.sync_external_settings(s_sync, cx);
+                                    });
+                                });
+                            }
                             let meta = pos_shared.snapshot_metadata();
-                            let storage = pos_shared.storage.clone();
+                            let save_gen = pos_shared.next_meta_save_gen();
+                            let shared_bg = pos_shared.clone();
                             cx.background_executor()
                                 .spawn(async move {
-                                    let mut guard = storage.lock();
-                                    let _ = guard.save_metadata(&meta);
+                                    shared_bg.save_metadata_ordered(&meta, save_gen);
                                 })
                                 .detach();
                         }
@@ -954,7 +1135,9 @@ fn main() {
         let quit_window = active_window.clone();
         let quit_hotkey = hotkey_for_quit.clone();
         let quit_shared = shared_for_quit.clone();
+        let quit_update_ctrl = update_controller.clone();
         cx.on_app_quit(move |cx| {
+            quit_update_ctrl.cancel();
             if let Some((_, view)) = quit_window.lock().clone() {
                 view.update(cx, |v, _| v.flush_sync_all());
             } else {
@@ -1024,9 +1207,12 @@ fn main() {
 
         // Update state-machine event pump (off the UI thread for all network/verify work).
         let upd_shared_rx = shared_for_quit.clone();
+        let upd_popup_slot = active_window.clone();
         let upd_settings_slot = settings_window.clone();
         let upd_state_rx = update_state_slot.clone();
         let upd_offer_rx = update_offer_slot.clone();
+        let upd_ctrl_rx = update_controller.clone();
+        let upd_tx_rx = update_tx.clone();
         cx.spawn(async move |cx| {
             while let Ok(msg) = update_rx.recv().await {
                 match msg {
@@ -1038,13 +1224,10 @@ fn main() {
                             n
                         };
                         match &next {
-                            scratchpad_app::update_service::UpdateState::UpdateAvailable {
-                                offer,
-                            } => {
+                            UpdateState::UpdateAvailable { offer } => {
                                 *upd_offer_rx.lock() = Some((**offer).clone());
                             }
-                            scratchpad_app::update_service::UpdateState::Idle
-                            | scratchpad_app::update_service::UpdateState::UpToDate { .. } => {
+                            UpdateState::Idle | UpdateState::UpToDate { .. } => {
                                 *upd_offer_rx.lock() = None;
                             }
                             _ => {}
@@ -1058,12 +1241,11 @@ fn main() {
                         }
                     }
                     UpdateUiMessage::PersistCheckMeta(meta_upd) => {
-                        {
+                        let synced_settings = {
                             let mut s = upd_shared_rx.settings.lock();
                             s.last_update_check_unix = Some(meta_upd.checked_at_unix);
-                            if meta_upd.etag.is_some() {
-                                s.last_update_etag = meta_upd.etag;
-                            }
+                            // Replace ETag unconditionally so a 200 offer response clears stale ETags.
+                            s.last_update_etag = meta_upd.etag;
                             if let Some(seq) = meta_upd.manifest_seq {
                                 s.last_seen_manifest_seq = Some(
                                     s.last_seen_manifest_seq.map_or(seq, |prev| prev.max(seq)),
@@ -1075,17 +1257,118 @@ fn main() {
                                         .map_or(ts, |prev| prev.max(ts)),
                                 );
                             }
+                            s.clone()
+                        };
+                        if let Some((sh, view)) = upd_settings_slot.lock().clone() {
+                            let _ = cx.update_window(sh, |_, _, cx| {
+                                view.update(cx, |v, cx| {
+                                    v.sync_external_settings(synced_settings, cx);
+                                });
+                            });
                         }
                         let meta = upd_shared_rx.snapshot_metadata();
-                        let storage = upd_shared_rx.storage.clone();
+                        let save_gen = upd_shared_rx.next_meta_save_gen();
+                        let shared_bg = upd_shared_rx.clone();
                         cx.background_executor()
                             .spawn(async move {
-                                let mut guard = storage.lock();
-                                let _ = guard.save_metadata(&meta);
+                                shared_bg.save_metadata_ordered(&meta, save_gen);
                             })
                             .detach();
                     }
+                    UpdateUiMessage::PrepareAndInstall { staged_path, offer } => {
+                        let popup_hwnd = upd_shared_rx.raw_hwnd.load(Ordering::Acquire);
+                        let popup_visible = popup_hwnd != 0
+                            && upd_shared_rx.controller.visibility_state(popup_hwnd)
+                                != VisibilityState::Hidden;
+                        let settings_section = upd_settings_slot
+                            .lock()
+                            .as_ref()
+                            .and_then(|(sh, sv)| {
+                                cx.update_window(*sh, |_, _, cx| {
+                                    sv.read(cx).section.slug().to_owned()
+                                })
+                                .ok()
+                            });
+                        let mut editor_restore: Option<(String, usize, usize, f32)> = None;
+                        let mut flush_err: Option<String> = None;
+                        if let Some((ph, pv)) = upd_popup_slot.lock().clone() {
+                            let res = cx.update_window(ph, |_, _, cx| {
+                                pv.update(cx, |v, _| {
+                                    let captured = v.capture_editor_restore();
+                                    v.flush_sync_all_checked().map(|()| captured)
+                                })
+                            });
+                            match res {
+                                Ok(Ok(captured)) => editor_restore = Some(captured),
+                                Ok(Err(e)) => flush_err = Some(e),
+                                Err(_) => {}
+                            }
+                        }
+                        if let Some(err) = flush_err {
+                            let fail = UpdateState::Error {
+                                kind: UpdateErrorKind::Io,
+                                message: format!(
+                                    "Could not save your notes before updating ({err}). Update cancelled."
+                                ),
+                                retryable: true,
+                                fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
+                            };
+                            *upd_state_rx.lock() = fail.clone();
+                            if let Some((sh, view)) = upd_settings_slot.lock().clone() {
+                                let _ = cx.update_window(sh, |_, _, cx| {
+                                    view.update(cx, |v, cx| v.set_update_state(fail, cx));
+                                });
+                            }
+                            continue;
+                        }
+                        let mut meta = upd_shared_rx.snapshot_metadata();
+                        let staged_filename = staged_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_owned);
+                        meta.pending_update_handoff = Some(UpdateHandoffReceipt {
+                            from_version: upd_ctrl_rx.current_version().to_owned(),
+                            target_version: offer.version.to_string(),
+                            staged_filename,
+                            popup_visible,
+                            settings_open: settings_section.is_some(),
+                            settings_section,
+                            active_tab_id: editor_restore.as_ref().map(|r| r.0.clone()),
+                            cursor_offset: editor_restore.as_ref().map(|r| r.1),
+                            selection_anchor: editor_restore.as_ref().map(|r| r.2),
+                            scroll_y: editor_restore.as_ref().map(|r| r.3),
+                        });
+                        let persist_res = {
+                            let _ = upd_shared_rx.next_meta_save_gen();
+                            let mut store = upd_shared_rx.storage.lock();
+                            store.save_metadata(&meta)
+                        };
+                        if let Err(err) = persist_res {
+                            let fail = UpdateState::Error {
+                                kind: UpdateErrorKind::Io,
+                                message: format!(
+                                    "Could not write update handoff receipt ({err}). Update cancelled."
+                                ),
+                                retryable: true,
+                                fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
+                            };
+                            *upd_state_rx.lock() = fail.clone();
+                            if let Some((sh, view)) = upd_settings_slot.lock().clone() {
+                                let _ = cx.update_window(sh, |_, _, cx| {
+                                    view.update(cx, |v, cx| v.set_update_state(fail, cx));
+                                });
+                            }
+                            continue;
+                        }
+                        upd_ctrl_rx.start_install(staged_path, *offer, upd_tx_rx.clone());
+                    }
                     UpdateUiMessage::RequestQuit => {
+                        upd_ctrl_rx.cancel();
+                        if let Some((ph, pv)) = upd_popup_slot.lock().clone() {
+                            let _ = cx.update_window(ph, |_, _, cx| {
+                                pv.update(cx, |v, _| v.flush_sync_all());
+                            });
+                        }
                         cx.update(|cx| cx.quit());
                         break;
                     }
@@ -1120,6 +1403,9 @@ fn main() {
             }
         }
 
+        let startup_handoff = consumed_handoff;
+        let startup_settings_sec = restore_settings_section;
+        let startup_show_popup = !start_hidden || restore_popup_visible;
         cx.spawn(async move |cx| {
             let initial_hk_err = hk_err_main.lock().clone();
             let slot = match open_popup_window(
@@ -1127,7 +1413,7 @@ fn main() {
                 shared_main.clone(),
                 resize_tx.clone(),
                 initial_hk_err,
-                !start_hidden,
+                startup_show_popup,
                 Some(startup_hc),
             )
             .await
@@ -1139,9 +1425,39 @@ fn main() {
                     return;
                 }
             };
+            if let Some(ref h) = startup_handoff {
+                let (ph, pv) = &slot;
+                let tab_id = h.active_tab_id.clone();
+                let cursor = h.cursor_offset;
+                let anchor = h.selection_anchor;
+                let scroll = h.scroll_y;
+                let _ = cx.update_window(*ph, |_, window, cx| {
+                    pv.update(cx, |v, cx| {
+                        v.restore_editor_state(
+                            tab_id.as_deref(),
+                            cursor,
+                            anchor,
+                            scroll,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+            if startup_show_popup {
+                let (ph, pv) = &slot;
+                let _ = cx.update_window(*ph, |_, _, cx| {
+                    pv.update(cx, |v, cx| v.show_pending_update_notice_if_any(cx));
+                });
+            }
+            let init_hwnd = shared_main.raw_hwnd.load(Ordering::Acquire);
+            if init_hwnd != 0 {
+                let pinned = *shared_main.pinned.lock();
+                shared_main.controller.set_always_on_top(init_hwnd, pinned);
+            }
             *win_slot.lock() = Some(slot);
 
-            if start_hidden {
+            if !startup_show_popup {
                 let h = shared_main.raw_hwnd.load(Ordering::Acquire);
                 if h != 0 {
                     shared_main.controller.hide_and_restore_focus(h, None);
@@ -1149,6 +1465,24 @@ fn main() {
                     *shared_main.last_dismiss_instant.lock() = Some(Instant::now());
                     let _ = shared_main.idle_wake_tx.try_send(());
                 }
+            }
+            if let Some(sec) = startup_settings_sec {
+                open_or_focus_settings_window(
+                    cx,
+                    shared_main.clone(),
+                    win_slot.clone(),
+                    settings_slot.clone(),
+                    startup_registrar.clone(),
+                    integration_controller.clone(),
+                    update_controller.clone(),
+                    update_tx.clone(),
+                    update_state_slot.clone(),
+                    update_offer_slot.clone(),
+                    hotkey_label.clone(),
+                    hk_err_main.clone(),
+                    Some(sec),
+                )
+                .await;
             }
 
             // Event-driven Tier-2 Deep Idle monitor (0 timer wakeups while visible or headless).
@@ -1184,12 +1518,14 @@ fn main() {
                     {
                         continue;
                     }
-                    let maybe_slot = win_idle.lock().take();
-                    if let Some((h, view)) = maybe_slot {
+                    // Flush before removing the handle so concurrent on_app_quit cannot skip flush_sync_all().
+                    let existing_slot = win_idle.lock().clone();
+                    if let Some((h, view)) = existing_slot {
                         let _ = cx.update_window(h, |_, window, cx| {
                             view.update(cx, |v, _| v.flush_sync_all());
                             window.remove_window();
                         });
+                        *win_idle.lock() = None;
                         shared_idle.raw_hwnd.store(0, Ordering::Release);
                         cx.background_executor()
                             .timer(Duration::from_millis(50))
@@ -1355,6 +1691,7 @@ fn main() {
                                 let _ = cx.update_window(h, |_, window, cx| {
                                     view.update(cx, |v, cx| {
                                         v.apply_settings(s_now, hc, cx);
+                                        v.show_pending_update_notice_if_any(cx);
                                         window.focus(&v.focus_handle, cx);
                                         cx.notify();
                                     });

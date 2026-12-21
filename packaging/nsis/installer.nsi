@@ -130,21 +130,23 @@ Function ${UN}StopRunningScratchpad
     Goto done
   ${EndIf}
 
-  ; Signal hidden hotkey host window via WM_APP_QUIT (retry lookup during early startup).
-  StrCpy $2 0 ; posted
+  ; Signal hidden hotkey host window via WM_APP_QUIT (retry lookup and post across startup/teardown).
+  StrCpy $2 0 ; last post elapsed ms
   StrCpy $3 0 ; elapsed ms
   ${DoWhile} $3 < 5000
-    ${If} $2 == 0
+    ${If} $3 == 0
+    ${OrIf} $2 >= 250
       System::Call 'user32::FindWindowExW(p 0, p 0, w "${HOTKEY_WINDOW_CLASS}", p 0) p.r1'
       ${If} $1 != 0
         System::Call 'user32::PostMessageW(p r1, i ${WM_APP_QUIT}, p 0, p 0) i.r4'
         ${If} $4 != 0
-          StrCpy $2 1
+          StrCpy $2 0
         ${EndIf}
       ${EndIf}
     ${EndIf}
     Sleep 50
     IntOp $3 $3 + 50
+    IntOp $2 $2 + 50
     Call ${UN}IsScratchpadRunning
     Pop $0
     ${If} $0 == 0
@@ -240,20 +242,21 @@ Section Install
     StrCpy $HadStartupEntryBeforeInstall 1
   ${EndIf}
 
-  ${If} $WasRunningBeforeInstall == 1
-    Call StopRunningScratchpad
-    Pop $0
-    ${If} $0 == 0
-      MessageBox MB_ICONSTOP|MB_OK "${PRODUCTNAME} is still running and could not close cleanly. Quit from the system tray and retry." /SD IDOK
-      Abort
-    ${EndIf}
-  ${EndIf}
-
+  ; Reject symlink/reparse-point install dir BEFORE executing anything from $INSTDIR.
   System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.r1'
   ${If} $1 <> ${INVALID_FILE_ATTRIBUTES}
     IntOp $2 $1 & ${FILE_ATTRIBUTE_REPARSE_POINT}
     ${If} $2 != 0
       MessageBox MB_ICONSTOP|MB_OK "Install directory is a symlink or reparse point and was rejected." /SD IDOK
+      Abort
+    ${EndIf}
+  ${EndIf}
+
+  ${If} $WasRunningBeforeInstall == 1
+    Call StopRunningScratchpad
+    Pop $0
+    ${If} $0 == 0
+      MessageBox MB_ICONSTOP|MB_OK "${PRODUCTNAME} is still running and could not close cleanly. Quit from the system tray and retry." /SD IDOK
       Abort
     ${EndIf}
   ${EndIf}
@@ -290,7 +293,7 @@ Function .onInstSuccess
   IfSilent 0 done
   ${If} $WasRunningBeforeInstall == 1
   ${OrIf} $RelaunchRequested == 1
-    ExecShell "open" "$INSTDIR\${MAINBINARYNAME}.exe" "--start-hidden"
+    ExecShell "open" "$INSTDIR\${MAINBINARYNAME}.exe" "--start-hidden --post-update"
   ${EndIf}
 done:
 FunctionEnd

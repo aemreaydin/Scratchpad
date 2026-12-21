@@ -6,8 +6,9 @@ pub const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/aemreaydin/Scrat
 
 #[cfg(any(windows, target_os = "macos"))]
 pub use scratchpad_platform::update::{
-    InstallMode, UpdateErrorKind, UpdateEvent, UpdateState, VerifiedUpdateOffer, now_unix_secs,
-    transition_state,
+    InstallMode, PostUpdateHandoff, ReconcileOutcome, SemVer, UpdateErrorKind, UpdateEvent,
+    UpdateState, VerifiedUpdateOffer, cleanup_staging_dir, default_staging_dir, now_unix_secs,
+    reconcile_post_update, transition_state,
 };
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -80,6 +81,10 @@ pub enum UpdateState {
     Installing {
         version: String,
     },
+    JustUpdated {
+        from_version: Option<String>,
+        version: String,
+    },
     Error {
         kind: UpdateErrorKind,
         message: String,
@@ -92,6 +97,11 @@ pub enum UpdateState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateEvent {
     Reset,
+    AcknowledgeUpdated,
+    PostUpdateConfirmed {
+        from_version: Option<String>,
+        version: String,
+    },
     Fail {
         kind: UpdateErrorKind,
         message: String,
@@ -101,9 +111,20 @@ pub enum UpdateEvent {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-pub fn transition_state(_current: &UpdateState, event: UpdateEvent) -> UpdateState {
+pub fn transition_state(current: &UpdateState, event: UpdateEvent) -> UpdateState {
     match event {
         UpdateEvent::Reset => UpdateState::Idle,
+        UpdateEvent::AcknowledgeUpdated => match current {
+            UpdateState::JustUpdated { .. } => UpdateState::Idle,
+            other => other.clone(),
+        },
+        UpdateEvent::PostUpdateConfirmed {
+            from_version,
+            version,
+        } => UpdateState::JustUpdated {
+            from_version,
+            version,
+        },
         UpdateEvent::Fail {
             kind,
             message,
@@ -116,6 +137,43 @@ pub fn transition_state(_current: &UpdateState, event: UpdateEvent) -> UpdateSta
             fallback_url,
         },
     }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostUpdateHandoff {
+    pub from_version: String,
+    pub target_version: String,
+    pub staged_filename: Option<String>,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    FirstRun,
+    NoChange,
+    Updated {
+        from_version: String,
+        to_version: String,
+        clear_skipped: bool,
+    },
+    InstallFailed {
+        from_version: String,
+        target_version: String,
+    },
+    Downgraded {
+        from_version: String,
+        current_version: String,
+    },
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn reconcile_post_update(
+    _current_version: &str,
+    _last_run_version: Option<&str>,
+    _handoff: Option<&PostUpdateHandoff>,
+) -> ReconcileOutcome {
+    ReconcileOutcome::NoChange
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -136,6 +194,10 @@ pub struct UpdateCheckMetadata {
 pub enum UpdateUiMessage {
     Event(UpdateEvent),
     PersistCheckMeta(UpdateCheckMetadata),
+    PrepareAndInstall {
+        staged_path: PathBuf,
+        offer: Box<VerifiedUpdateOffer>,
+    },
     RequestQuit,
 }
 
@@ -201,10 +263,17 @@ mod platform_impl {
                 return false;
             }
             const DAY_SECS: i64 = 24 * 60 * 60;
+            const SKEW_TOLERANCE_SECS: i64 = 3600;
             match settings.last_update_check_unix {
                 None => true,
+                // If the clock jumped backward by more than an hour, don't suppress checks indefinitely.
+                Some(last) if last > now_unix.saturating_add(SKEW_TOLERANCE_SECS) => true,
                 Some(last) => now_unix.saturating_sub(last) >= DAY_SECS,
             }
+        }
+
+        pub fn cleanup_staging(&self, protected_dirs: &[&std::path::Path]) -> usize {
+            self.engine.cleanup_staging(protected_dirs)
         }
 
         fn begin_op(&self) -> (u64, Arc<AtomicBool>) {
@@ -458,6 +527,9 @@ mod platform_impl {
             } else {
                 url
             };
+            if !scratchpad_platform::update::is_allowed_update_url(candidate, false) {
+                return open_url_safe(DEFAULT_RELEASES_PAGE_URL);
+            }
             open_url_safe(candidate)
         }
     }
@@ -474,12 +546,14 @@ mod platform_impl {
             UpdateError::Timeout => {
                 format!("Update {phase} timed out. Check your connection and retry.")
             }
-            UpdateError::Manifest(m) => format!("Update manifest rejected: {m}"),
+            UpdateError::Manifest(_) => {
+                "Update manifest failed verification and was rejected.".to_owned()
+            }
             UpdateError::HashMismatch => {
                 "Downloaded installer failed SHA-256 verification and was discarded.".to_owned()
             }
-            UpdateError::CodeSignature(detail) => {
-                format!("Installer signature verification failed: {detail}")
+            UpdateError::CodeSignature(_) => {
+                "Installer signature verification failed and the file was discarded.".to_owned()
             }
             UpdateError::ReparsePointRejected { .. } => {
                 "Update staging folder is a symlink or reparse point and was rejected.".to_owned()
@@ -492,7 +566,17 @@ mod platform_impl {
                     "Couldn't reach GitHub during update {phase}. Check your connection or download manually."
                 )
             }
-            other => other.to_string(),
+            UpdateError::Io(_) => {
+                format!("Local file error during update {phase}. Retry or download manually.")
+            }
+            UpdateError::SizeMismatch { .. } | UpdateError::Oversized => {
+                "Downloaded installer size did not match the signed manifest.".to_owned()
+            }
+            UpdateError::InstallModeMismatch(_) => {
+                "In-app install is not supported for this build. Download from GitHub Releases."
+                    .to_owned()
+            }
+            UpdateError::Cancelled => "Update cancelled.".to_owned(),
         }
     }
 }
@@ -512,6 +596,10 @@ impl LiveUpdateController {
 
     pub fn should_auto_check(_settings: &AppSettings, _now_unix: i64) -> bool {
         false
+    }
+
+    pub fn cleanup_staging(&self, _protected_dirs: &[&std::path::Path]) -> usize {
+        0
     }
 }
 
