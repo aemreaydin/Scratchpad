@@ -931,6 +931,8 @@ fn main() {
             &format!("Updated to version {ver}. Your notes and settings were preserved."),
         );
     }
+    #[cfg(not(windows))]
+    let _ = post_update_balloon;
 
     *update_state_slot.lock() = initial_update_state;
 

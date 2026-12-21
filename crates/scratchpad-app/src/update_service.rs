@@ -41,6 +41,7 @@ pub enum UpdateErrorKind {
     CodeSignature,
     ReparsePoint,
     RateLimited,
+    Io,
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -596,10 +597,6 @@ impl LiveUpdateController {
 
     pub fn should_auto_check(_settings: &AppSettings, _now_unix: i64) -> bool {
         false
-    }
-
-    pub fn cleanup_staging(&self, _protected_dirs: &[&std::path::Path]) -> usize {
-        0
     }
 }
 
