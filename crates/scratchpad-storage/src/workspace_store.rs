@@ -9,10 +9,10 @@ use std::sync::Arc;
 pub const LEGACY_SLOT_COUNT: usize = 5;
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
-#[cfg(target_os = "macos")]
-pub const DEFAULT_FONT_FAMILY: &str = ".SystemUIFont";
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI Variable Text";
+#[cfg(not(windows))]
+pub const DEFAULT_FONT_FAMILY: &str = ".SystemUIFont";
 pub const DEFAULT_FONT_SIZE: f32 = 14.0;
 pub const MIN_FONT_SIZE: f32 = 11.0;
 pub const MAX_FONT_SIZE: f32 = 24.0;

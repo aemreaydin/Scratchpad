@@ -1,25 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod editor_element;
-mod settings_view;
-mod syntax;
-mod theme;
-mod theme_catalog;
-mod theme_color;
-mod view;
-
-use crate::settings_view::{
-    SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
-};
-use crate::theme::Theme;
-use crate::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
-use gpui::{
-    App, AppContext, Bounds, QuitMode, WindowBounds, WindowHandle, WindowKind, WindowOptions,
-    WindowingRequest, px, size,
-};
-use gpui_platform::application;
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use scratchpad_app::settings_view::{
+    SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
+};
+use scratchpad_app::theme::Theme;
+use scratchpad_app::view::{PositionCommand, ScratchpadView, SharedAppState, bind_scratchpad_keys};
 use scratchpad_platform::current::{
     HotkeyService, PlatformStartupRegistrar, PlatformWindowController, SingleInstanceGuard,
     SingleInstanceOutcome, init_process, install_popup_resize_hook, open_system_settings,
@@ -40,12 +27,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, GraphicalEnvironment,
+    QuitMode, WindowBounds, WindowKind, WindowOptions, WindowingRequest, px, size,
+};
+
 const SETTINGS_WIDTH: f32 = 740.0;
 const SETTINGS_HEIGHT: f32 = 520.0;
 const SETTINGS_MIN_WIDTH: f32 = 620.0;
 const SETTINGS_MIN_HEIGHT: f32 = 420.0;
 const IDLE_HEADLESS_AC: Duration = Duration::from_secs(300);
 const IDLE_HEADLESS_BATTERY: Duration = Duration::from_secs(45);
+
+type PopupWindowSlot = (AnyWindowHandle, Entity<ScratchpadView>);
+type SettingsWindowSlot = (AnyWindowHandle, Entity<SettingsView>);
 
 fn corner_to_anchor(corner: WindowCorner) -> WindowAnchor {
     match corner.normalized() {
@@ -228,15 +223,13 @@ impl SystemIntegrationController for LiveIntegrationController {
     }
 }
 
-async fn ensure_windowed(cx: &mut gpui::AsyncApp) {
+async fn ensure_windowed(cx: &mut AsyncApp) {
     #[cfg(not(target_os = "macos"))]
     {
         if cx.update(|cx| cx.graphical_environment()).is_none() {
             let _ = cx
                 .update(|cx| {
-                    cx.request_windowing(WindowingRequest::Windowed(
-                        gpui::GraphicalEnvironment::detect(),
-                    ))
+                    cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()))
                 })
                 .await;
         }
@@ -248,7 +241,7 @@ async fn ensure_windowed(cx: &mut gpui::AsyncApp) {
     }
 }
 
-fn extract_raw_window_handle(window: &gpui::Window) -> isize {
+fn extract_raw_window_handle(window: &gpui_kit::Window) -> isize {
     let Ok(wh) = HasWindowHandle::window_handle(window) else {
         return 0;
     };
@@ -263,13 +256,13 @@ fn extract_raw_window_handle(window: &gpui::Window) -> isize {
 }
 
 async fn open_popup_window(
-    cx: &mut gpui::AsyncApp,
+    cx: &mut AsyncApp,
     shared: Arc<SharedAppState>,
     resize_tx: async_channel::Sender<ResizeCommitEvent>,
     hotkey_error: Option<String>,
     show_initially: bool,
     high_contrast_override: Option<bool>,
-) -> anyhow::Result<WindowHandle<ScratchpadView>> {
+) -> anyhow::Result<PopupWindowSlot> {
     let high_contrast =
         high_contrast_override.unwrap_or_else(|| query_accessibility_settings().high_contrast);
     let theme = Theme::effective(&shared.settings.lock().theme_id, high_contrast);
@@ -282,7 +275,7 @@ async fn open_popup_window(
         )
     });
     let shared_for_view = shared.clone();
-    // On macOS, create the NSPanel hidden first so `configure_popup_chrome` (which adjusts
+    // On macOS, create the window hidden first so `configure_popup_chrome` (which adjusts
     // `styleMask` and hides traffic lights) and `position_popup` run before the window appears,
     // avoiding center-flash and spurious `windowDidResignKey:` auto-hide on initial open.
     let open_visible = if cfg!(target_os = "macos") {
@@ -290,52 +283,61 @@ async fn open_popup_window(
     } else {
         show_initially
     };
-    let handle = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(
-                    px(MIN_POPUP_WIDTH_LOGICAL),
-                    px(MIN_POPUP_HEIGHT_LOGICAL),
-                )),
-                titlebar: None,
-                kind: if cfg!(target_os = "macos") {
-                    // Use a real NSWindow on macOS (not NonactivatingPanel NSPanel) so clicking a
-                    // pinned/unfocused window reliably activates the app and becomes the key window.
-                    WindowKind::Normal
-                } else {
-                    WindowKind::PopUp
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(
+                        px(MIN_POPUP_WIDTH_LOGICAL),
+                        px(MIN_POPUP_HEIGHT_LOGICAL),
+                    )),
+                    titlebar: None,
+                    kind: if cfg!(target_os = "macos") {
+                        // Use a real NSWindow on macOS (not NonactivatingPanel NSPanel) so clicking a
+                        // pinned/unfocused window reliably activates the app and becomes the key window.
+                        WindowKind::Normal
+                    } else {
+                        WindowKind::PopUp
+                    },
+                    is_resizable: true,
+                    is_minimizable: false,
+                    focus: open_visible,
+                    show: open_visible,
+                    ..Default::default()
                 },
-                is_resizable: true,
-                is_minimizable: false,
-                focus: open_visible,
-                show: open_visible,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let view = cx.new(|cx| {
-                    ScratchpadView::new(shared_for_view, theme, high_contrast, hotkey_error, cx)
-                });
-                let focus_handle = view.read(cx).focus_handle.clone();
-                if open_visible {
-                    window.focus(&focus_handle, cx);
-                }
-                view
-            },
-        )
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        ScratchpadView::new(
+                            shared_for_view,
+                            theme,
+                            high_contrast,
+                            hotkey_error,
+                            window,
+                            cx,
+                        )
+                    });
+                    let focus_handle = view.read(cx).focus_handle.clone();
+                    if open_visible {
+                        window.focus(&focus_handle, cx);
+                    }
+                    view
+                },
+            )
+        })
         .await?;
 
-    let (hwnd, pinned) = handle.update(cx, |view, window, _cx| {
+    let (hwnd, pinned) = cx.update_window(handle, |_, window, cx| {
         let hwnd = extract_raw_window_handle(window);
         if hwnd != 0 {
             shared.raw_hwnd.store(hwnd, Ordering::Release);
         }
-        (hwnd, view.pinned)
+        (hwnd, view.read(cx).pinned)
     })?;
 
     // Run platform chrome, resize hooks, positioning, and initial show BEFORE arming the
-    // blur-to-hide observer so synchronous styleMask/position/activation transitions never
-    // immediately dismiss the freshly opened window.
+    // blur-to-hide observer and outside update_window so synchronous callbacks don't re-enter.
     if hwnd != 0 {
         let win_in_size_move = Arc::new(AtomicBool::new(false));
         *shared.in_size_move.lock() = win_in_size_move.clone();
@@ -358,62 +360,62 @@ async fn open_popup_window(
         }
     }
 
-    let _ = handle.update(cx, |view, window, cx| {
-        if show_initially {
-            window.focus(&view.focus_handle, cx);
-        }
-        // Auto-hide when losing focus while unpinned (skip while Settings is open, dragging,
-        // resizing, or during the brief launch/summon activation handoff window).
+    let _ = cx.update_window(handle, |_, window, cx| {
         let shared_blur = shared.clone();
-        cx.observe_window_activation(window, move |view, window, cx| {
-            let in_grace = shared_blur
-                .suppress_blur_until
-                .lock()
-                .is_some_and(|until| Instant::now() < until);
-            if !window.is_window_active() {
-                view.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
-                cx.notify();
+        view.update(cx, |view, cx| {
+            if show_initially {
+                window.focus(&view.focus_handle, cx);
             }
-            if !window.is_window_active()
-                && !in_grace
-                && !view.pinned
-                && !shared_blur.settings_open.load(Ordering::Acquire)
-                && !shared_blur.is_dragging.load(Ordering::Acquire)
-                && !shared_blur.in_size_move.lock().load(Ordering::Acquire)
-            {
-                let h = shared_blur.raw_hwnd.load(Ordering::Acquire);
-                if h != 0 {
-                    let tab_id = view.workspace.active_tab_id().as_str().to_owned();
-                    let md = view.workspace.active().to_markdown();
-                    let storage = shared_blur.storage.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            let mut g = storage.lock();
-                            let _ = g.commit_tab(&tab_id, &md);
-                        })
-                        .detach();
-                    shared_blur.prev_foreground.store(0, Ordering::Release);
-                    shared_blur.controller.hide_and_restore_focus(h, None);
-                    shared_blur.controller.trim_working_set();
-                    *shared_blur.last_dismiss_instant.lock() = Some(Instant::now());
-                    let _ = shared_blur.idle_wake_tx.try_send(());
+            cx.observe_window_activation(window, move |view, window, cx| {
+                let in_grace = shared_blur
+                    .suppress_blur_until
+                    .lock()
+                    .is_some_and(|until| Instant::now() < until);
+                if !window.is_window_active() {
+                    view.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
+                    cx.notify();
                 }
-            }
-        })
-        .detach();
+                if !window.is_window_active()
+                    && !in_grace
+                    && !view.pinned
+                    && !shared_blur.settings_open.load(Ordering::Acquire)
+                    && !shared_blur.is_dragging.load(Ordering::Acquire)
+                    && !shared_blur.in_size_move.lock().load(Ordering::Acquire)
+                {
+                    let h = shared_blur.raw_hwnd.load(Ordering::Acquire);
+                    if h != 0 {
+                        let tab_id = view.workspace.active_tab_id().as_str().to_owned();
+                        let md = view.workspace.active().to_markdown();
+                        let storage = shared_blur.storage.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let mut g = storage.lock();
+                                let _ = g.commit_tab(&tab_id, &md);
+                            })
+                            .detach();
+                        shared_blur.prev_foreground.store(0, Ordering::Release);
+                        shared_blur.controller.hide_and_restore_focus(h, None);
+                        shared_blur.controller.trim_working_set();
+                        *shared_blur.last_dismiss_instant.lock() = Some(Instant::now());
+                        let _ = shared_blur.idle_wake_tx.try_send(());
+                    }
+                }
+            })
+            .detach();
+            cx.notify();
+        });
         window.refresh();
-        cx.notify();
     });
 
-    Ok(handle)
+    Ok((handle, view))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn open_or_focus_settings_window(
-    cx: &mut gpui::AsyncApp,
+    cx: &mut AsyncApp,
     shared: Arc<SharedAppState>,
-    popup_slot: Arc<Mutex<Option<WindowHandle<ScratchpadView>>>>,
-    settings_slot: Arc<Mutex<Option<WindowHandle<SettingsView>>>>,
+    popup_slot: Arc<Mutex<Option<PopupWindowSlot>>>,
+    settings_slot: Arc<Mutex<Option<SettingsWindowSlot>>>,
     startup_registrar: Arc<dyn StartupRegistrar>,
     integration_controller: Arc<dyn SystemIntegrationController>,
     hotkey_label: String,
@@ -422,21 +424,23 @@ async fn open_or_focus_settings_window(
 ) {
     let a11y = query_accessibility_settings();
 
-    let existing = *settings_slot.lock();
-    if let Some(handle) = existing {
-        let alive = handle
-            .update(cx, |view, window, cx| {
-                view.os_high_contrast = a11y.high_contrast;
-                view.hotkey_error = hotkey_error_slot.lock().clone();
-                if let Some(sec) = target_section {
-                    view.select_section(sec, window, cx);
-                } else {
-                    view.refresh_integration_status(cx);
-                }
-                cx.activate(true);
-                window.activate_window();
-                window.focus(&view.focus_handle, cx);
-                cx.notify();
+    let existing = settings_slot.lock().clone();
+    if let Some((handle, view)) = existing {
+        let alive = cx
+            .update_window(handle, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.os_high_contrast = a11y.high_contrast;
+                    v.hotkey_error = hotkey_error_slot.lock().clone();
+                    if let Some(sec) = target_section {
+                        v.select_section(sec, cx);
+                    } else {
+                        v.refresh_integration_status(cx);
+                    }
+                    cx.activate(true);
+                    window.activate_window();
+                    window.focus(&v.focus_handle, cx);
+                    cx.notify();
+                });
             })
             .is_ok();
         if alive {
@@ -469,10 +473,12 @@ async fn open_or_focus_settings_window(
                 *shared_apply.manual_window_pos.lock() = None;
             }
 
-            if let Some(popup_handle) = *popup_apply.lock() {
+            if let Some((popup_handle, popup_view)) = popup_apply.lock().clone() {
                 let s_clone = clean.clone();
-                let _ = popup_handle.update(cx, |view, window, cx| {
-                    view.apply_settings(s_clone, hc, cx);
+                let _ = popup_handle.update(cx, |_, window, cx| {
+                    popup_view.update(cx, |view, cx| {
+                        view.apply_settings(s_clone, hc, cx);
+                    });
                     window.refresh();
                 });
             }
@@ -514,43 +520,47 @@ async fn open_or_focus_settings_window(
     let bounds =
         cx.update(|cx| Bounds::centered(None, size(px(SETTINGS_WIDTH), px(SETTINGS_HEIGHT)), cx));
 
-    let Ok(handle) = cx
-        .open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(SETTINGS_MIN_WIDTH), px(SETTINGS_MIN_HEIGHT))),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some(initial_section.window_title().into()),
+    let Ok((handle, view)) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(SETTINGS_MIN_WIDTH), px(SETTINGS_MIN_HEIGHT))),
+                    titlebar: Some(gpui_kit::TitlebarOptions {
+                        title: Some(initial_section.window_title().into()),
+                        ..Default::default()
+                    }),
+                    kind: WindowKind::Normal,
+                    is_resizable: true,
+                    is_minimizable: true,
+                    focus: true,
+                    show: true,
                     ..Default::default()
-                }),
-                kind: WindowKind::Normal,
-                is_resizable: true,
-                is_minimizable: true,
-                focus: true,
-                show: true,
-                ..Default::default()
-            },
-            move |window, cx| {
-                let view = cx.new(|cx| {
-                    SettingsView::new(
-                        initial_settings,
-                        initial_section,
-                        a11y.high_contrast,
-                        hotkey_label,
-                        initial_hk_err,
-                        startup_registrar,
-                        integration_controller,
-                        on_apply,
-                        on_close_for_view,
-                        cx,
-                    )
-                });
-                let focus_handle = view.read(cx).focus_handle.clone();
-                cx.activate(true);
-                window.focus(&focus_handle, cx);
-                view
-            },
-        )
+                },
+                cx,
+                move |window, cx| {
+                    let view = cx.new(|cx| {
+                        SettingsView::new(
+                            initial_settings,
+                            initial_section,
+                            a11y.high_contrast,
+                            hotkey_label,
+                            initial_hk_err,
+                            startup_registrar,
+                            integration_controller,
+                            on_apply,
+                            on_close_for_view,
+                            window,
+                            cx,
+                        )
+                    });
+                    let focus_handle = view.read(cx).focus_handle.clone();
+                    cx.activate(true);
+                    window.focus(&focus_handle, cx);
+                    view
+                },
+            )
+        })
         .await
     else {
         shared.settings_open.store(false, Ordering::Release);
@@ -559,7 +569,7 @@ async fn open_or_focus_settings_window(
 
     let popup_sync = popup_slot.clone();
     let hk_err_sync = hotkey_error_slot.clone();
-    let _ = handle.update(cx, |_, window, cx| {
+    let _ = cx.update_window(handle, |_, window, cx| {
         let close_cb = on_close.clone();
         window.on_window_should_close(cx, move |_window, _cx| {
             close_cb();
@@ -568,21 +578,25 @@ async fn open_or_focus_settings_window(
         // Auto-refresh macOS permission status when returning from System Settings.
         let popup_ref = popup_sync.clone();
         let hk_ref = hk_err_sync.clone();
-        cx.observe_window_activation(window, move |view, window, cx| {
-            if window.is_window_active() {
-                view.refresh_integration_status(cx);
-                if view.integration_report.hotkey_registered {
-                    *hk_ref.lock() = None;
-                    if let Some(ph) = popup_ref.lock().as_ref() {
-                        let _ = ph.update(cx, |pv, _, cx| {
-                            pv.hotkey_error = None;
-                            cx.notify();
-                        });
+        view.update(cx, |_v, cx| {
+            cx.observe_window_activation(window, move |view, window, cx| {
+                if window.is_window_active() {
+                    view.refresh_integration_status(cx);
+                    if view.integration_report.hotkey_registered {
+                        *hk_ref.lock() = None;
+                        if let Some((ph, pv)) = popup_ref.lock().clone() {
+                            let _ = ph.update(cx, |_, _, cx| {
+                                pv.update(cx, |pv, cx| {
+                                    pv.hotkey_error = None;
+                                    cx.notify();
+                                });
+                            });
+                        }
                     }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        });
     });
 
     // While Settings is open on macOS and waiting for Accessibility or shortcut resolution,
@@ -590,6 +604,7 @@ async fn open_or_focus_settings_window(
     #[cfg(target_os = "macos")]
     {
         let poll_handle = handle;
+        let poll_view = view.clone();
         let poll_popup = popup_slot.clone();
         let poll_hk = hotkey_error_slot.clone();
         cx.spawn(async move |cx| {
@@ -597,21 +612,25 @@ async fn open_or_focus_settings_window(
                 cx.background_executor()
                     .timer(Duration::from_millis(1500))
                     .await;
-                let keep_polling = poll_handle.update(cx, |view, _, cx| {
-                    if view.section == SettingsSection::Permissions {
-                        view.refresh_integration_status(cx);
-                        if view.integration_report.hotkey_registered {
-                            *poll_hk.lock() = None;
-                            if let Some(ph) = poll_popup.lock().as_ref() {
-                                let _ = ph.update(cx, |pv, _, cx| {
-                                    if pv.hotkey_error.is_some() {
-                                        pv.hotkey_error = None;
-                                        cx.notify();
-                                    }
-                                });
+                let keep_polling = cx.update_window(poll_handle, |_, _, cx| {
+                    poll_view.update(cx, |view, cx| {
+                        if view.section == SettingsSection::Permissions {
+                            view.refresh_integration_status(cx);
+                            if view.integration_report.hotkey_registered {
+                                *poll_hk.lock() = None;
+                                if let Some((ph, pv)) = poll_popup.lock().clone() {
+                                    let _ = ph.update(cx, |_, _, cx| {
+                                        pv.update(cx, |pv, cx| {
+                                            if pv.hotkey_error.is_some() {
+                                                pv.hotkey_error = None;
+                                                cx.notify();
+                                            }
+                                        });
+                                    });
+                                }
                             }
                         }
-                    }
+                    });
                 });
                 if keep_polling.is_err() {
                     break;
@@ -621,14 +640,14 @@ async fn open_or_focus_settings_window(
         .detach();
     }
 
-    *settings_slot.lock() = Some(handle);
+    *settings_slot.lock() = Some((handle, view));
 }
 
 fn main() {
     // 1. OS process init (Per-Monitor V2 DPI on Windows; SIGPIPE ignore on macOS).
     init_process();
     install_privacy_panic_hook();
-    let launch_qpc = qpc_now();
+    let launch_t0 = qpc_now();
     let cli = parse_cli();
 
     if cli.version {
@@ -701,12 +720,16 @@ fn main() {
 
     let startup_a11y = query_accessibility_settings();
     let startup_hc = startup_a11y.high_contrast;
+    let startup_reduced_motion = startup_a11y.reduced_motion;
     #[cfg(target_os = "macos")]
-    let app = application()
+    let app = gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::Explicit)
         .with_windowing(WindowingRequest::Headless);
     #[cfg(not(target_os = "macos"))]
-    let app = application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::Explicit);
 
     // Join storage AFTER application() finishes graphics init so disk I/O overlaps startup.
     let storage: Box<dyn StorageBackend> = match storage_thread.join() {
@@ -722,6 +745,7 @@ fn main() {
     };
     let initial_meta = storage.load_metadata().sanitized();
     let initial_active_id = storage.active_tab_id().to_owned();
+    let initial_theme = Theme::effective(&initial_meta.settings.theme_id, startup_hc);
 
     let shared = Arc::new(SharedAppState {
         storage: Arc::new(Mutex::new(storage)),
@@ -753,6 +777,13 @@ fn main() {
     let hk_err_for_run = hotkey_error_slot.clone();
 
     app.run(move |cx: &mut App| {
+        // Must be called once before creating any component-backed views or windows.
+        gpui_kit::init(cx);
+        initial_theme.sync_component_theme(
+            startup_hc || initial_theme.id.is_high_contrast(),
+            startup_reduced_motion,
+            cx,
+        );
         bind_scratchpad_keys(cx);
         bind_settings_keys(cx);
 
@@ -771,12 +802,9 @@ fn main() {
         let hotkey_rx = hk_svc_for_run.lock().as_ref().map(|s| s.receiver());
         let hotkey_for_quit = hk_svc_for_run.clone();
 
-        let active_window: Arc<Mutex<Option<WindowHandle<ScratchpadView>>>> =
-            Arc::new(Mutex::new(None));
-        let settings_window: Arc<Mutex<Option<WindowHandle<SettingsView>>>> =
-            Arc::new(Mutex::new(None));
+        let active_window: Arc<Mutex<Option<PopupWindowSlot>>> = Arc::new(Mutex::new(None));
+        let settings_window: Arc<Mutex<Option<SettingsWindowSlot>>> = Arc::new(Mutex::new(None));
 
-        // Persist final resize size/origin from WM_EXITSIZEMOVE outside the Win32 wndproc.
         let rsz_shared = shared_for_quit.clone();
         let rsz_popup = active_window.clone();
         let rsz_settings = settings_window.clone();
@@ -791,18 +819,22 @@ fn main() {
                 rsz_shared.settings.lock().window_corner = WindowCorner::Free;
                 let s_now = rsz_shared.settings.lock().clone().sanitized();
                 let hc = query_accessibility_settings().high_contrast;
-                if let Some(h) = rsz_popup.lock().as_ref() {
+                if let Some((h, view)) = rsz_popup.lock().clone() {
                     let s_clone = s_now.clone();
                     let sz = evt.logical_size;
-                    let _ = h.update(cx, |view, _, cx| {
-                        view.sync_window_geometry(sz, Some(saved_pos));
-                        view.apply_settings(s_clone, hc, cx);
+                    let _ = cx.update_window(h, |_, _, cx| {
+                        view.update(cx, |v, cx| {
+                            v.sync_window_geometry(sz, Some(saved_pos));
+                            v.apply_settings(s_clone, hc, cx);
+                        });
                     });
                 }
-                if let Some(sh) = rsz_settings.lock().as_ref() {
-                    let _ = sh.update(cx, |view, _, cx| {
-                        view.settings.window_corner = WindowCorner::Free;
-                        cx.notify();
+                if let Some((sh, view)) = rsz_settings.lock().clone() {
+                    let _ = cx.update_window(sh, |_, _, cx| {
+                        view.update(cx, |v, cx| {
+                            v.settings.window_corner = WindowCorner::Free;
+                            cx.notify();
+                        });
                     });
                 }
                 let meta = rsz_shared.snapshot_metadata();
@@ -817,8 +849,6 @@ fn main() {
         })
         .detach();
 
-        // Execute Win32 drag & corner-snap SetWindowPos calls outside handle.update()
-        // so synchronous WM_SIZE/WM_MOVE/WM_DPICHANGED callbacks never re-entrantly borrow GPUI.
         let pos_shared = shared_for_quit.clone();
         let pos_window = active_window.clone();
         cx.spawn(async move |cx| {
@@ -863,11 +893,13 @@ fn main() {
                         if saved_pos.is_some() {
                             let s_now = pos_shared.settings.lock().clone().sanitized();
                             let hc = query_accessibility_settings().high_contrast;
-                            if let Some(h) = pos_window.lock().as_ref() {
+                            if let Some((h, view)) = pos_window.lock().clone() {
                                 let s_clone = s_now.clone();
-                                let _ = h.update(cx, |view, _, cx| {
-                                    view.sync_window_geometry(live_size, saved_pos);
-                                    view.apply_settings(s_clone, hc, cx);
+                                let _ = cx.update_window(h, |_, _, cx| {
+                                    view.update(cx, |v, cx| {
+                                        v.sync_window_geometry(live_size, saved_pos);
+                                        v.apply_settings(s_clone, hc, cx);
+                                    });
                                 });
                             }
                             let meta = pos_shared.snapshot_metadata();
@@ -902,10 +934,8 @@ fn main() {
         let quit_hotkey = hotkey_for_quit.clone();
         let quit_shared = shared_for_quit.clone();
         cx.on_app_quit(move |cx| {
-            if let Some(handle) = quit_window.lock().as_ref() {
-                let _ = handle.update(cx, |view, _, _| {
-                    view.flush_sync_all();
-                });
+            if let Some((_, view)) = quit_window.lock().clone() {
+                view.update(cx, |v, _| v.flush_sync_all());
             } else {
                 let meta = quit_shared.snapshot_metadata();
                 let mut store = quit_shared.storage.lock();
@@ -922,8 +952,7 @@ fn main() {
             let shared_b = shared.clone();
             let resize_tx_b = resize_tx.clone();
             cx.spawn(async move |cx| {
-                run_latency_benchmark(cx, shared_b, resize_tx_b, None, launch_qpc, startup_hc)
-                    .await;
+                run_latency_benchmark(cx, shared_b, resize_tx_b, None, launch_t0, startup_hc).await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -966,7 +995,7 @@ fn main() {
 
         cx.spawn(async move |cx| {
             let initial_hk_err = hk_err_main.lock().clone();
-            let handle = match open_popup_window(
+            let slot = match open_popup_window(
                 cx,
                 shared_main.clone(),
                 resize_tx.clone(),
@@ -976,14 +1005,14 @@ fn main() {
             )
             .await
             {
-                Ok(h) => h,
+                Ok(s) => s,
                 Err(e) => {
                     eprintln!("Failed to open window: {e:#}");
                     cx.update(|cx| cx.quit());
                     return;
                 }
             };
-            *win_slot.lock() = Some(handle);
+            *win_slot.lock() = Some(slot);
 
             if start_hidden {
                 let h = shared_main.raw_hwnd.load(Ordering::Acquire);
@@ -1028,10 +1057,10 @@ fn main() {
                     {
                         continue;
                     }
-                    let maybe_handle = win_idle.lock().take();
-                    if let Some(h) = maybe_handle {
-                        let _ = h.update(cx, |view, window, _| {
-                            view.flush_sync_all();
+                    let maybe_slot = win_idle.lock().take();
+                    if let Some((h, view)) = maybe_slot {
+                        let _ = cx.update_window(h, |_, window, cx| {
+                            view.update(cx, |v, _| v.flush_sync_all());
                             window.remove_window();
                         });
                         shared_idle.raw_hwnd.store(0, Ordering::Release);
@@ -1109,7 +1138,7 @@ fn main() {
                     if !has_window {
                         ensure_windowed(cx).await;
                         let current_hk_err = hk_err_main.lock().clone();
-                        if let Ok(new_h) = open_popup_window(
+                        if let Ok(new_slot) = open_popup_window(
                             cx,
                             shared_main.clone(),
                             resize_tx.clone(),
@@ -1129,7 +1158,7 @@ fn main() {
                                 shared_main.controller.show_and_focus(hwnd);
                             }
                             *shared_main.last_dismiss_instant.lock() = None;
-                            *win_slot.lock() = Some(new_h);
+                            *win_slot.lock() = Some(new_slot);
                         }
                         continue;
                     }
@@ -1145,10 +1174,12 @@ fn main() {
                     let is_fg = prev_fg == hwnd;
                     match vis {
                         VisibilityState::VisibleOnCurrentDesktop if is_toggle && is_fg => {
-                            if let Some(h) = win_slot.lock().as_ref() {
-                                let _ = h.update(cx, |view, _, cx| {
-                                    view.flush_sync_all();
-                                    cx.notify();
+                            if let Some((h, view)) = win_slot.lock().clone() {
+                                let _ = cx.update_window(h, |_, _, cx| {
+                                    view.update(cx, |v, cx| {
+                                        v.flush_sync_all();
+                                        cx.notify();
+                                    });
                                 });
                             }
                             let saved = shared_main.prev_foreground.swap(0, Ordering::AcqRel);
@@ -1184,13 +1215,15 @@ fn main() {
                             *shared_main.suppress_blur_until.lock() =
                                 Some(Instant::now() + Duration::from_millis(350));
                             shared_main.controller.show_and_focus(hwnd);
-                            if let Some(h) = win_slot.lock().as_ref() {
+                            if let Some((h, view)) = win_slot.lock().clone() {
                                 let s_now = shared_main.settings.lock().clone();
-                                let _ = h.update(cx, |view, window, cx| {
-                                    view.apply_settings(s_now, hc, cx);
-                                    window.focus(&view.focus_handle, cx);
+                                let _ = cx.update_window(h, |_, window, cx| {
+                                    view.update(cx, |v, cx| {
+                                        v.apply_settings(s_now, hc, cx);
+                                        window.focus(&v.focus_handle, cx);
+                                        cx.notify();
+                                    });
                                     window.refresh();
-                                    cx.notify();
                                 });
                             }
                         }
@@ -1202,17 +1235,15 @@ fn main() {
     });
 }
 
-/// Automated end-to-end verification harness on the real Scratchpad binary:
-/// measures cold start, 20 warm hotkey-to-rendered-frame toggles, hidden working set, and headless idle CPU.
 async fn run_latency_benchmark(
-    cx: &mut gpui::AsyncApp,
+    cx: &mut AsyncApp,
     shared: Arc<SharedAppState>,
     resize_tx: async_channel::Sender<ResizeCommitEvent>,
     hotkey_error: Option<String>,
-    launch_qpc: i64,
+    launch_t0: i64,
     startup_hc: bool,
 ) {
-    let handle = open_popup_window(
+    let (handle, view) = open_popup_window(
         cx,
         shared.clone(),
         resize_tx,
@@ -1228,14 +1259,14 @@ async fn run_latency_benchmark(
             .timer(Duration::from_millis(1))
             .await;
     }
-    let first_render_qpc = shared.last_render_qpc.load(Ordering::SeqCst);
-    // Guard against accidentally compiling gpui_platform without a real OS text system (NoopTextSystem).
+    let first_render_t = shared.last_render_qpc.load(Ordering::SeqCst);
+    // Guard against accidentally compiling without a real OS text system (NoopTextSystem).
     let font_count = cx.update(|cx| cx.text_system().all_font_names().len());
     assert!(
         font_count > 0,
-        "GPUI text system reported 0 fonts — ensure gpui_platform `font-kit` feature is enabled on macOS"
+        "GPUI text system reported 0 fonts — ensure font-kit feature is enabled on macOS"
     );
-    let cold_ms = qpc_elapsed_ms(launch_qpc, first_render_qpc);
+    let cold_ms = qpc_elapsed_ms(launch_t0, first_render_t);
     let hwnd = shared.raw_hwnd.load(Ordering::Acquire);
     let live_size = *shared.window_size.lock();
 
@@ -1251,10 +1282,12 @@ async fn run_latency_benchmark(
             .controller
             .position_on_cursor_monitor(hwnd, live_size, WindowAnchor::BottomLeft);
         shared.controller.show_and_focus(hwnd);
-        let _ = handle.update(cx, |view, window, cx| {
-            window.focus(&view.focus_handle, cx);
+        let _ = cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                window.focus(&v.focus_handle, cx);
+                cx.notify();
+            });
             window.refresh();
-            cx.notify();
         });
         while shared.render_count.load(Ordering::SeqCst) == before {
             cx.background_executor()
@@ -1275,8 +1308,8 @@ async fn run_latency_benchmark(
         .await;
     let warm_mem = process_memory_snapshot();
 
-    let _ = handle.update(cx, |view, window, _| {
-        view.flush_sync_all();
+    let _ = cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, _| v.flush_sync_all());
         window.remove_window();
     });
     cx.background_executor()
@@ -1297,7 +1330,7 @@ async fn run_latency_benchmark(
     cx.background_executor().timer(Duration::from_secs(2)).await;
     let cpu_headless_2s = process_cpu_ms() - cpu0;
 
-    println!("APP=scratchpad_gpui_0.3.0");
+    println!("APP=scratchpad_gpui_kit_1.0.0");
     println!("COLD_LAUNCH_MS={cold_ms:.2}");
     println!("WARM_TOGGLE_P50_MS={p50:.2}");
     println!("WARM_TOGGLE_P99_MS={p99:.2}");

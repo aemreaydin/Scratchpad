@@ -1,7 +1,8 @@
 use crate::theme_catalog;
 #[cfg(test)]
 pub use crate::theme_color::contrast_ratio;
-use gpui::{Hsla, Rgba, rgb, rgba};
+use gpui_kit::component::{SpacingTokens, Theme as ComponentTheme, ThemeMode};
+use gpui_kit::{App, Hsla, Rgba, px, rgb, rgba};
 use scratchpad_storage::ThemeId;
 
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +32,27 @@ impl SyntaxPalette {
             ("syntax.operator", self.operator),
             ("syntax.punctuation", self.punctuation),
         ]
+    }
+}
+
+/// App-owned spacing scale snapshot (since `ComponentTheme::apply_semantic_tokens`
+/// does not persist custom spacing scales).
+#[derive(Debug, Clone, Copy)]
+pub struct ScratchpadSpacing {
+    pub tokens: SpacingTokens,
+    pub editor_pad_x: f32,
+    pub app_bar_pad_x: f32,
+    pub footer_pad_x: f32,
+}
+
+impl Default for ScratchpadSpacing {
+    fn default() -> Self {
+        Self {
+            tokens: SpacingTokens::default(),
+            editor_pad_x: 20.0,
+            app_bar_pad_x: 8.0,
+            footer_pad_x: 18.0,
+        }
     }
 }
 
@@ -66,6 +88,137 @@ pub struct Theme {
 }
 
 impl Theme {
+    pub fn is_dark(&self) -> bool {
+        let lum = 0.2126 * self.bg.r + 0.7152 * self.bg.g + 0.0722 * self.bg.b;
+        lum < 0.25
+    }
+
+    /// Synchronizes Scratchpad's active semantic palette into `gpui_kit::component::Theme`
+    /// so all component primitives (`Button`, `Switch`, `Select`, `Input`, `TabBar`, `Settings`,
+    /// `Alert`, `Kbd`, `Tooltip`, `Scrollbar`, `Dialog`) render cohesively in all 28 themes
+    /// and Windows High Contrast.
+    pub fn sync_component_theme(&self, is_hc: bool, reduced_motion: bool, cx: &mut App) {
+        let bg = as_hsla(self.bg);
+        let fg = as_hsla(self.text_primary);
+        let surface = as_hsla(self.surface_elevated);
+        let rail = as_hsla(self.rail_bg);
+        let muted = as_hsla(self.code_bg);
+        let muted_fg = as_hsla(self.text_muted);
+        let accent = as_hsla(self.accent);
+        let accent_fg = as_hsla(self.accent_text);
+        let danger = as_hsla(self.error_text);
+        let border = as_hsla(if is_hc {
+            self.border_control
+        } else {
+            self.border_idle
+        });
+        let input = as_hsla(self.border_control);
+        let ring = as_hsla(self.border_focused);
+        let selection = as_hsla(self.selection_bg);
+        let link = as_hsla(self.link_color);
+        let caret = as_hsla(self.caret);
+        let mode = if self.is_dark() {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        let motion_dur = if reduced_motion {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(120)
+        };
+        let motion_normal = if reduced_motion {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(180)
+        };
+        let motion_slow = if reduced_motion {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(280)
+        };
+
+        ComponentTheme::update(cx, |t| {
+            t.mode = mode;
+            t.colors.background = bg;
+            t.colors.foreground = fg;
+            t.colors.popover = surface;
+            t.colors.popover_foreground = fg;
+            t.colors.primary = accent;
+            t.colors.primary_foreground = accent_fg;
+            t.colors.primary_hover = accent;
+            t.colors.primary_active = accent;
+            t.colors.secondary = surface;
+            t.colors.secondary_foreground = fg;
+            t.colors.secondary_hover = muted;
+            t.colors.secondary_active = muted;
+            t.colors.muted = muted;
+            t.colors.muted_foreground = muted_fg;
+            t.colors.accent = surface;
+            t.colors.accent_foreground = fg;
+            t.colors.danger = danger;
+            t.colors.danger_foreground = bg;
+            t.colors.danger_hover = danger;
+            t.colors.danger_active = danger;
+            t.colors.info = link;
+            t.colors.info_foreground = bg;
+            t.colors.warning = as_hsla(self.find_active_bg);
+            t.colors.warning_foreground = as_hsla(self.find_active_text);
+            t.colors.border = border;
+            t.colors.input = input;
+            t.colors.ring = ring;
+            t.colors.selection = selection;
+            t.colors.link = link;
+            t.colors.link_hover = link;
+            t.colors.link_active = link;
+            t.colors.caret = caret;
+            t.colors.sidebar = rail;
+            t.colors.sidebar_foreground = fg;
+            t.colors.sidebar_border = border;
+            t.colors.sidebar_accent = surface;
+            t.colors.sidebar_accent_foreground = fg;
+            t.colors.sidebar_primary = accent;
+            t.colors.sidebar_primary_foreground = accent_fg;
+            t.colors.group_box = surface;
+            t.colors.group_box_foreground = fg;
+            t.colors.switch = muted;
+            t.colors.switch_thumb = fg;
+            t.colors.tab = bg;
+            t.colors.tab_bar = bg;
+            t.colors.tab_bar_segmented = surface;
+            t.colors.tab_active = surface;
+            t.colors.tab_active_foreground = fg;
+            t.colors.tab_foreground = muted_fg;
+            t.colors.list = surface;
+            t.colors.list_active = accent;
+            t.colors.list_active_border = ring;
+            t.colors.list_hover = muted;
+            t.colors.button = surface;
+            t.colors.button_foreground = fg;
+            t.colors.button_hover = muted;
+            t.colors.button_active = muted;
+            t.colors.button_primary = accent;
+            t.colors.button_primary_foreground = accent_fg;
+            t.colors.button_primary_hover = accent;
+            t.colors.button_primary_active = accent;
+            t.colors.scrollbar = bg;
+            t.colors.scrollbar_thumb = muted_fg;
+            t.colors.scrollbar_thumb_hover = fg;
+            t.colors.title_bar = bg;
+            t.colors.title_bar_border = border;
+            t.colors.status_bar = bg;
+            t.colors.status_bar_border = border;
+            t.colors.window_border = if is_hc { ring } else { border };
+            t.radius = px(6.0);
+            t.radius_lg = px(8.0);
+            t.shadow = !is_hc;
+            t.focus_ring = true;
+            t.motion.duration_fast = motion_dur;
+            t.motion.duration_normal = motion_normal;
+            t.motion.duration_slow = motion_slow;
+        });
+    }
+
     pub fn from_id(id: &ThemeId) -> Self {
         if let Some(entry) = theme_catalog::find_entry(id) {
             return entry.theme.clone();

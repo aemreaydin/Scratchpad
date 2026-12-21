@@ -1,7 +1,7 @@
 use crate::syntax::{HighlightToken, LexState, SyntaxLang, TokenSpan};
 use crate::theme::{Theme, as_hsla};
 use crate::view::ScratchpadView;
-use gpui::{
+use gpui_kit::{
     App, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, LayoutId, Modifiers, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
@@ -583,7 +583,7 @@ impl Element for WysiwygEditorElement {
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
+        _inspector_id: Option<&gpui_kit::InspectorElementId>,
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
@@ -596,7 +596,7 @@ impl Element for WysiwygEditorElement {
     fn prepaint(
         &mut self,
         _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
+        _inspector_id: Option<&gpui_kit::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
@@ -729,9 +729,9 @@ impl Element for WysiwygEditorElement {
                         Bounds::new(point(dot_x, dot_y), size(px(dot_sz), px(dot_sz))),
                         Corners::all(px(dot_sz * 0.5)),
                         theme.text_muted,
-                        gpui::Edges::default(),
-                        gpui::transparent_black(),
-                        gpui::BorderStyle::Solid,
+                        gpui_kit::Edges::default(),
+                        gpui_kit::transparent_black(),
+                        gpui_kit::BorderStyle::Solid,
                     ));
                 }
                 BlockKind::NumberedList { indent } => {
@@ -770,9 +770,9 @@ impl Element for WysiwygEditorElement {
                             Bounds::new(point(box_x, box_y), size(px(box_size), px(box_size))),
                             Corners::all(px(3.0)),
                             theme.accent,
-                            gpui::Edges::default(),
-                            gpui::transparent_black(),
-                            gpui::BorderStyle::Solid,
+                            gpui_kit::Edges::default(),
+                            gpui_kit::transparent_black(),
+                            gpui_kit::BorderStyle::Solid,
                         ));
                         quads.push(fill(
                             Bounds::new(
@@ -788,10 +788,10 @@ impl Element for WysiwygEditorElement {
                         quads.push(quad(
                             Bounds::new(point(box_x, box_y), size(px(box_size), px(box_size))),
                             Corners::all(px(3.0)),
-                            gpui::transparent_black(),
-                            gpui::Edges::all(px(1.2)),
+                            gpui_kit::transparent_black(),
+                            gpui_kit::Edges::all(px(1.2)),
                             theme.dot_filled,
-                            gpui::BorderStyle::Solid,
+                            gpui_kit::BorderStyle::Solid,
                         ));
                     }
                     let min_gutter = indent as f32 * 20.0 + box_size + 10.0;
@@ -905,9 +905,9 @@ impl Element for WysiwygEditorElement {
                         bottom_left: px(r_bot),
                     },
                     theme.code_bg,
-                    gpui::Edges::default(),
-                    gpui::transparent_black(),
-                    gpui::BorderStyle::Solid,
+                    gpui_kit::Edges::default(),
+                    gpui_kit::transparent_black(),
+                    gpui_kit::BorderStyle::Solid,
                 ));
                 if is_code_first && let Some(lang_label) = lang_opt.as_deref() {
                     let label_run = TextRun {
@@ -1003,9 +1003,9 @@ impl Element for WysiwygEditorElement {
                 thumb_rect,
                 Corners::all(px(1.5)),
                 theme.dot_empty,
-                gpui::Edges::default(),
-                gpui::transparent_black(),
-                gpui::BorderStyle::Solid,
+                gpui_kit::Edges::default(),
+                gpui_kit::transparent_black(),
+                gpui_kit::BorderStyle::Solid,
             );
             let hit_rect = Bounds::new(
                 point(bounds.right() - px(8.0), px(thumb_y)),
@@ -1095,7 +1095,7 @@ impl Element for WysiwygEditorElement {
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
+        _inspector_id: Option<&gpui_kit::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
@@ -1470,7 +1470,7 @@ fn build_block_runs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun, WrapBoundary};
+    use gpui_kit::{GlyphId, LineLayout, ShapedGlyph, ShapedGlyphs, ShapedRun, WrapBoundary};
 
     fn synthetic_wrapped_block(
         block_index: usize,
@@ -1498,7 +1498,7 @@ mod tests {
             ascent: px(11.0),
             descent: px(3.0),
             runs: vec![ShapedRun {
-                font_id: gpui::FontId(0),
+                font_id: gpui_kit::FontId(0),
                 glyphs: ShapedGlyphs::from_vec(glyphs),
             }],
             len: text_len,
