@@ -2,14 +2,33 @@ use crate::syntax::{HighlightToken, LexState, SyntaxLang, TokenSpan};
 use crate::theme::{Theme, as_hsla};
 use crate::view::ScratchpadView;
 use gpui::{
-    App, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler, Entity, Font,
-    FontStyle, FontWeight, GlobalElementId, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
-    WrappedLine, WrappedLineLayout, fill, point, px, quad, relative, size,
+    App, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId,
+    ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, LayoutId, Modifiers, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, WrappedLine, WrappedLineLayout, fill, point, px, quad, relative, size,
 };
 use scratchpad_core::{
-    Block, BlockKind, InlineMarks, LineAffinity, MatchSpan, Position, VisualCaret, VisualLayout,
+    Block, BlockKind, EditorCursor, EditorHitRegion, InlineMarks, LineAffinity, MatchSpan,
+    Position, VisualCaret, VisualLayout,
 };
+
+pub const fn to_gpui_cursor(cursor: EditorCursor) -> CursorStyle {
+    match cursor {
+        EditorCursor::Arrow => CursorStyle::Arrow,
+        EditorCursor::IBeam => CursorStyle::IBeam,
+        EditorCursor::PointingHand => CursorStyle::PointingHand,
+        EditorCursor::Move => CursorStyle::ClosedHand,
+    }
+}
+
+pub const fn link_modifier_held(mods: &Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform
+    } else {
+        mods.control
+    }
+}
 use scratchpad_storage::AppSettings;
 use std::ops::Range;
 use std::sync::Arc;
@@ -103,13 +122,15 @@ fn build_visual_rows(layout: &WrappedLineLayout) -> Vec<VisualRow> {
 #[derive(Clone)]
 pub struct LaidOutBlock {
     pub block_index: usize,
-    pub bounds: Bounds<Pixels>,
+    pub card_bounds: Bounds<Pixels>,
     pub text_origin: Point<Pixels>,
     pub wrap_width: Pixels,
     pub line_height: Pixels,
     pub layout: Arc<WrappedLineLayout>,
     pub rows: Vec<VisualRow>,
     pub is_placeholder: bool,
+    pub is_code: bool,
+    pub is_hr: bool,
     pub checkbox_hit_rect: Option<Bounds<Pixels>>,
 }
 
@@ -205,6 +226,7 @@ pub struct EditorLayoutSnapshot {
     pub canvas_bounds: Bounds<Pixels>,
     pub total_content_height: f32,
     pub blocks: Vec<LaidOutBlock>,
+    pub scrollbar_rect: Option<Bounds<Pixels>>,
 }
 
 impl EditorLayoutSnapshot {
@@ -214,6 +236,9 @@ impl EditorLayoutSnapshot {
     }
 
     pub fn hit_test_checkbox(&self, pt: Point<Pixels>) -> Option<usize> {
+        if !self.canvas_bounds.contains(&pt) {
+            return None;
+        }
         for b in &self.blocks {
             if let Some(rect) = b.checkbox_hit_rect
                 && rect.contains(&pt)
@@ -224,22 +249,50 @@ impl EditorLayoutSnapshot {
         None
     }
 
-    pub fn hit_test_position_with_affinity(&self, pt: Point<Pixels>) -> (Position, LineAffinity) {
-        if self.blocks.is_empty() {
-            return (Position::new(0, 0), LineAffinity::Downstream);
+    fn resolve_target_block(&self, pt_y: Pixels) -> Option<(&LaidOutBlock, i8)> {
+        let first = self.blocks.first()?;
+        if pt_y < first.card_bounds.top() {
+            return Some((first, -1));
         }
-        let target = self
-            .blocks
-            .iter()
-            .find(|b| pt.y >= b.bounds.top() && pt.y <= b.bounds.bottom())
-            .or_else(|| {
-                if pt.y < self.blocks[0].bounds.top() {
-                    self.blocks.first()
+        let last = self.blocks.last()?;
+        if pt_y > last.card_bounds.bottom() {
+            return Some((last, 1));
+        }
+        for (i, b) in self.blocks.iter().enumerate() {
+            if pt_y >= b.card_bounds.top() && pt_y <= b.card_bounds.bottom() {
+                return Some((b, 0));
+            }
+            if let Some(next) = self.blocks.get(i + 1)
+                && pt_y > b.card_bounds.bottom()
+                && pt_y < next.card_bounds.top()
+            {
+                let mid = (b.card_bounds.bottom() + next.card_bounds.top()) * 0.5;
+                if pt_y < mid {
+                    return Some((b, 2));
                 } else {
-                    self.blocks.last()
+                    return Some((next, -2));
                 }
-            })
-            .unwrap();
+            }
+        }
+        Some((last, 1))
+    }
+
+    pub fn hit_test_position_with_affinity(&self, pt: Point<Pixels>) -> (Position, LineAffinity) {
+        let Some((target, edge)) = self.resolve_target_block(pt.y) else {
+            return (Position::new(0, 0), LineAffinity::Downstream);
+        };
+        if edge == -1 || edge == -2 {
+            return (
+                Position::new(target.block_index, 0),
+                LineAffinity::Downstream,
+            );
+        }
+        if edge == 1 || edge == 2 {
+            return (
+                Position::new(target.block_index, target.effective_len()),
+                LineAffinity::Downstream,
+            );
+        }
         let lh = f32::from(target.line_height).max(1.0);
         let rel_y = f32::from(pt.y - target.text_origin.y).max(0.0);
         let row_ix = (rel_y / lh).floor() as usize;
@@ -250,6 +303,80 @@ impl EditorLayoutSnapshot {
 
     pub fn hit_test_position(&self, pt: Point<Pixels>) -> Position {
         self.hit_test_position_with_affinity(pt).0
+    }
+
+    /// Single source of truth classifying a point into its hit region and text position.
+    pub fn classify_point(
+        &self,
+        pt: Point<Pixels>,
+        ctrl_held: bool,
+        has_link_at: impl Fn(Position) -> bool,
+    ) -> (EditorHitRegion, Position, LineAffinity) {
+        let (pos, affinity) = self.hit_test_position_with_affinity(pt);
+        if !self.canvas_bounds.contains(&pt) {
+            return (EditorHitRegion::Outside, pos, affinity);
+        }
+        if let Some(sb) = self.scrollbar_rect
+            && sb.contains(&pt)
+        {
+            return (EditorHitRegion::Scrollbar, pos, affinity);
+        }
+        if let Some(block) = self.hit_test_checkbox(pt) {
+            return (
+                EditorHitRegion::Checkbox { block },
+                Position::new(block, 0),
+                LineAffinity::Downstream,
+            );
+        }
+        let Some((target, edge)) = self.resolve_target_block(pt.y) else {
+            return (EditorHitRegion::EmptyCanvas, pos, affinity);
+        };
+        if edge != 0 {
+            let region = if edge == 1 || edge == -1 {
+                EditorHitRegion::EmptyCanvas
+            } else {
+                EditorHitRegion::GutterOrMargin
+            };
+            return (region, pos, affinity);
+        }
+        if target.is_hr {
+            return (
+                EditorHitRegion::HorizontalRule {
+                    block: target.block_index,
+                },
+                pos,
+                affinity,
+            );
+        }
+        let lh = f32::from(target.line_height).max(1.0);
+        let rel_y = f32::from(pt.y - target.text_origin.y);
+        let row_ix = (rel_y.max(0.0) / lh).floor() as usize;
+        let row_opt = target.rows.get(row_ix);
+        let in_row_glyphs = !target.is_placeholder
+            && rel_y >= 0.0
+            && row_opt.is_some_and(|r| {
+                let rel_x = pt.x - target.text_origin.x;
+                rel_x >= px(0.0) && rel_x <= r.width()
+            });
+        if in_row_glyphs {
+            if ctrl_held && has_link_at(pos) {
+                return (
+                    EditorHitRegion::Link {
+                        block: target.block_index,
+                    },
+                    pos,
+                    affinity,
+                );
+            }
+            let region = if target.is_code {
+                EditorHitRegion::CodeText
+            } else {
+                EditorHitRegion::Text
+            };
+            (region, pos, affinity)
+        } else {
+            (EditorHitRegion::GutterOrMargin, pos, affinity)
+        }
     }
 
     pub fn caret_bounds(&self, pos: Position, affinity: LineAffinity) -> Option<Bounds<Pixels>> {
@@ -437,6 +564,8 @@ pub struct EditorPrepaint {
     markers: Vec<(Point<Pixels>, ShapedLine, Pixels)>,
     painted_lines: Vec<PaintedBlockLine>,
     scrollbar: Option<PaintQuad>,
+    canvas_hitbox: Hitbox,
+    region_hitboxes: Vec<(EditorHitRegion, Hitbox)>,
 }
 
 impl Element for WysiwygEditorElement {
@@ -756,16 +885,19 @@ impl Element for WysiwygEditorElement {
                     theme.quote_bar,
                 ));
             }
+            let mut card_bounds =
+                Bounds::new(point(content_left, block_top), size(content_width, block_h));
             if let Some(lang_opt) = code_lang {
                 let pad_top = if is_code_first { 6.0 } else { 0.0 };
                 let pad_bot = if is_code_last { 6.0 } else { 0.0 };
                 let r_top = if is_code_first { 6.0 } else { 0.0 };
                 let r_bot = if is_code_last { 6.0 } else { 0.0 };
+                card_bounds = Bounds::new(
+                    point(content_left, block_top - px(pad_top)),
+                    size(content_width, block_h + px(pad_top + pad_bot)),
+                );
                 code_bg_quads.push(quad(
-                    Bounds::new(
-                        point(content_left, block_top - px(pad_top)),
-                        size(content_width, block_h + px(pad_top + pad_bot)),
-                    ),
+                    card_bounds,
                     Corners {
                         top_left: px(r_top),
                         top_right: px(r_top),
@@ -799,16 +931,17 @@ impl Element for WysiwygEditorElement {
 
             let block_bounds =
                 Bounds::new(point(content_left, block_top), size(content_width, block_h));
-
             let lob = LaidOutBlock {
                 block_index: idx,
-                bounds: block_bounds,
+                card_bounds,
                 text_origin: point(text_x, block_top),
                 wrap_width: effective_wrap_width,
                 line_height: px(line_h),
                 layout: layout_arc,
                 rows,
                 is_placeholder,
+                is_code: code_lang.is_some(),
+                is_hr: block.kind == BlockKind::HorizontalRule,
                 checkbox_hit_rect,
             };
 
@@ -836,10 +969,11 @@ impl Element for WysiwygEditorElement {
 
         let total_content_height = f32::from(cursor_y - content_start_y);
         drop(highlight_cache);
-        let snapshot = EditorLayoutSnapshot {
+        let mut snapshot = EditorLayoutSnapshot {
             canvas_bounds: bounds,
             total_content_height,
             blocks: laid_out,
+            scrollbar_rect: None,
         };
 
         if !selection.is_collapsed() {
@@ -856,25 +990,96 @@ impl Element for WysiwygEditorElement {
         // Slim vertical scrollbar thumb when content exceeds viewport.
         let viewport_h = f32::from(bounds.size.height).max(1.0);
         let max_scroll = snapshot.max_scroll();
-        let scrollbar = if total_content_height > viewport_h + 2.0 {
+        let (scrollbar, scrollbar_rect) = if total_content_height > viewport_h + 2.0 {
             let ratio = (viewport_h / total_content_height).clamp(0.1, 1.0);
             let thumb_h = (viewport_h * ratio).max(24.0);
             let frac = (scroll_y / max_scroll.max(1.0)).clamp(0.0, 1.0);
             let thumb_y = f32::from(bounds.top()) + frac * (viewport_h - thumb_h);
-            Some(quad(
-                Bounds::new(
-                    point(bounds.right() - px(4.0), px(thumb_y)),
-                    size(px(3.0), px(thumb_h)),
-                ),
+            let thumb_rect = Bounds::new(
+                point(bounds.right() - px(4.0), px(thumb_y)),
+                size(px(3.0), px(thumb_h)),
+            );
+            let q = quad(
+                thumb_rect,
                 Corners::all(px(1.5)),
                 theme.dot_empty,
                 gpui::Edges::default(),
                 gpui::transparent_black(),
                 gpui::BorderStyle::Solid,
-            ))
+            );
+            let hit_rect = Bounds::new(
+                point(bounds.right() - px(8.0), px(thumb_y)),
+                size(px(8.0), px(thumb_h)),
+            );
+            (Some(q), Some(hit_rect))
         } else {
-            None
+            (None, None)
         };
+        snapshot.scrollbar_rect = scrollbar_rect;
+
+        // Insert hitboxes in bottom-to-top priority order so cursor styles match classify_point.
+        let canvas_hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+        let mut region_hitboxes: Vec<(EditorHitRegion, Hitbox)> = Vec::new();
+        for lob in &snapshot.blocks {
+            if lob.is_hr {
+                let clipped = lob.card_bounds.intersect(&bounds);
+                if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
+                    region_hitboxes.push((
+                        EditorHitRegion::HorizontalRule {
+                            block: lob.block_index,
+                        },
+                        window.insert_hitbox(clipped, HitboxBehavior::Normal),
+                    ));
+                }
+            }
+        }
+        if link_modifier_held(&window.modifiers()) {
+            for (b_idx, block) in doc.blocks().iter().enumerate() {
+                if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                    continue;
+                }
+                for span in &block.spans {
+                    if span.link.is_none() {
+                        continue;
+                    }
+                    let rects = snapshot.selection_rects(
+                        Position::new(b_idx, span.range.start),
+                        Position::new(b_idx, span.range.end),
+                    );
+                    for r in rects {
+                        let clipped = r.intersect(&bounds);
+                        if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
+                            region_hitboxes.push((
+                                EditorHitRegion::Link { block: b_idx },
+                                window.insert_hitbox(clipped, HitboxBehavior::Normal),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for lob in &snapshot.blocks {
+            if let Some(rect) = lob.checkbox_hit_rect {
+                let clipped = rect.intersect(&bounds);
+                if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
+                    region_hitboxes.push((
+                        EditorHitRegion::Checkbox {
+                            block: lob.block_index,
+                        },
+                        window.insert_hitbox(clipped, HitboxBehavior::Normal),
+                    ));
+                }
+            }
+        }
+        if let Some(sb) = scrollbar_rect {
+            let clipped = sb.intersect(&bounds);
+            if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
+                region_hitboxes.push((
+                    EditorHitRegion::Scrollbar,
+                    window.insert_hitbox(clipped, HitboxBehavior::Normal),
+                ));
+            }
+        }
 
         EditorPrepaint {
             layout: snapshot,
@@ -882,6 +1087,8 @@ impl Element for WysiwygEditorElement {
             markers,
             painted_lines,
             scrollbar,
+            canvas_hitbox,
+            region_hitboxes,
         }
     }
 
@@ -901,6 +1108,31 @@ impl Element for WysiwygEditorElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+
+        window.set_cursor_style(
+            to_gpui_cursor(EditorHitRegion::Text.cursor()),
+            &prepaint.canvas_hitbox,
+        );
+        for (region, hitbox) in &prepaint.region_hitboxes {
+            window.set_cursor_style(to_gpui_cursor(region.cursor()), hitbox);
+        }
+
+        let move_view = self.view.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase == DispatchPhase::Bubble {
+                move_view.update(cx, |view, cx| {
+                    view.handle_global_mouse_move(event, window, cx);
+                });
+            }
+        });
+        let up_view = self.view.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase == DispatchPhase::Capture {
+                up_view.update(cx, |view, cx| {
+                    view.handle_global_mouse_up(event, window, cx);
+                });
+            }
+        });
 
         let mask = ContentMask { bounds };
         window.with_content_mask(Some(mask), |window| {
@@ -1285,18 +1517,21 @@ mod tests {
         });
         let rows = build_visual_rows(&layout);
         let block_h = px(line_height) * rows.len().max(1) as f32;
+        let block_bounds = Bounds::new(
+            point(px(20.0), px(text_origin_y)),
+            size(px(wrap_width + (text_origin_x - 20.0)), block_h),
+        );
         LaidOutBlock {
             block_index,
-            bounds: Bounds::new(
-                point(px(20.0), px(text_origin_y)),
-                size(px(wrap_width + (text_origin_x - 20.0)), block_h),
-            ),
+            card_bounds: block_bounds,
             text_origin: point(px(text_origin_x), px(text_origin_y)),
             wrap_width: px(wrap_width),
             line_height: px(line_height),
             layout,
             rows,
             is_placeholder: false,
+            is_code: false,
+            is_hr: false,
             checkbox_hit_rect: None,
         }
     }
@@ -1317,8 +1552,9 @@ mod tests {
                 synthetic_wrapped_block(0, 200, &positions, &wraps, wrap_w, (20.0, 14.0), 22.0);
             let snap = EditorLayoutSnapshot {
                 canvas_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(width), px(400.0))),
-                total_content_height: f32::from(block.bounds.size.height),
+                total_content_height: f32::from(block.card_bounds.size.height),
                 blocks: vec![block.clone()],
+                scrollbar_rect: None,
             };
 
             // Clicking far below the last row must clamp to block end, never 0.
@@ -1348,5 +1584,89 @@ mod tests {
                 assert!(r.right() <= block.text_origin.x + block.wrap_width);
             }
         }
+    }
+
+    #[test]
+    fn inter_block_gap_below_canvas_and_classify_point_parity() {
+        let positions: Vec<(usize, f32)> = (0..10).map(|i| (i, i as f32 * 8.0)).collect();
+        let mut b0 = synthetic_wrapped_block(0, 10, &positions, &[], 300.0, (20.0, 10.0), 20.0);
+        let mut b1 = synthetic_wrapped_block(1, 10, &positions, &[], 300.0, (20.0, 50.0), 20.0);
+        let mut b2 = synthetic_wrapped_block(2, 10, &positions, &[], 300.0, (20.0, 90.0), 20.0);
+        b0.checkbox_hit_rect = Some(Bounds::new(
+            point(px(4.0), px(12.0)),
+            size(px(14.0), px(14.0)),
+        ));
+        b1.is_code = true;
+        b1.card_bounds = Bounds::new(point(px(20.0), px(44.0)), size(px(300.0), px(32.0)));
+        b2.is_hr = true;
+
+        let snap = EditorLayoutSnapshot {
+            canvas_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0))),
+            total_content_height: 150.0,
+            blocks: vec![b0, b1, b2],
+            scrollbar_rect: Some(Bounds::new(
+                point(px(392.0), px(10.0)),
+                size(px(8.0), px(40.0)),
+            )),
+        };
+
+        // Margin gap between block 0 (bottom 30) and block 1 card_bounds (top 44) must snap
+        // to block 0 end or block 1 start — never teleport to block 2!
+        let (gap_top, _) = snap.hit_test_position_with_affinity(point(px(50.0), px(32.0)));
+        assert_eq!(gap_top, Position::new(0, 10));
+        let (gap_bot, _) = snap.hit_test_position_with_affinity(point(px(50.0), px(42.0)));
+        assert_eq!(gap_bot, Position::new(1, 0));
+
+        // Code block top card padding (y=46, inside card_bounds 44..76) hits block 1, not last block.
+        let (code_pad_pos, _) = snap.hit_test_position_with_affinity(point(px(50.0), px(46.0)));
+        assert_eq!(code_pad_pos.block, 1);
+
+        // Below last block ALWAYS clamps to last block end regardless of X.
+        let (below_left, below_aff) =
+            snap.hit_test_position_with_affinity(point(px(5.0), px(180.0)));
+        assert_eq!(below_left, Position::new(2, 10));
+        assert_eq!(below_aff, LineAffinity::Downstream);
+
+        // Off-screen point never toggles checkbox and classifies as Outside.
+        assert_eq!(snap.hit_test_checkbox(point(px(10.0), px(-5.0))), None);
+        assert_eq!(
+            snap.classify_point(point(px(10.0), px(-5.0)), false, |_| false)
+                .0,
+            EditorHitRegion::Outside
+        );
+
+        // Classify point parity across every editor region.
+        let (r_text, _, _) = snap.classify_point(point(px(40.0), px(18.0)), false, |_| false);
+        assert_eq!(r_text, EditorHitRegion::Text);
+        assert_eq!(to_gpui_cursor(r_text.cursor()), CursorStyle::IBeam);
+
+        let (r_link, _, _) = snap.classify_point(point(px(40.0), px(18.0)), true, |_| true);
+        assert_eq!(r_link, EditorHitRegion::Link { block: 0 });
+        assert_eq!(to_gpui_cursor(r_link.cursor()), CursorStyle::PointingHand);
+
+        // Ctrl in right margin past glyphs must NOT classify as Link.
+        let (r_margin, _, _) = snap.classify_point(point(px(250.0), px(18.0)), true, |_| true);
+        assert_eq!(r_margin, EditorHitRegion::GutterOrMargin);
+        assert_eq!(to_gpui_cursor(r_margin.cursor()), CursorStyle::IBeam);
+
+        let (r_cb, _, _) = snap.classify_point(point(px(10.0), px(18.0)), false, |_| false);
+        assert_eq!(r_cb, EditorHitRegion::Checkbox { block: 0 });
+        assert_eq!(to_gpui_cursor(r_cb.cursor()), CursorStyle::PointingHand);
+
+        let (r_code, _, _) = snap.classify_point(point(px(40.0), px(58.0)), false, |_| false);
+        assert_eq!(r_code, EditorHitRegion::CodeText);
+        assert_eq!(to_gpui_cursor(r_code.cursor()), CursorStyle::IBeam);
+
+        let (r_hr, _, _) = snap.classify_point(point(px(40.0), px(98.0)), false, |_| false);
+        assert_eq!(r_hr, EditorHitRegion::HorizontalRule { block: 2 });
+        assert_eq!(to_gpui_cursor(r_hr.cursor()), CursorStyle::Arrow);
+
+        let (r_sb, _, _) = snap.classify_point(point(px(395.0), px(20.0)), false, |_| false);
+        assert_eq!(r_sb, EditorHitRegion::Scrollbar);
+        assert_eq!(to_gpui_cursor(r_sb.cursor()), CursorStyle::Arrow);
+
+        let (r_empty, _, _) = snap.classify_point(point(px(40.0), px(180.0)), false, |_| false);
+        assert_eq!(r_empty, EditorHitRegion::EmptyCanvas);
+        assert_eq!(to_gpui_cursor(r_empty.cursor()), CursorStyle::IBeam);
     }
 }

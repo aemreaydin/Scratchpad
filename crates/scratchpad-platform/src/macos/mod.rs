@@ -1755,6 +1755,23 @@ impl WindowController for MacWindowController {
     }
 }
 
+/// Returns OS double-click interval and DPI-scaled spatial tolerance.
+pub fn double_click_metrics_for_dpi(dpi: u32) -> crate::DoubleClickMetrics {
+    let scale = dpi.max(96) as f32 / 96.0;
+    let interval_secs = NSEvent::doubleClickInterval();
+    let interval_ms = if interval_secs.is_finite() && interval_secs > 0.0 {
+        (interval_secs * 1000.0).round() as u32
+    } else {
+        500
+    };
+    let tol_px = (4.0 * scale).round().max(2.0) as i32;
+    crate::DoubleClickMetrics {
+        interval_ms: interval_ms.max(100),
+        width_px: tol_px,
+        height_px: tol_px,
+    }
+}
+
 // --- Native Live-Resize Notification Observer ---
 
 pub fn install_popup_resize_observer(

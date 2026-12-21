@@ -370,6 +370,10 @@ async fn open_popup_window(
                 .suppress_blur_until
                 .lock()
                 .is_some_and(|until| Instant::now() < until);
+            if !window.is_window_active() {
+                view.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
+                cx.notify();
+            }
             if !window.is_window_active()
                 && !in_grace
                 && !view.pinned

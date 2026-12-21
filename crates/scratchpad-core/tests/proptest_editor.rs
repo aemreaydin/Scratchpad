@@ -869,3 +869,401 @@ fn select_all_delete_resets_heading_to_empty_paragraph_and_retrigger_strips_hash
     assert_eq!(doc4.blocks()[0].kind, BlockKind::Heading(1));
     assert_eq!(doc4.blocks()[0].text, "## ");
 }
+
+#[test]
+fn word_boundaries_and_double_click_preserve_full_string_context() {
+    use scratchpad_core::model::{next_word_boundary, prev_word_boundary, word_range_at};
+
+    assert_eq!(word_range_at("", 0), (0, 0));
+    assert_eq!(prev_word_boundary("", 0), 0);
+    assert_eq!(next_word_boundary("", 0), 0);
+
+    let cases = [
+        ("hello foo_bar world", 7, "foo_bar"),
+        ("hello foo_bar world", 6, "foo_bar"),
+        ("hello foo_bar world", 13, "foo_bar"),
+        ("price 123.45 USD", 8, "123.45"),
+        ("price 123.45 USD", 10, "123.45"),
+        ("visit example.com now", 10, "example.com"),
+        ("wait...   next", 5, "..."),
+        ("wait...   next", 8, "   "),
+        ("café 👨‍👩‍👧‍👦 👍🏽", 0, "café"),
+    ];
+    for (s, off, expected) in cases {
+        let (lo, hi) = word_range_at(s, off);
+        assert_eq!(&s[lo..hi], expected, "sample={s:?} off={off}");
+    }
+
+    // Full-string UAX #29 parity inside decimal number and dotted domain.
+    assert_eq!(prev_word_boundary("a 123.45 b", 6), 2);
+    assert_eq!(next_word_boundary("a 123.45 b", 5), 8);
+    assert_eq!(prev_word_boundary("x example.com y", 10), 2);
+    assert_eq!(next_word_boundary("x example.com y", 9), 13);
+}
+
+#[test]
+fn hit_region_cursor_mapping_and_multi_click_state_machine() {
+    use scratchpad_core::{
+        CancelReason, EditorCursor, EditorHitRegion, PointerDownInput, PointerGestureMachine,
+        PointerTarget, SelectGranularity,
+    };
+
+    for &region in EditorHitRegion::all_canonical() {
+        let cursor = region.cursor();
+        match region {
+            EditorHitRegion::Text
+            | EditorHitRegion::CodeText
+            | EditorHitRegion::GutterOrMargin
+            | EditorHitRegion::EmptyCanvas => assert_eq!(cursor, EditorCursor::IBeam),
+            EditorHitRegion::Checkbox { .. } | EditorHitRegion::Link { .. } => {
+                assert_eq!(cursor, EditorCursor::PointingHand)
+            }
+            EditorHitRegion::HorizontalRule { .. }
+            | EditorHitRegion::Scrollbar
+            | EditorHitRegion::Popover
+            | EditorHitRegion::Outside => assert_eq!(cursor, EditorCursor::Arrow),
+            EditorHitRegion::WindowDragChrome => assert_eq!(cursor, EditorCursor::Move),
+        }
+    }
+
+    let make_target = |region, b, off, word: (usize, usize), line_end: usize| PointerTarget {
+        region,
+        pos: Position::new(b, off),
+        affinity: LineAffinity::Downstream,
+        word_range: (Position::new(b, word.0), Position::new(b, word.1)),
+        line_range: (Position::new(b, 0), Position::new(b, line_end)),
+        doc_range: (Position::new(0, 0), Position::new(1, 20)),
+    };
+
+    let mut gm = PointerGestureMachine::new(500, 4, 4);
+    let anchor = Position::new(0, 0);
+
+    let down =
+        |gm: &mut PointerGestureMachine, target, shift, ctrl, current_anchor, x, y, now_ms| {
+            gm.pointer_down(PointerDownInput {
+                target,
+                shift,
+                ctrl,
+                current_anchor,
+                x,
+                y,
+                now_ms,
+            })
+        };
+
+    // Double-click selects word; drag forward then reverse past seed preserves entire seed word.
+    let t_word = make_target(EditorHitRegion::Text, 0, 8, (6, 11), 20);
+    down(&mut gm, t_word, false, false, anchor, 10, 10, 100);
+    let eff2 = down(&mut gm, t_word, false, false, anchor, 11, 10, 200);
+    assert_eq!(
+        eff2.selection,
+        Some((
+            Position::new(0, 6),
+            Position::new(0, 11),
+            LineAffinity::Downstream
+        ))
+    );
+    assert_eq!(
+        gm.active_seed().unwrap().granularity,
+        SelectGranularity::Word
+    );
+
+    let t_after = make_target(EditorHitRegion::Text, 0, 15, (12, 18), 20);
+    let eff_fwd = gm.pointer_move(t_after, true, 0);
+    assert_eq!(
+        eff_fwd.selection,
+        Some((
+            Position::new(0, 6),
+            Position::new(0, 18),
+            LineAffinity::Downstream
+        ))
+    );
+    let t_before = make_target(EditorHitRegion::Text, 0, 2, (0, 5), 20);
+    let eff_back = gm.pointer_move(t_before, true, 0);
+    assert_eq!(
+        eff_back.selection,
+        Some((
+            Position::new(0, 11),
+            Position::new(0, 0),
+            LineAffinity::Downstream
+        ))
+    );
+    let eff_inside = gm.pointer_move(t_word, true, 0);
+    assert_eq!(
+        eff_inside.selection,
+        Some((
+            Position::new(0, 6),
+            Position::new(0, 11),
+            LineAffinity::Downstream
+        ))
+    );
+    gm.pointer_up(EditorHitRegion::Text);
+    assert!(gm.is_idle());
+
+    // Shift+click after double-click preserves word granularity from original seed.
+    let eff_shift = down(&mut gm, t_after, true, false, anchor, 100, 10, 1000);
+    assert_eq!(
+        eff_shift.selection,
+        Some((
+            Position::new(0, 6),
+            Position::new(0, 18),
+            LineAffinity::Downstream
+        ))
+    );
+    gm.pointer_up(EditorHitRegion::Text);
+
+    // Triple-click selects whole block; 4th selects document; 5th wraps to single-click char.
+    gm.cancel(CancelReason::Escape);
+    down(&mut gm, t_word, false, false, anchor, 10, 10, 2000);
+    down(&mut gm, t_word, false, false, anchor, 10, 10, 2100);
+    let eff3 = down(&mut gm, t_word, false, false, anchor, 10, 10, 2200);
+    assert_eq!(
+        eff3.selection,
+        Some((
+            Position::new(0, 0),
+            Position::new(0, 20),
+            LineAffinity::Downstream
+        ))
+    );
+    let eff4 = down(&mut gm, t_word, false, false, anchor, 10, 10, 2300);
+    assert_eq!(
+        eff4.selection,
+        Some((
+            Position::new(0, 0),
+            Position::new(1, 20),
+            LineAffinity::Downstream
+        ))
+    );
+    let eff5 = down(&mut gm, t_word, false, false, anchor, 10, 10, 2400);
+    assert_eq!(
+        eff5.selection,
+        Some((
+            Position::new(0, 8),
+            Position::new(0, 8),
+            LineAffinity::Downstream
+        ))
+    );
+
+    // Checkbox toggles only if released on the same checkbox; dragging off cancels.
+    let t_cb0 = make_target(EditorHitRegion::Checkbox { block: 0 }, 0, 0, (0, 0), 0);
+    assert_eq!(
+        down(&mut gm, t_cb0, false, false, anchor, 5, 5, 3000).toggle_checkbox,
+        None
+    );
+    assert_eq!(gm.pointer_up(EditorHitRegion::Text).toggle_checkbox, None);
+    down(&mut gm, t_cb0, false, false, anchor, 5, 5, 3100);
+    assert_eq!(
+        gm.pointer_up(EditorHitRegion::Checkbox { block: 0 })
+            .toggle_checkbox,
+        Some(0)
+    );
+
+    // Rapid click on checkbox then text does not become double-click.
+    let eff_after_cb = down(&mut gm, t_word, false, false, anchor, 5, 5, 3150);
+    assert_eq!(
+        eff_after_cb.selection,
+        Some((
+            Position::new(0, 8),
+            Position::new(0, 8),
+            LineAffinity::Downstream
+        ))
+    );
+}
+
+#[derive(Debug, Clone)]
+enum PointerOp {
+    Down {
+        region_kind: u8,
+        block: usize,
+        off: usize,
+        shift: bool,
+        ctrl: bool,
+        x: i32,
+        y: i32,
+        dt_ms: u64,
+    },
+    Move {
+        region_kind: u8,
+        block: usize,
+        off: usize,
+        left_pressed: bool,
+        auto_scroll_dir: i8,
+    },
+    Up {
+        region_kind: u8,
+        block: usize,
+    },
+    StartWindowDrag,
+    Cancel(u8),
+}
+
+fn pointer_op_strategy() -> impl Strategy<Value = PointerOp> {
+    prop_oneof![
+        4 => (0u8..8, 0usize..3, 0usize..24, any::<bool>(), any::<bool>(), 0i32..20, 0i32..20, 0u64..800)
+            .prop_map(|(region_kind, block, off, shift, ctrl, x, y, dt_ms)| PointerOp::Down {
+                region_kind,
+                block,
+                off,
+                shift,
+                ctrl,
+                x,
+                y,
+                dt_ms,
+            }),
+        4 => (0u8..8, 0usize..3, 0usize..24, any::<bool>(), -1i8..=1)
+            .prop_map(|(region_kind, block, off, left_pressed, auto_scroll_dir)| PointerOp::Move {
+                region_kind,
+                block,
+                off,
+                left_pressed,
+                auto_scroll_dir,
+            }),
+        3 => (0u8..8, 0usize..3).prop_map(|(region_kind, block)| PointerOp::Up { region_kind, block }),
+        1 => Just(PointerOp::StartWindowDrag),
+        2 => (0u8..7).prop_map(PointerOp::Cancel),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10_000))]
+    #[test]
+    fn proptest_pointer_gesture_machine_invariants(ops in proptest::collection::vec(pointer_op_strategy(), 1..40)) {
+        use scratchpad_core::{
+            CancelReason, EditorHitRegion, PointerDownInput, PointerGestureMachine, PointerState,
+            PointerTarget,
+        };
+        use scratchpad_core::model::{clamp_to_grapheme_boundary, word_range_at};
+
+        let blocks = [
+            "hello foo_bar 123.45",
+            "café 👨‍👩‍👧‍👦 日本語 👍🏽...",
+            "example.com   end",
+        ];
+        let mut gm = PointerGestureMachine::new(500, 4, 4);
+        let mut doc = SlotDocument::from_markdown(&blocks.join("\n\n"));
+        let mut now_ms = 0u64;
+
+        let region_from = |k: u8, b: usize| match k {
+            0 => EditorHitRegion::Text,
+            1 => EditorHitRegion::CodeText,
+            2 => EditorHitRegion::Checkbox { block: b },
+            3 => EditorHitRegion::Link { block: b },
+            4 => EditorHitRegion::HorizontalRule { block: b },
+            5 => EditorHitRegion::GutterOrMargin,
+            6 => EditorHitRegion::EmptyCanvas,
+            _ => EditorHitRegion::Scrollbar,
+        };
+        let target_from = |k: u8, b: usize, raw_off: usize, doc: &SlotDocument| {
+            let b_idx = b.min(doc.blocks().len() - 1);
+            let txt = &doc.blocks()[b_idx].text;
+            let off = clamp_to_grapheme_boundary(txt, raw_off.min(txt.len()));
+            let pos = Position::new(b_idx, off);
+            let (w_lo, w_hi) = word_range_at(txt, off);
+            PointerTarget {
+                region: region_from(k, b_idx),
+                pos,
+                affinity: LineAffinity::Downstream,
+                word_range: (Position::new(b_idx, w_lo), Position::new(b_idx, w_hi)),
+                line_range: doc.block_range(b_idx),
+                doc_range: doc.doc_range(),
+            }
+        };
+
+        for op in ops {
+            let eff = match op {
+                PointerOp::Down { region_kind, block, off, shift, ctrl, x, y, dt_ms } => {
+                    now_ms = now_ms.saturating_add(dt_ms);
+                    let target = target_from(region_kind, block, off, &doc);
+                    gm.pointer_down(PointerDownInput {
+                        target,
+                        shift,
+                        ctrl,
+                        current_anchor: doc.selection().anchor,
+                        x,
+                        y,
+                        now_ms,
+                    })
+                }
+                PointerOp::Move { region_kind, block, off, left_pressed, auto_scroll_dir } => {
+                    let target = target_from(region_kind, block, off, &doc);
+                    let e = gm.pointer_move(target, left_pressed, auto_scroll_dir);
+                    if !left_pressed {
+                        prop_assert!(gm.is_idle(), "mouse move without left button must return Idle");
+                    }
+                    e
+                }
+                PointerOp::Up { region_kind, block } => {
+                    let b_idx = block.min(doc.blocks().len() - 1);
+                    let e = gm.pointer_up(region_from(region_kind, b_idx));
+                    prop_assert!(gm.is_idle(), "pointer_up must always return Idle");
+                    e
+                }
+                PointerOp::StartWindowDrag => {
+                    gm.start_window_drag(0.5, 10.0);
+                    prop_assert!(gm.is_window_dragging());
+                    prop_assert!(!gm.is_selecting());
+                    continue;
+                }
+                PointerOp::Cancel(code) => {
+                    let reason = match code {
+                        0 => CancelReason::Blur,
+                        1 => CancelReason::Escape,
+                        2 => CancelReason::CaptureLost,
+                        3 => CancelReason::TabChange,
+                        4 => CancelReason::DocMutated,
+                        5 => CancelReason::KeyboardNav { extend: false },
+                        _ => CancelReason::KeyboardNav { extend: true },
+                    };
+                    let e = gm.cancel(reason);
+                    prop_assert!(gm.is_idle(), "cancel must always return Idle");
+                    prop_assert_eq!(gm.auto_scroll_dir(), 0);
+                    e
+                }
+            };
+
+            if let Some((anchor, head, aff)) = eff.selection {
+                doc.set_selection_range(anchor, head, aff);
+                doc.assert_invariants();
+                if let PointerState::Selecting(sess) = gm.state() {
+                    let (lo, hi) = doc.selection().ordered();
+                    prop_assert!(lo <= sess.seed.start && hi >= sess.seed.end,
+                        "selection must always contain its anchor seed");
+                }
+            }
+            prop_assert!(!(gm.is_selecting() && gm.is_window_dragging()));
+        }
+        gm.cancel(CancelReason::Blur);
+        prop_assert!(gm.is_idle());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2_000))]
+    #[test]
+    fn proptest_word_boundary_helpers_on_unicode_strings(
+        s in "[a-zA-Z0-9_\\.\\-\\s!@#\\(\\)\\u{00e9}\\u{0301}\\u{4e2d}\\u{6587}\\u{0e01}\\u{1f44d}\\u{1f3fd}\\u{200d}\\u{1f468}]{0,48}",
+        raw_off in 0usize..64,
+    ) {
+        use scratchpad_core::model::{
+            clamp_to_grapheme_boundary, next_word_boundary, prev_word_boundary, word_range_at,
+        };
+        let off = raw_off.min(s.len());
+        let (lo, hi) = word_range_at(&s, off);
+        prop_assert!(lo <= hi && hi <= s.len());
+        prop_assert!(s.is_char_boundary(lo) && s.is_char_boundary(hi));
+        prop_assert_eq!(clamp_to_grapheme_boundary(&s, lo), lo);
+        prop_assert_eq!(clamp_to_grapheme_boundary(&s, hi), hi);
+        if lo < hi {
+            // Double-clicking inside the returned range is idempotent for the same class.
+            let (lo2, hi2) = word_range_at(&s, lo);
+            prop_assert!(s.is_char_boundary(lo2) && s.is_char_boundary(hi2));
+        }
+
+        let p = prev_word_boundary(&s, off);
+        let n = next_word_boundary(&s, off);
+        prop_assert!(p <= s.len() && n <= s.len());
+        prop_assert!(s.is_char_boundary(p) && s.is_char_boundary(n));
+        prop_assert_eq!(clamp_to_grapheme_boundary(&s, p), p);
+        prop_assert_eq!(clamp_to_grapheme_boundary(&s, n), n);
+    }
+}

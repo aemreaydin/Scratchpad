@@ -896,6 +896,44 @@ fn real_win32_popup_resize_subclass_handles_nccalc_nchittest_minmax_and_commit()
         assert_eq!(evt.rect.width, wr.right - wr.left + 40);
         assert_eq!(evt.rect.height, wr.bottom - wr.top + 20);
 
+        // WM_CAPTURECHANGED / WM_CANCELMODE / WM_KILLFOCUS mid size-move must cancel cleanly
+        // without emitting a bogus ResizeCommitEvent.
+        for cancel_msg in [
+            windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED,
+            windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE,
+            windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS,
+        ] {
+            let _ = SendMessageW(hwnd, WM_ENTERSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(in_sm.load(std::sync::atomic::Ordering::Acquire));
+            let _ = SendMessageW(hwnd, cancel_msg, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(!in_sm.load(std::sync::atomic::Ordering::Acquire));
+            let _ = SendMessageW(hwnd, WM_EXITSIZEMOVE, Some(WPARAM(0)), Some(LPARAM(0)));
+            assert!(rx.try_recv().is_err());
+        }
+
+        // Negative virtual-screen coord sign extension in WM_NCHITTEST must not treat -10 as 65526.
+        let neg = SendMessageW(hwnd, WM_NCHITTEST, Some(WPARAM(0)), Some(pack(-10, -10))).0 as u32;
+        assert_ne!(neg, HTLEFT);
+        assert_ne!(neg, HTTOP);
+
         let _ = DestroyWindow(hwnd);
     }
+}
+
+#[test]
+fn double_click_metrics_scale_with_dpi() {
+    use scratchpad_platform::windows::double_click_metrics_for_dpi;
+
+    let m96 = double_click_metrics_for_dpi(96);
+    let m144 = double_click_metrics_for_dpi(144);
+    let m192 = double_click_metrics_for_dpi(192);
+
+    assert!(m96.interval_ms > 0);
+    assert_eq!(m96.interval_ms, m144.interval_ms);
+    assert_eq!(m96.interval_ms, m192.interval_ms);
+    assert!(m96.width_px >= 2 && m96.height_px >= 2);
+    assert!(m144.width_px >= m96.width_px);
+    assert!(m192.width_px >= m144.width_px);
+    assert!(m144.height_px >= m96.height_px);
+    assert!(m192.height_px >= m144.height_px);
 }
