@@ -1317,8 +1317,10 @@ fn just_updated_state_transitions_and_semver_caps() {
 #[test]
 fn staging_cleanup_respects_allowlist_and_protected_dirs() {
     let tmp = tempfile::tempdir().unwrap();
-    let staging = tmp.path().join("updates");
-    let data = tmp.path().join("data");
+    // Canonicalize so macOS's /var -> /private/var system symlink does not trip strict ancestor checks.
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let staging = root.join("updates");
+    let data = root.join("data");
     fs::create_dir_all(&staging).unwrap();
     fs::create_dir_all(&data).unwrap();
     fs::create_dir_all(staging.join("subdir.exe")).unwrap();
