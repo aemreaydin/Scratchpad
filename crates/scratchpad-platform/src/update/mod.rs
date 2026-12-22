@@ -132,13 +132,13 @@ pub fn default_staging_dir() -> PathBuf {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn sanitize_etag(tag: &str) -> Option<&str> {
     (!tag.is_empty() && tag.len() <= 256 && tag.bytes().all(|b| (0x20..=0x7E).contains(&b)))
         .then_some(tag)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn is_rate_limit_response(
     status: u16,
     retry_after_secs: Option<u64>,
@@ -150,7 +150,7 @@ pub(crate) fn is_rate_limit_response(
                 || rate_limit_remaining.is_some_and(|v| v.trim() == "0")))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn ensure_safe_dir_with(
     dir: &Path,
     is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
@@ -174,7 +174,7 @@ pub(crate) fn ensure_safe_dir_with(
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn remove_file_best_effort_with(
     path: &Path,
     is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
