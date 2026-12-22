@@ -770,7 +770,7 @@ fn parse_link_at(s: &str) -> Option<(&str, String, usize)> {
             continue;
         }
         if bytes[j] == b')' {
-            if url.is_empty() {
+            if url.is_empty() || !crate::editor::is_safe_url(&url) {
                 return None;
             }
             return Some((&s[1..cb], url, j + 1));

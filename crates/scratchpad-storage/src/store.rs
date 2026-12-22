@@ -81,12 +81,12 @@ impl DurableDocStore {
         stem: impl Into<String>,
         config: StoreConfig,
     ) -> StorageResult<Self> {
-        #[cfg(windows)]
-        let fs: Arc<dyn FsOps> = Arc::new(crate::win_fs::Win32Fs);
-        #[cfg(not(windows))]
-        let fs: Arc<dyn FsOps> = Arc::new(crate::fs_ops::posix_fs::PosixFs);
-
-        Self::open_with_fs(fs, dir.as_ref().to_path_buf(), stem.into(), config)
+        Self::open_with_fs(
+            default_fs_ops(),
+            dir.as_ref().to_path_buf(),
+            stem.into(),
+            config,
+        )
     }
 
     pub fn open_with_fs(
@@ -95,39 +95,7 @@ impl DurableDocStore {
         stem: String,
         config: StoreConfig,
     ) -> StorageResult<Self> {
-        fs.ensure_dir(&dir)
-            .map_err(|e| StorageError::classify_io("ensure_dir", e, Some(dir.clone())))?;
-        if fs
-            .is_reparse_point(&dir)
-            .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(dir.clone())))?
-        {
-            return Err(StorageError::ReparsePointRejected { path: dir });
-        }
-
-        let lock = if config.acquire_instance_lock {
-            let lock_path = dir.join("instance.lock");
-            let payload = format!(
-                "{{\"pid\":{},\"started_ms\":{}}}",
-                std::process::id(),
-                now_unix_ms()
-            );
-            match fs.acquire_exclusive_lock(&lock_path, payload.as_bytes()) {
-                Ok(guard) => Some(guard),
-                Err(err) if StorageError::is_retryable_io(&err) => {
-                    let pid = read_lock_pid(&*fs, &lock_path);
-                    return Err(StorageError::AlreadyLocked { pid });
-                }
-                Err(err) => {
-                    return Err(StorageError::classify_io(
-                        "acquire_lock",
-                        err,
-                        Some(lock_path),
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        let lock = ensure_safe_dir_and_lock(&*fs, &dir, config.acquire_instance_lock)?;
 
         let mut report = RecoveryReport::default();
         let primary_path = dir.join(format!("{stem}.md"));
@@ -180,22 +148,13 @@ impl DurableDocStore {
             }
         }
 
-        for generation in 1..=BACKUP_GENERATIONS {
-            let bak = dir.join(format!("{stem}.md.bak.{generation}"));
-            if !fs.exists(&bak) {
-                continue;
-            }
-            if let Ok(bytes) = retry_io("read_backup", &config, false, || fs.read_all(&bak))
-                && let ParsedSnapshot::Valid { seq, body, .. } = parse_snapshot(&bytes)
-            {
-                let replace = match best_snap {
-                    None => true,
-                    Some((best_seq, _, _)) => seq > best_seq,
-                };
-                if replace {
-                    best_snap = Some((seq, body, false));
-                }
-            }
+        if let Some((bak_seq, bak_body)) =
+            find_best_backup(&*fs, &dir, &stem, Some(&config), |b| Some(b.to_owned()))
+            && best_snap
+                .as_ref()
+                .is_none_or(|(best_seq, _, _)| bak_seq > *best_seq)
+        {
+            best_snap = Some((bak_seq, bak_body, false));
         }
 
         // 3. Open & scan WAL
@@ -513,6 +472,85 @@ where
         }
     }
     unreachable!()
+}
+
+pub(crate) fn default_fs_ops() -> Arc<dyn FsOps> {
+    #[cfg(windows)]
+    {
+        Arc::new(crate::win_fs::Win32Fs)
+    }
+    #[cfg(not(windows))]
+    {
+        Arc::new(crate::fs_ops::posix_fs::PosixFs)
+    }
+}
+
+pub(crate) fn ensure_safe_dir_and_lock(
+    fs: &dyn FsOps,
+    dir: &Path,
+    acquire_lock: bool,
+) -> StorageResult<Option<Box<dyn LockGuard>>> {
+    fs.ensure_dir(dir)
+        .map_err(|e| StorageError::classify_io("ensure_dir", e, Some(dir.to_path_buf())))?;
+    if fs
+        .is_reparse_point(dir)
+        .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(dir.to_path_buf())))?
+    {
+        return Err(StorageError::ReparsePointRejected {
+            path: dir.to_path_buf(),
+        });
+    }
+    if !acquire_lock {
+        return Ok(None);
+    }
+    let lock_path = dir.join("instance.lock");
+    let payload = format!(
+        "{{\"pid\":{},\"started_ms\":{}}}",
+        std::process::id(),
+        now_unix_ms()
+    );
+    match fs.acquire_exclusive_lock(&lock_path, payload.as_bytes()) {
+        Ok(guard) => Ok(Some(guard)),
+        Err(err) if StorageError::is_retryable_io(&err) => {
+            let pid = read_lock_pid(fs, &lock_path);
+            Err(StorageError::AlreadyLocked { pid })
+        }
+        Err(err) => Err(StorageError::classify_io(
+            "acquire_lock",
+            err,
+            Some(lock_path),
+        )),
+    }
+}
+
+pub(crate) fn find_best_backup<T>(
+    fs: &dyn FsOps,
+    dir: &Path,
+    stem: &str,
+    retry_cfg: Option<&StoreConfig>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<(u64, T)> {
+    let mut best: Option<(u64, T)> = None;
+    for generation in 1..=BACKUP_GENERATIONS {
+        let bak = dir.join(format!("{stem}.md.bak.{generation}"));
+        if !fs.exists(&bak) {
+            continue;
+        }
+        let read_res = match retry_cfg {
+            Some(cfg) => retry_io("read_backup", cfg, false, || fs.read_all(&bak)),
+            None => fs
+                .read_all(&bak)
+                .map_err(|e| StorageError::classify_io("read_backup", e, Some(bak.clone()))),
+        };
+        if let Ok(bytes) = read_res
+            && let ParsedSnapshot::Valid { seq, body, .. } = parse_snapshot(&bytes)
+            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
+            && let Some(val) = parse(&body)
+        {
+            best = Some((seq, val));
+        }
+    }
+    best
 }
 
 fn read_lock_pid(fs: &dyn FsOps, lock_path: &Path) -> Option<u32> {

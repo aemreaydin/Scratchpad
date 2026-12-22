@@ -1,6 +1,9 @@
 use crate::error::{StorageError, StorageResult};
 use crate::fs_ops::{FsOps, LockGuard};
-use crate::store::{CommitStats, DurableDocStore, StoreConfig, now_unix_ms, retry_io};
+use crate::store::{
+    CommitStats, DurableDocStore, StoreConfig, default_fs_ops, ensure_safe_dir_and_lock,
+    find_best_backup, now_unix_ms, retry_io,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,23 +41,9 @@ pub fn is_safe_tab_id(raw: &str) -> bool {
     is_safe_storage_id(raw, &["META", "MANIFEST"])
 }
 
-fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
-    let len = raw.len();
-    if len == 0 || len > 64 {
-        return false;
-    }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return false;
-    }
-    let upper = raw.to_ascii_uppercase();
-    if extra_reserved.contains(&upper.as_str()) {
-        return false;
-    }
-    !matches!(
-        upper.as_str(),
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
         "CON"
             | "PRN"
             | "AUX"
@@ -78,6 +67,31 @@ fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
             | "LPT8"
             | "LPT9"
     )
+}
+
+fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
+    let len = raw.len();
+    if len == 0 || len > 64 {
+        return false;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let upper = raw.to_ascii_uppercase();
+    if extra_reserved.contains(&upper.as_str()) {
+        return false;
+    }
+    !is_windows_reserved_device_name(&upper)
+}
+
+fn normalize_tab_title(title: Option<String>) -> Option<String> {
+    title.and_then(|t| {
+        let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!norm.is_empty()).then_some(norm)
+    })
 }
 
 fn parse_tab_seq_suffix(id: &str) -> Option<u64> {
@@ -388,32 +402,8 @@ fn is_safe_installer_filename(name: &str) -> bool {
     {
         return false;
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    if matches!(
-        stem.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    ) {
+    let stem = name.split('.').next().unwrap_or("");
+    if is_windows_reserved_device_name(stem) {
         return false;
     }
     let lower = name.to_ascii_lowercase();
@@ -635,10 +625,7 @@ impl TabManifest {
             if !is_safe_tab_id(&rec.id) || !seen.insert(rec.id.to_ascii_lowercase()) {
                 continue;
             }
-            rec.title = rec.title.and_then(|t| {
-                let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                (!norm.is_empty()).then_some(norm)
-            });
+            rec.title = normalize_tab_title(rec.title);
             if let Some(seq) = parse_tab_seq_suffix(&rec.id) {
                 max_seq = max_seq.max(seq);
             }
@@ -716,43 +703,12 @@ pub struct WorkspaceStorage {
 
 impl WorkspaceStorage {
     pub fn open(dir: impl AsRef<Path>) -> StorageResult<Self> {
-        #[cfg(windows)]
-        let fs: Arc<dyn FsOps> = Arc::new(crate::win_fs::Win32Fs);
-        #[cfg(not(windows))]
-        let fs: Arc<dyn FsOps> = Arc::new(crate::fs_ops::posix_fs::PosixFs);
-
-        Self::open_with_fs(fs, dir.as_ref().to_path_buf())
+        Self::open_with_fs(default_fs_ops(), dir.as_ref().to_path_buf())
     }
 
     pub fn open_with_fs(fs: Arc<dyn FsOps>, dir: PathBuf) -> StorageResult<Self> {
-        fs.ensure_dir(&dir)
-            .map_err(|e| StorageError::classify_io("ensure_dir", e, Some(dir.clone())))?;
-        if fs
-            .is_reparse_point(&dir)
-            .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(dir.clone())))?
-        {
-            return Err(StorageError::ReparsePointRejected { path: dir });
-        }
-
-        let lock_path = dir.join("instance.lock");
-        let payload = format!(
-            "{{\"pid\":{},\"started_ms\":{}}}",
-            std::process::id(),
-            now_unix_ms()
-        );
-        let lock = match fs.acquire_exclusive_lock(&lock_path, payload.as_bytes()) {
-            Ok(guard) => guard,
-            Err(err) if StorageError::is_retryable_io(&err) => {
-                return Err(StorageError::AlreadyLocked { pid: None });
-            }
-            Err(err) => {
-                return Err(StorageError::classify_io(
-                    "acquire_lock",
-                    err,
-                    Some(lock_path),
-                ));
-            }
-        };
+        let lock = ensure_safe_dir_and_lock(&*fs, &dir, true)?
+            .expect("lock guard returned when acquire_lock=true");
 
         let slot_cfg = StoreConfig {
             acquire_instance_lock: false,
@@ -1182,41 +1138,16 @@ fn parse_valid_manifest(raw: &str) -> Option<TabManifest> {
 }
 
 fn recover_metadata_from_backups(fs: &dyn FsOps, dir: &Path) -> Option<AppMetadata> {
-    let mut best: Option<(u64, AppMetadata)> = None;
-    for generation in 1..=3 {
-        let p = dir.join(format!("{META_STEM}.md.bak.{generation}"));
-        if !fs.exists(&p) {
-            continue;
-        }
-        if let Ok(bytes) = fs.read_all(&p)
-            && let crate::format::ParsedSnapshot::Valid { seq, body, .. } =
-                crate::format::parse_snapshot(&bytes)
-            && let Ok(meta) = serde_json::from_str::<AppMetadata>(&body)
-            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
-        {
-            best = Some((seq, meta.sanitized()));
-        }
-    }
-    best.map(|(_, m)| m)
+    find_best_backup(fs, dir, META_STEM, None, |body| {
+        serde_json::from_str::<AppMetadata>(body)
+            .ok()
+            .map(AppMetadata::sanitized)
+    })
+    .map(|(_, m)| m)
 }
 
 fn recover_manifest_from_backups(fs: &dyn FsOps, dir: &Path) -> Option<TabManifest> {
-    let mut best: Option<(u64, TabManifest)> = None;
-    for generation in 1..=3 {
-        let p = dir.join(format!("{MANIFEST_STEM}.md.bak.{generation}"));
-        if !fs.exists(&p) {
-            continue;
-        }
-        if let Ok(bytes) = fs.read_all(&p)
-            && let crate::format::ParsedSnapshot::Valid { seq, body, .. } =
-                crate::format::parse_snapshot(&bytes)
-            && let Some(m) = parse_valid_manifest(&body)
-            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
-        {
-            best = Some((seq, m));
-        }
-    }
-    best.map(|(_, m)| m)
+    find_best_backup(fs, dir, MANIFEST_STEM, None, parse_valid_manifest).map(|(_, m)| m)
 }
 
 fn backup_legacy_files(
@@ -1378,6 +1309,24 @@ impl StorageBackend for WorkspaceStorage {
             if !is_safe_tab_id(id) || !self.manifest.tabs.iter().any(|t| t.id == *id) {
                 continue;
             }
+            if !self.tab_stores.contains_key(id) {
+                match DurableDocStore::open_with_fs(
+                    self.fs.clone(),
+                    self.dir.clone(),
+                    id.to_owned(),
+                    self.slot_cfg.clone(),
+                ) {
+                    Ok(store) => {
+                        self.tab_stores.insert(id.to_owned(), store);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
+                }
+            }
             if let Some(store) = self.tab_stores.get_mut(id) {
                 if store.content() == body.as_str() {
                     flushed.push(id.clone());
@@ -1455,10 +1404,7 @@ impl StorageBackend for WorkspaceStorage {
         }
         let rec = TabRecord {
             id: id.clone(),
-            title: title.and_then(|t| {
-                let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                (!norm.is_empty()).then_some(norm)
-            }),
+            title: normalize_tab_title(title),
         };
         next_manifest.tabs.push(rec.clone());
         if activate {
@@ -1522,10 +1468,7 @@ impl StorageBackend for WorkspaceStorage {
         let Some(rec) = next_manifest.tabs.iter_mut().find(|t| t.id == id) else {
             return Ok(());
         };
-        rec.title = title.and_then(|t| {
-            let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!norm.is_empty()).then_some(norm)
-        });
+        rec.title = normalize_tab_title(title);
         self.persist_manifest(&next_manifest, None)
     }
 
@@ -1584,71 +1527,6 @@ impl StorageBackend for WorkspaceStorage {
         }
         self.metadata = clean;
         Ok(())
-    }
-}
-
-/// Resolves the platform-native application data directory for Scratchpad:
-/// - Windows: `%LOCALAPPDATA%\Scratchpad` via `SHGetKnownFolderPath(FOLDERID_LocalAppData)`
-/// - macOS: `~/Library/Application Support/Scratchpad`
-/// - Linux/other Unix: `$XDG_DATA_HOME/scratchpad` or `~/.local/share/scratchpad`
-pub fn default_storage_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        use windows::Win32::System::Com::CoTaskMemFree;
-        use windows::Win32::UI::Shell::{
-            FOLDERID_LocalAppData, KF_FLAG_CREATE, SHGetKnownFolderPath,
-        };
-        unsafe {
-            if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, None) {
-                let s = pwstr.to_string().unwrap_or_default();
-                CoTaskMemFree(Some(pwstr.0.cast()));
-                if !s.is_empty() {
-                    return PathBuf::from(s).join("Scratchpad");
-                }
-            }
-        }
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Scratchpad")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Scratchpad");
-        }
-        // Fallback via POSIX passwd entry if HOME is unset (e.g. LaunchAgent edge case).
-        unsafe {
-            let pw = libc::getpwuid(libc::getuid());
-            if !pw.is_null() && !(*pw).pw_dir.is_null() {
-                let cstr = std::ffi::CStr::from_ptr((*pw).pw_dir);
-                if let Ok(home_str) = cstr.to_str()
-                    && !home_str.is_empty()
-                {
-                    return PathBuf::from(home_str)
-                        .join("Library")
-                        .join("Application Support")
-                        .join("Scratchpad");
-                }
-            }
-        }
-        std::env::temp_dir().join("Scratchpad")
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return PathBuf::from(xdg).join("scratchpad");
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("scratchpad");
-        }
-        std::env::temp_dir().join("scratchpad")
     }
 }
 

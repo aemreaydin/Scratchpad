@@ -266,6 +266,37 @@ fn extract_raw_window_handle(window: &gpui_kit::Window) -> isize {
     }
 }
 
+fn spawn_save_metadata(shared: &Arc<SharedAppState>, executor: &gpui_kit::BackgroundExecutor) {
+    let meta = shared.snapshot_metadata();
+    let save_gen = shared.next_meta_save_gen();
+    let shared_bg = shared.clone();
+    executor
+        .spawn(async move {
+            shared_bg.save_metadata_ordered(&meta, save_gen);
+        })
+        .detach();
+}
+
+fn push_update_error(
+    cx: &mut AsyncApp,
+    state_slot: &Arc<Mutex<UpdateState>>,
+    settings_slot: &Arc<Mutex<Option<SettingsWindowSlot>>>,
+    message: String,
+) {
+    let fail = UpdateState::Error {
+        kind: UpdateErrorKind::Io,
+        message,
+        retryable: true,
+        fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
+    };
+    *state_slot.lock() = fail.clone();
+    if let Some((sh, view)) = settings_slot.lock().clone() {
+        let _ = cx.update_window(sh, |_, _, cx| {
+            view.update(cx, |v, cx| v.set_update_state(fail, cx));
+        });
+    }
+}
+
 async fn open_popup_window(
     cx: &mut AsyncApp,
     shared: Arc<SharedAppState>,
@@ -515,14 +546,7 @@ async fn open_or_focus_settings_window(
                 let _ = shared_apply.pos_wake_tx.try_send(());
             }
 
-            let meta = shared_apply.snapshot_metadata();
-            let save_gen = shared_apply.next_meta_save_gen();
-            let shared_bg = shared_apply.clone();
-            cx.background_executor()
-                .spawn(async move {
-                    shared_bg.save_metadata_ordered(&meta, save_gen);
-                })
-                .detach();
+            spawn_save_metadata(&shared_apply, cx.background_executor());
         },
     );
 
@@ -820,7 +844,6 @@ fn main() {
             target_version: h.target_version.clone(),
             staged_filename: h.staged_filename.clone(),
         });
-        #[cfg(any(windows, target_os = "macos"))]
         let outcome = {
             let cur_sv = scratchpad_app::update_service::SemVer::parse(&current_ver_str).unwrap_or(
                 scratchpad_app::update_service::SemVer {
@@ -836,12 +859,6 @@ fn main() {
                 handoff_cmp.as_ref(),
             )
         };
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let outcome = reconcile_post_update(
-            &current_ver_str,
-            initial_meta.last_run_version.as_deref(),
-            handoff_cmp.as_ref(),
-        );
 
         let mut meta_dirty = consumed_handoff.is_some();
         if initial_meta.last_run_version.as_deref() != Some(current_ver_str.as_str()) {
@@ -1032,14 +1049,7 @@ fn main() {
                         });
                     });
                 }
-                let meta = rsz_shared.snapshot_metadata();
-                let save_gen = rsz_shared.next_meta_save_gen();
-                let shared_bg = rsz_shared.clone();
-                cx.background_executor()
-                    .spawn(async move {
-                        shared_bg.save_metadata_ordered(&meta, save_gen);
-                    })
-                    .detach();
+                spawn_save_metadata(&rsz_shared, cx.background_executor());
             }
         })
         .detach();
@@ -1106,14 +1116,7 @@ fn main() {
                                     });
                                 });
                             }
-                            let meta = pos_shared.snapshot_metadata();
-                            let save_gen = pos_shared.next_meta_save_gen();
-                            let shared_bg = pos_shared.clone();
-                            cx.background_executor()
-                                .spawn(async move {
-                                    shared_bg.save_metadata_ordered(&meta, save_gen);
-                                })
-                                .detach();
+                            spawn_save_metadata(&pos_shared, cx.background_executor());
                         }
                     }
                     PositionCommand::ApplyCorner(corner) => {
@@ -1169,10 +1172,8 @@ fn main() {
         let win_slot = active_window.clone();
         let settings_slot = settings_window.clone();
         let hk_err_main = hk_err_for_run.clone();
-        #[cfg(target_os = "macos")]
-        let start_hidden = cli.start_hidden || scratchpad_platform::macos::launched_as_login_item();
-        #[cfg(not(target_os = "macos"))]
-        let start_hidden = cli.start_hidden;
+        let start_hidden =
+            cli.start_hidden || scratchpad_platform::current::launched_as_login_item();
 
         let shared_set = shared.clone();
         let win_set = active_window.clone();
@@ -1268,14 +1269,7 @@ fn main() {
                                 });
                             });
                         }
-                        let meta = upd_shared_rx.snapshot_metadata();
-                        let save_gen = upd_shared_rx.next_meta_save_gen();
-                        let shared_bg = upd_shared_rx.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                shared_bg.save_metadata_ordered(&meta, save_gen);
-                            })
-                            .detach();
+                        spawn_save_metadata(&upd_shared_rx, cx.background_executor());
                     }
                     UpdateUiMessage::PrepareAndInstall { staged_path, offer } => {
                         let popup_hwnd = upd_shared_rx.raw_hwnd.load(Ordering::Acquire);
@@ -1307,20 +1301,14 @@ fn main() {
                             }
                         }
                         if let Some(err) = flush_err {
-                            let fail = UpdateState::Error {
-                                kind: UpdateErrorKind::Io,
-                                message: format!(
+                            push_update_error(
+                                cx,
+                                &upd_state_rx,
+                                &upd_settings_slot,
+                                format!(
                                     "Could not save your notes before updating ({err}). Update cancelled."
                                 ),
-                                retryable: true,
-                                fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
-                            };
-                            *upd_state_rx.lock() = fail.clone();
-                            if let Some((sh, view)) = upd_settings_slot.lock().clone() {
-                                let _ = cx.update_window(sh, |_, _, cx| {
-                                    view.update(cx, |v, cx| v.set_update_state(fail, cx));
-                                });
-                            }
+                            );
                             continue;
                         }
                         let mut meta = upd_shared_rx.snapshot_metadata();
@@ -1346,20 +1334,14 @@ fn main() {
                             store.save_metadata(&meta)
                         };
                         if let Err(err) = persist_res {
-                            let fail = UpdateState::Error {
-                                kind: UpdateErrorKind::Io,
-                                message: format!(
+                            push_update_error(
+                                cx,
+                                &upd_state_rx,
+                                &upd_settings_slot,
+                                format!(
                                     "Could not write update handoff receipt ({err}). Update cancelled."
                                 ),
-                                retryable: true,
-                                fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
-                            };
-                            *upd_state_rx.lock() = fail.clone();
-                            if let Some((sh, view)) = upd_settings_slot.lock().clone() {
-                                let _ = cx.update_window(sh, |_, _, cx| {
-                                    view.update(cx, |v, cx| v.set_update_state(fail, cx));
-                                });
-                            }
+                            );
                             continue;
                         }
                         upd_ctrl_rx.start_install(staged_path, *offer, upd_tx_rx.clone());
@@ -1641,10 +1623,7 @@ fn main() {
                         continue;
                     }
                     let vis = shared_main.controller.visibility_state(hwnd);
-                    #[cfg(target_os = "macos")]
-                    let is_fg = prev_fg == 0 && scratchpad_platform::macos::is_window_key(hwnd);
-                    #[cfg(not(target_os = "macos"))]
-                    let is_fg = prev_fg == hwnd;
+                    let is_fg = scratchpad_platform::current::is_window_foreground(hwnd, prev_fg);
                     match vis {
                         VisibilityState::VisibleOnCurrentDesktop if is_toggle && is_fg => {
                             if let Some((h, view)) = win_slot.lock().clone() {

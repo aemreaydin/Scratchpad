@@ -26,14 +26,22 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
 fi
 
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --release --bin scratchpad
+  cargo build --release --locked --bin scratchpad
   BIN_PATH="$REPO_ROOT/target/release/scratchpad"
 else
-  cargo build --bin scratchpad
+  cargo build --locked --bin scratchpad
   BIN_PATH="$REPO_ROOT/target/debug/scratchpad"
 fi
 
 VERSION="$(awk '/^\[workspace\.package\]/{p=1} p && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
+PLIST_SRC="$REPO_ROOT/packaging/macos/Info.plist"
+PLIST_SHORT="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST_SRC")"
+PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST_SRC")"
+if [[ "$PLIST_SHORT" != "$VERSION" || "$PLIST_BUILD" != "$VERSION" ]]; then
+  echo "Error: packaging/macos/Info.plist ($PLIST_SHORT / $PLIST_BUILD) does not match Cargo.toml ($VERSION)" >&2
+  exit 1
+fi
+
 APP_DIR="$REPO_ROOT/dist/Scratchpad.app"
 
 rm -rf "$APP_DIR"
@@ -42,18 +50,18 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Scratchpad"
 chmod +x "$APP_DIR/Contents/MacOS/Scratchpad"
 cp "$REPO_ROOT/crates/scratchpad-app/assets/scratchpad.icns" "$APP_DIR/Contents/Resources/scratchpad.icns"
-cp "$REPO_ROOT/packaging/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "$APP_DIR/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${VERSION}" "$APP_DIR/Contents/Info.plist"
+cp "$PLIST_SRC" "$APP_DIR/Contents/Info.plist"
 
-# Sign bundle with the resolved identity; if auto-detected cert signing fails
-# (e.g. locked keychain in a headless shell), fall back to ad-hoc signing.
 if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  if [[ "${REQUIRE_SIGNING:-false}" == "true" ]]; then
+    echo "Error: REQUIRE_SIGNING=true but no macOS signing identity is available." >&2
+    exit 1
+  fi
   codesign --force --deep --sign - "$APP_DIR"
   echo "Signed: ad-hoc (note: macOS Accessibility grants reset when rebuilding an ad-hoc binary)"
 elif codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"; then
   echo "Signed: $SIGN_IDENTITY"
-elif [[ -z "$EXPLICIT_SIGN_IDENTITY" ]]; then
+elif [[ -z "$EXPLICIT_SIGN_IDENTITY" && "${REQUIRE_SIGNING:-false}" != "true" ]]; then
   echo "Warning: signing with $SIGN_IDENTITY failed; falling back to ad-hoc signature" >&2
   codesign --force --deep --sign - "$APP_DIR"
 else

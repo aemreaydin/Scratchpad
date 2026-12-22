@@ -525,14 +525,7 @@ impl SettingsView {
     fn run_update_secondary_action(&mut self, cx: &mut Context<Self>) {
         match self.update_state.clone() {
             UpdateState::UpdateAvailable { offer } => {
-                #[cfg(any(windows, target_os = "macos"))]
-                {
-                    self.settings.skipped_update_version = Some(offer.version.to_string());
-                }
-                #[cfg(not(any(windows, target_os = "macos")))]
-                {
-                    self.settings.skipped_update_version = Some(offer.version);
-                }
+                self.settings.skipped_update_version = Some(offer.version.to_string());
                 self.last_verified_offer = None;
                 self.update_state = UpdateState::Idle;
                 let _ = self
@@ -1320,10 +1313,7 @@ impl Render for SettingsView {
                         "Update progress",
                     ),
                     UpdateState::UpdateAvailable { offer } => {
-                        #[cfg(any(windows, target_os = "macos"))]
                         let sz = offer.asset.size_bytes;
-                        #[cfg(not(any(windows, target_os = "macos")))]
-                        let sz = offer.size_bytes;
                         let size_txt = format_bytes(sz);
                         let action = if upd_mode.supports_in_app_install() {
                             "Download & verify"

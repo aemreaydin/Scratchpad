@@ -132,6 +132,61 @@ pub fn default_staging_dir() -> PathBuf {
     }
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn sanitize_etag(tag: &str) -> Option<&str> {
+    (!tag.is_empty() && tag.len() <= 256 && tag.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+        .then_some(tag)
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn is_rate_limit_response(
+    status: u16,
+    retry_after_secs: Option<u64>,
+    rate_limit_remaining: Option<&str>,
+) -> bool {
+    status == 429
+        || (status == 403
+            && (retry_after_secs.is_some()
+                || rate_limit_remaining.is_some_and(|v| v.trim() == "0")))
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn ensure_safe_dir_with(
+    dir: &Path,
+    is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
+) -> Result<(), UpdateError> {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if is_reparse(ancestor)? {
+            return Err(UpdateError::ReparsePointRejected {
+                path: ancestor.to_path_buf(),
+            });
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    if is_reparse(dir)? {
+        return Err(UpdateError::ReparsePointRejected {
+            path: dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn remove_file_best_effort_with(
+    path: &Path,
+    is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
+) {
+    if matches!(is_reparse(path), Ok(false))
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -978,6 +1033,7 @@ impl UpdateEngine {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn default_engine(current_version: SemVer, install_mode: InstallMode) -> UpdateEngine {
     let config = UpdateConfig::production(current_version, install_mode);
     #[cfg(windows)]

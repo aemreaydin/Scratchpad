@@ -1245,11 +1245,7 @@ impl ScratchpadView {
         ) else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        let coord_scale = 1.0_f32;
-        #[cfg(not(target_os = "macos"))]
-        let coord_scale = window.scale_factor().max(0.5);
-        let _ = window;
+        let coord_scale = scratchpad_platform::current::window_coord_scale(window.scale_factor());
         let w = rect.width.max(1) as f32;
         let grab_frac_x = ((cx_px - rect.x) as f32 / w).clamp(0.0, 1.0);
         let grab_offset_y_logical = ((cy_px - rect.y).max(0) as f32) / coord_scale;

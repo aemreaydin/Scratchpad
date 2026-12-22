@@ -18,7 +18,7 @@ cargo test --workspace --locked
 - `scratchpad-core`: pure editor/Markdown/tab model — zero OS, UI, or I/O dependencies.
 - `scratchpad-storage`: WAL/snapshot persistence — zero `gpui`, `scratchpad-core`, or `scratchpad-platform`.
 - `scratchpad-platform`: OS adapters (`src/macos/`, `src/windows/`) behind `scratchpad_platform::current` — zero `gpui`, `scratchpad-core`, or `scratchpad-storage`.
-- `scratchpad-app`: GPUI UI & `build.rs`. Keep `features = ["font-kit"]` on `gpui_platform` in root `Cargo.toml` (without it macOS compiles `NoopTextSystem` and renders zero text).
+- `scratchpad-app`: GPUI UI & `build.rs` (depends on `gpui-kit`, not `gpui` / `gpui_platform` directly).
 
 ## Non-Negotiable Invariants
 

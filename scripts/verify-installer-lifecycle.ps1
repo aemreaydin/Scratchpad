@@ -105,6 +105,9 @@ $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Sc
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scratchpad.lnk"
 $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
 $backupDir = $null
+$staleInstaller = $null
+$walSeedPath = $null
+$walSeedBytes = $null
 $preRunValue = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
 
 try {
@@ -216,29 +219,27 @@ try {
     # Verify post-update metadata reconciliation & staging cleanup after brief background settle.
     Start-Sleep -Milliseconds 600
     $metaPath = Join-Path $DataDir "meta.md"
-    if (Test-Path -LiteralPath $metaPath) {
-        $metaRaw = [System.IO.File]::ReadAllText($metaPath, [System.Text.UTF8Encoding]::new($false))
-        $jsonStart = $metaRaw.IndexOf('{')
-        $jsonLine = if ($metaRaw.StartsWith("---`n")) {
-            $close = $metaRaw.IndexOf("`n---`n")
-            if ($close -ge 0) { $metaRaw.Substring($close + 5) } else { $metaRaw }
-        } elseif ($jsonStart -ge 0) {
-            $metaRaw.Substring($jsonStart)
-        } else {
-            ""
-        }
-        if ($jsonLine) {
-            $metaObj = $jsonLine | ConvertFrom-Json
-            Assert ($metaObj.pinned -eq $true) "Pinned state preserved across upgrade"
-            Assert ([double]$metaObj.window_width -eq 640.0 -and [double]$metaObj.window_height -eq 480.0) "Window dimensions preserved across upgrade"
-            Assert ([double]$metaObj.settings.font_size -eq 16.0) "Font size setting preserved across upgrade"
-            Assert ($metaObj.settings.last_seen_manifest_seq -eq 17) "Anti-rollback manifest seq preserved across upgrade"
-            Assert ($metaObj.last_run_version -eq $ExpectedVersion) "Post-upgrade last_run_version updated to '$ExpectedVersion'"
-            Assert ($null -eq $metaObj.pending_update_handoff) "Post-upgrade pending_update_handoff consumed and cleared"
-            Assert ($null -eq $metaObj.settings.skipped_update_version) "Obsolete skipped_update_version cleared after upgrade"
-            Assert ($metaObj.pending_update_notice_version -eq $ExpectedVersion) "One-shot pending_update_notice_version armed for '$ExpectedVersion'"
-        }
+    Assert (Test-Path -LiteralPath $metaPath) "Post-upgrade meta.md exists at $metaPath"
+    $metaRaw = [System.IO.File]::ReadAllText($metaPath, [System.Text.UTF8Encoding]::new($false))
+    $jsonStart = $metaRaw.IndexOf('{')
+    $jsonLine = if ($metaRaw.StartsWith("---`n")) {
+        $close = $metaRaw.IndexOf("`n---`n")
+        if ($close -ge 0) { $metaRaw.Substring($close + 5) } else { $metaRaw }
+    } elseif ($jsonStart -ge 0) {
+        $metaRaw.Substring($jsonStart)
+    } else {
+        ""
     }
+    Assert (-not [string]::IsNullOrWhiteSpace($jsonLine)) "Post-upgrade meta.md contains parseable JSON payload"
+    $metaObj = $jsonLine | ConvertFrom-Json
+    Assert ($metaObj.pinned -eq $true) "Pinned state preserved across upgrade"
+    Assert ([double]$metaObj.window_width -eq 640.0 -and [double]$metaObj.window_height -eq 480.0) "Window dimensions preserved across upgrade"
+    Assert ([double]$metaObj.settings.font_size -eq 16.0) "Font size setting preserved across upgrade"
+    Assert ($metaObj.settings.last_seen_manifest_seq -eq 17) "Anti-rollback manifest seq preserved across upgrade"
+    Assert ($metaObj.last_run_version -eq $ExpectedVersion) "Post-upgrade last_run_version updated to '$ExpectedVersion'"
+    Assert ($null -eq $metaObj.pending_update_handoff) "Post-upgrade pending_update_handoff consumed and cleared"
+    Assert ($null -eq $metaObj.settings.skipped_update_version) "Obsolete skipped_update_version cleared after upgrade"
+    Assert ($metaObj.pending_update_notice_version -eq $ExpectedVersion) "One-shot pending_update_notice_version armed for '$ExpectedVersion'"
     Assert (-not (Test-Path -LiteralPath $staleInstaller)) "Stale staged installer cleaned up after upgrade"
 
     # 6. Confirm PE FileVersion, --version, and quoted Run entry match

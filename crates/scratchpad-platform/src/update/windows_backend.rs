@@ -48,7 +48,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, w};
 
 const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100u32 as i32;
 
@@ -189,12 +189,9 @@ fn is_rate_limited_status(req: *mut c_void, status: u16) -> (bool, Option<u64>) 
     }
     let retry_after =
         query_header_string(req, WINHTTP_QUERY_RETRY_AFTER).and_then(|s| s.parse::<u64>().ok());
-    if status == 429 || retry_after.is_some() {
-        return (true, retry_after);
-    }
-    let remaining_zero =
-        query_custom_header(req, "X-RateLimit-Remaining").is_some_and(|v| v.trim() == "0");
-    (remaining_zero, retry_after)
+    let remaining = query_custom_header(req, "X-RateLimit-Remaining");
+    let limited = super::is_rate_limit_response(status, retry_after, remaining.as_deref());
+    (limited, retry_after)
 }
 
 fn resolve_redirect(base_url: &str, location: &str) -> Result<String, UpdateError> {
@@ -324,11 +321,7 @@ impl WinHttpTransport {
             // Send If-None-Match only on the initial origin hop (never forward to CDN redirects).
             let headers_w = if hop == 0 {
                 if_none_match
-                    .filter(|tag| {
-                        !tag.is_empty()
-                            && tag.len() <= 256
-                            && tag.bytes().all(|b| (0x20..=0x7E).contains(&b))
-                    })
+                    .and_then(super::sanitize_etag)
                     .map(|tag| to_wide_z(&format!("If-None-Match: {tag}\r\n")))
             } else {
                 None
@@ -801,23 +794,7 @@ pub struct WinStagingGuard;
 
 impl StagingGuard for WinStagingGuard {
     fn ensure_safe_dir(&self, dir: &Path) -> Result<(), UpdateError> {
-        for ancestor in dir.ancestors() {
-            if ancestor.as_os_str().is_empty() {
-                continue;
-            }
-            if self.is_reparse_point(ancestor)? {
-                return Err(UpdateError::ReparsePointRejected {
-                    path: ancestor.to_path_buf(),
-                });
-            }
-        }
-        std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
-        if self.is_reparse_point(dir)? {
-            return Err(UpdateError::ReparsePointRejected {
-                path: dir.to_path_buf(),
-            });
-        }
-        Ok(())
+        super::ensure_safe_dir_with(dir, &|p| self.is_reparse_point(p))
     }
 
     fn is_reparse_point(&self, path: &Path) -> Result<bool, UpdateError> {
@@ -869,12 +846,7 @@ impl StagingGuard for WinStagingGuard {
     }
 
     fn remove_file_best_effort(&self, path: &Path) {
-        if matches!(self.is_reparse_point(path), Ok(false))
-            && let Ok(meta) = std::fs::symlink_metadata(path)
-            && meta.file_type().is_file()
-        {
-            let _ = std::fs::remove_file(path);
-        }
+        super::remove_file_best_effort_with(path, &|p| self.is_reparse_point(p));
     }
 
     fn spawn_verified_installer(&self, locked: &dyn LockedStagedFile) -> Result<(), UpdateError> {
@@ -976,7 +948,3 @@ pub fn detect_windows_install_mode(exe_path: &Path) -> InstallMode {
     }
     InstallMode::WindowsPortable
 }
-
-// Keep PWSTR imported cleanly without unused warning if helper expands later.
-#[allow(dead_code)]
-fn _use_pwstr(_: PWSTR) {}

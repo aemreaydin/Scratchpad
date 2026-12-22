@@ -20,6 +20,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 
 $failures = [System.Collections.Generic.List[string]]::new()
 function Fail([string]$msg) {
@@ -30,65 +31,11 @@ function Pass([string]$msg) {
     Write-Host "OK:   $msg" -ForegroundColor Green
 }
 
-function Parse-SemVer([string]$Raw) {
-    if ($Raw -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$') {
-        return $null
-    }
-    $pre = if ($Matches[4]) { $Matches[4] } else { "" }
-    return [pscustomobject]@{
-        Raw   = $Raw
-        Major = [int64]$Matches[1]
-        Minor = [int64]$Matches[2]
-        Patch = [int64]$Matches[3]
-        Pre   = $pre
-    }
-}
-
-# Returns -1 if $A < $B, 0 if equal, 1 if $A > $B per SemVer 2.0.0 precedence.
-function Compare-SemVer($A, $B) {
-    foreach ($field in @("Major", "Minor", "Patch")) {
-        if ($A.$field -lt $B.$field) { return -1 }
-        if ($A.$field -gt $B.$field) { return 1 }
-    }
-    if ($A.Pre -eq $B.Pre) { return 0 }
-    if ([string]::IsNullOrEmpty($A.Pre)) { return 1 }
-    if ([string]::IsNullOrEmpty($B.Pre)) { return -1 }
-
-    $ap = $A.Pre.Split('.')
-    $bp = $B.Pre.Split('.')
-    $max = [Math]::Max($ap.Length, $bp.Length)
-    for ($i = 0; $i -lt $max; $i++) {
-        if ($i -ge $ap.Length) { return -1 }
-        if ($i -ge $bp.Length) { return 1 }
-        $x = $ap[$i]; $y = $bp[$i]
-        $xNum = $x -match '^\d+$'
-        $yNum = $y -match '^\d+$'
-        if ($xNum -and $yNum) {
-            $xn = [int64]$x; $yn = [int64]$y
-            if ($xn -lt $yn) { return -1 }
-            if ($xn -gt $yn) { return 1 }
-        } elseif ($xNum -and -not $yNum) {
-            return -1
-        } elseif (-not $xNum -and $yNum) {
-            return 1
-        } else {
-            $cmp = [string]::CompareOrdinal($x, $y)
-            if ($cmp -lt 0) { return -1 }
-            if ($cmp -gt 0) { return 1 }
-        }
-    }
-    return 0
-}
-
 # 1. Cargo.toml version
-$cargoToml = Get-Content -Raw -Path (Join-Path $RepoRoot "Cargo.toml")
-if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"\r\n]+)"') {
-    throw "Could not parse [workspace.package] version from Cargo.toml"
-}
-$verStr = $Matches[1]
-$ver = Parse-SemVer $verStr
+$verStr = Get-WorkspaceVersion $RepoRoot
+$ver = ConvertTo-SemVer $verStr
 if ($null -eq $ver) {
-    Fail "Cargo.toml version '$verStr' is not valid SemVer (expected X.Y.Z or X.Y.Z-alpha.N/-rc.N)"
+    Fail "Cargo.toml version '$verStr' is not valid SemVer (expected X.Y.Z or X.Y.Z-prerelease)"
 } else {
     Pass "Cargo.toml version: $verStr"
 }
@@ -100,7 +47,7 @@ if (-not (Test-Path -LiteralPath $lockPath)) {
 } else {
     $lockRaw = Get-Content -Raw -Path $lockPath
     $lockMismatches = @()
-    foreach ($crate in @("scratchpad-core", "scratchpad-storage", "scratchpad-platform", "scratchpad-app")) {
+    foreach ($crate in (Get-WorkspaceCrates $RepoRoot)) {
         $pat = "(?ms)^\[\[package\]\]\s*name\s*=\s*`"$([regex]::Escape($crate))`"\s*version\s*=\s*`"([^`"\r\n]+)`""
         if ($lockRaw -notmatch $pat) {
             $lockMismatches += "$crate (missing)"
@@ -115,7 +62,7 @@ if (-not (Test-Path -LiteralPath $lockPath)) {
     }
 }
 
-# 3. Packager.toml version
+# 3. Packager.toml and packaging/macos/Info.plist versions
 $packagerPath = Join-Path $RepoRoot "Packager.toml"
 if (-not (Test-Path -LiteralPath $packagerPath)) {
     Fail "Packager.toml missing"
@@ -133,29 +80,25 @@ if (-not (Test-Path -LiteralPath $packagerPath)) {
     }
 }
 
-# 4. CHANGELOG.md top section matches version and has non-empty notes
-$changelogPath = Join-Path $RepoRoot "CHANGELOG.md"
-if (-not (Test-Path -LiteralPath $changelogPath)) {
-    Fail "CHANGELOG.md missing"
+$plistCheck = Test-InfoPlistVersion $RepoRoot $verStr
+if (-not $plistCheck.Ok) {
+    Fail $plistCheck.Message
 } else {
-    $changelog = Get-Content -Raw -Path $changelogPath
-    $sectionMatches = [regex]::Matches($changelog, '(?m)^## \[([^\]]+)\]')
-    if ($sectionMatches.Count -eq 0) {
-        Fail "CHANGELOG.md has no '## [version]' sections"
+    Pass $plistCheck.Message
+}
+
+# 4. CHANGELOG.md top section matches version and has non-empty notes
+$sections = Get-ChangelogSections $RepoRoot
+if ($sections.Count -eq 0) {
+    Fail "CHANGELOG.md missing or has no '## [version]' sections"
+} else {
+    $top = $sections[0]
+    if ($top.Version -ne $verStr) {
+        Fail "CHANGELOG.md top section is '[$($top.Version)]', expected '[$verStr]'. Run prepare-release.ps1 before merging to master."
+    } elseif ([string]::IsNullOrWhiteSpace($top.Body)) {
+        Fail "CHANGELOG.md section '[$verStr]' is empty"
     } else {
-        $top = $sectionMatches[0].Groups[1].Value
-        if ($top -ne $verStr) {
-            Fail "CHANGELOG.md top section is '[$top]', expected '[$verStr]'. Run prepare-release.ps1 before merging to master."
-        } else {
-            $startIdx = $sectionMatches[0].Index + $sectionMatches[0].Length
-            $endIdx = if ($sectionMatches.Count -ge 2) { $sectionMatches[1].Index } else { $changelog.Length }
-            $sectionBody = ($changelog.Substring($startIdx, $endIdx - $startIdx) -replace '(?m)^ - \d{4}-\d{2}-\d{2}\s*$', '').Trim()
-            if ([string]::IsNullOrWhiteSpace($sectionBody)) {
-                Fail "CHANGELOG.md section '[$verStr]' is empty"
-            } else {
-                Pass "CHANGELOG.md top section '[$verStr]' present and non-empty"
-            }
-        }
+        Pass "CHANGELOG.md top section '[$verStr]' present and non-empty"
     }
 }
 
@@ -170,8 +113,10 @@ if ($null -ne $ver) {
     if ($CheckRemoteTag) {
         $hasOrigin = (& git -C $RepoRoot remote 2>$null) -contains "origin"
         if ($hasOrigin) {
-            $remoteLines = & git -C $RepoRoot ls-remote --tags --refs origin "refs/tags/v*" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $remoteLines) {
+            $remoteLines = & git -C $RepoRoot ls-remote --tags --refs origin "refs/tags/v*" 2>&1
+            if ($LASTEXITCODE -ne 0) {
+                Fail "git ls-remote failed while checking remote tags: $remoteLines"
+            } elseif ($remoteLines) {
                 foreach ($line in $remoteLines) {
                     if ($line -match 'refs/tags/(.+)$') {
                         $rawTags += $Matches[1].Trim()
@@ -183,14 +128,14 @@ if ($null -ne $ver) {
     $uniqueTags = @($rawTags | Sort-Object -Unique)
 
     if ($uniqueTags -contains $tagName) {
-        Fail "Tag '$tagName' already exists. Bump Cargo.toml, Packager.toml, and CHANGELOG.md before merging to master."
+        Fail "Tag '$tagName' already exists. Bump Cargo.toml, Packager.toml, Info.plist, and CHANGELOG.md before merging to master."
     } else {
         Pass "Tag '$tagName' does not exist yet"
     }
 
     $highestTag = $null
     foreach ($t in $uniqueTags) {
-        $parsed = Parse-SemVer ($t.TrimStart('v'))
+        $parsed = ConvertTo-SemVer ($t.TrimStart('v'))
         if ($null -eq $parsed) { continue }
         if ($null -eq $highestTag -or (Compare-SemVer $parsed $highestTag) -gt 0) {
             $highestTag = $parsed
