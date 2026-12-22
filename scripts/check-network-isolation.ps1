@@ -34,9 +34,9 @@ function Pass([string]$msg) {
     Write-Host "OK:   $msg" -ForegroundColor Green
 }
 
-# gpui-kit pulls smol/gpui_http_client transitively (async-net, http, http-body);
+# gpui-kit pulls smol/gpui_http_client/notify transitively (async-net, http, http-body, mio on Linux);
 # keep strict zero-network checks on core/storage/platform and block all real HTTP/TLS clients workspace-wide.
-$appAllowedTransitive = @("async-net", "http", "http-body")
+$appAllowedTransitive = @("async-net", "http", "http-body", "mio")
 
 foreach ($pkg in (Get-WorkspaceCrates $RepoRoot)) {
     $treeArgs = @("tree", "-e", "normal,build", "-p", $pkg, "--prefix", "none")
