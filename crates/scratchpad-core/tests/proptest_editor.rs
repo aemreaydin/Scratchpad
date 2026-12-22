@@ -1267,3 +1267,31 @@ proptest! {
         prop_assert_eq!(clamp_to_grapheme_boundary(&s, n), n);
     }
 }
+
+#[test]
+fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
+    let mut doc = SlotDocument::from_markdown("- item");
+    for _ in 0..8 {
+        doc.indent();
+    }
+    doc.insert_text("!");
+    assert!(doc.undo());
+    assert!(!doc.indent());
+    assert!(doc.redo());
+    assert!(doc.blocks()[0].text.contains('!'));
+
+    let turkish = SlotDocument::from_markdown("İstanbul");
+    let hits = turkish.find_matches("i\u{307}stanbul");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].block, 0);
+
+    let unsafe_doc =
+        SlotDocument::from_markdown("[bad](javascript:alert(1)) [ctrl](https://a.com/\n)");
+    assert!(
+        unsafe_doc.blocks()[0]
+            .spans
+            .iter()
+            .all(|s| s.link.is_none())
+    );
+    assert!(!scratchpad_core::editor::is_safe_url("https://a.com/\0"));
+}

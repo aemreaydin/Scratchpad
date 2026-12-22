@@ -21,10 +21,15 @@ param(
     [int]$ExpiryDays = 180,
     [switch]$Yanked,
     [switch]$AllowEphemeralKey,
-    [string]$PublicKeyXyBase64 = ""
+    [string]$PublicKeyXyBase64 = "",
+    [string]$RepoRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
+    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+}
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 
 function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
@@ -89,7 +94,7 @@ function Verify-ManifestFile([string]$ManifestPath, [string]$SigPath, [byte[]]$P
     $manifest = [System.Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
     if ($manifest.schema_version -ne 1) { throw "Unsupported manifest schema_version: $($manifest.schema_version)" }
     if ($manifest.sequence -lt 1) { throw "Manifest sequence must be >= 1" }
-    if ($manifest.version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+    if ($null -eq (ConvertTo-SemVer $manifest.version)) {
         throw "Manifest version is not pure SemVer: $($manifest.version)"
     }
     if ($manifest.expires_at_unix -le $manifest.published_at_unix) {
@@ -127,7 +132,7 @@ if ($Mode -eq "Verify") {
 }
 
 if ([string]::IsNullOrWhiteSpace($Version)) { throw "-Version is required in GenerateAndSign mode." }
-if ($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+if ($null -eq (ConvertTo-SemVer $Version)) {
     throw "Version '$Version' must be pure SemVer (no +build)."
 }
 
@@ -141,20 +146,21 @@ $channel = if ($Version.Contains('-')) { "prerelease" } else { "stable" }
 $tag = "v$Version"
 $baseDownloadUrl = "https://github.com/$Repo/releases/download/$tag"
 $releaseUrl = "https://github.com/$Repo/releases/tag/$tag"
+$assetNames = Get-ReleaseAssetNames $Version
 
 $notesPath = Join-Path $resolvedDist "RELEASE_NOTES.md"
 $notes = if (Test-Path -LiteralPath $notesPath) {
     $raw = [System.IO.File]::ReadAllText($notesPath, [System.Text.Encoding]::UTF8).Trim()
-    if ($raw.Length -gt 4096) {
-        $cut = $raw.LastIndexOf("`n", 4096)
-        if ($cut -gt 0) { $raw.Substring(0, $cut).TrimEnd() } else { $raw.Substring(0, 4096) }
+    if ($raw.Length -gt 8192) {
+        $cut = $raw.LastIndexOf("`n", 8192)
+        if ($cut -gt 0) { $raw.Substring(0, $cut).TrimEnd() } else { $raw.Substring(0, 8192) }
     } else { $raw }
 } else {
     ""
 }
 
 $assets = [System.Collections.Generic.List[object]]::new()
-$setupName = "Scratchpad-$Version-windows-x86_64-setup.exe"
+$setupName = $assetNames.SetupExe
 $setupPath = Join-Path $resolvedDist $setupName
 if (Test-Path -LiteralPath $setupPath) {
     $setupEntry = [ordered]@{
@@ -173,7 +179,7 @@ if (Test-Path -LiteralPath $setupPath) {
     $assets.Add($setupEntry)
 }
 
-$zipName = "Scratchpad-$Version-windows-x86_64-portable.zip"
+$zipName = $assetNames.PortableZip
 $zipPath = Join-Path $resolvedDist $zipName
 if (Test-Path -LiteralPath $zipPath) {
     $assets.Add([ordered]@{
@@ -188,7 +194,7 @@ if (Test-Path -LiteralPath $zipPath) {
     })
 }
 
-$macDmgName = "Scratchpad-$Version-macos-arm64.dmg"
+$macDmgName = $assetNames.MacDmg
 $macDmgPath = Join-Path $resolvedDist $macDmgName
 if (Test-Path -LiteralPath $macDmgPath) {
     $assets.Add([ordered]@{
@@ -241,7 +247,19 @@ try {
 
     $pubParams = $loaded.Key.ExportParameters($false)
     [byte[]]$pubXy = $pubParams.Q.X + $pubParams.Q.Y
-    Verify-ManifestFile $manifestPath $sigPath $pubXy
+    if (-not $loaded.Ephemeral) {
+        $trustedKeys = Get-TrustedManifestKeys $RepoRoot
+        $anchor = $trustedKeys | Where-Object { $_.KeyId -eq $KeyId -and $_.Status -eq "Active" } | Select-Object -First 1
+        if ($null -eq $anchor) {
+            throw "KeyId '$KeyId' is not an Active entry in TRUSTED_MANIFEST_KEYS (crates/scratchpad-platform/src/update/manifest.rs)."
+        }
+        if (-not [System.Linq.Enumerable]::SequenceEqual([byte[]]$pubXy, [byte[]]$anchor.PubXy)) {
+            throw "Signing key public coordinates do not match pinned TRUSTED_MANIFEST_KEYS entry '$KeyId'."
+        }
+        Verify-ManifestFile $manifestPath $sigPath $anchor.PubXy
+    } else {
+        Verify-ManifestFile $manifestPath $sigPath $pubXy
+    }
 } finally {
     $loaded.Key.Dispose()
 }

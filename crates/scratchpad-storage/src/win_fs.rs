@@ -1,7 +1,6 @@
 use crate::error::win_codes;
 use crate::fs_ops::{FsOps, LockGuard, WalHandle};
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
@@ -141,13 +140,6 @@ pub fn to_verbatim_wide(path: &Path) -> Vec<u16> {
         format!(r"\\?\{s}")
     };
     prefixed.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn to_plain_wide(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
 }
 
 fn non_inheritable_sa() -> SECURITY_ATTRIBUTES {
@@ -454,7 +446,6 @@ impl FsOps for Win32Fs {
             return mv;
         }
         // Fallback for FAT32/exFAT where hardlinks return ERROR_INVALID_FUNCTION / NOT_SUPPORTED.
-        let _ = to_plain_wide;
         let data = self.read_all(src)?;
         self.write_and_atomic_replace(tmp_link, dst, &data)
     }

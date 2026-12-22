@@ -1,6 +1,4 @@
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 use thiserror::Error;
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -11,7 +9,6 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-#[cfg(any(windows, target_os = "macos"))]
 pub mod update;
 
 pub fn platform_window_controller() -> Arc<dyn WindowController> {
@@ -32,15 +29,6 @@ pub fn platform_startup_registrar() -> Arc<dyn StartupRegistrar> {
         Arc::new(portable_adapter::PortableStartupRegistrar)
     }
 }
-
-#[allow(dead_code)]
-fn _assert_resize_signature(
-    _f: fn(isize, async_channel::Sender<ResizeCommitEvent>, Arc<AtomicBool>),
-) {
-}
-
-#[allow(dead_code)]
-fn _keep_duration_used(_: Duration) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HotkeyModifiers {
@@ -590,15 +578,14 @@ pub trait WindowController: Send + Sync {
 }
 
 /// Pure anchor-aware positioning calculation inside `rcWork` with DPI-scaled margin.
-pub fn compute_clamped_monitor_rect(
+fn clamp_rect_geometry(
     work_left: i32,
     work_top: i32,
     work_right: i32,
     work_bottom: i32,
     dpi_scale: f32,
     logical_size: LogicalSize,
-    anchor: WindowAnchor,
-) -> PhysicalRect {
+) -> (i32, i32, f32, i32, i32) {
     let work_w = work_right.saturating_sub(work_left).max(1);
     let work_h = work_bottom.saturating_sub(work_top).max(1);
     let scale = sanitize_scale(dpi_scale);
@@ -620,6 +607,26 @@ pub fn compute_clamped_monitor_rect(
     );
     let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
     let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
+    (work_w, work_h, scale, w, h)
+}
+
+pub fn compute_clamped_monitor_rect(
+    work_left: i32,
+    work_top: i32,
+    work_right: i32,
+    work_bottom: i32,
+    dpi_scale: f32,
+    logical_size: LogicalSize,
+    anchor: WindowAnchor,
+) -> PhysicalRect {
+    let (work_w, work_h, scale, w, h) = clamp_rect_geometry(
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        dpi_scale,
+        logical_size,
+    );
 
     let margin = (DEFAULT_WORK_AREA_MARGIN_LOGICAL * scale).round() as i32;
     let margin_x = margin.min((work_w - w).max(0) / 2);
@@ -653,27 +660,14 @@ pub fn clamp_manual_monitor_rect(
     logical_size: LogicalSize,
     origin: (i32, i32),
 ) -> PhysicalRect {
-    let work_w = work_right.saturating_sub(work_left).max(1);
-    let work_h = work_bottom.saturating_sub(work_top).max(1);
-    let scale = sanitize_scale(dpi_scale);
-    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
-        .max(1)
-        .min(work_w);
-    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
-        .max(1)
-        .min(work_h);
-    let lw = sanitize_logical_dim(
-        logical_size.width,
-        DEFAULT_POPUP_WIDTH_LOGICAL,
-        MIN_POPUP_WIDTH_LOGICAL,
+    let (_work_w, _work_h, _scale, w, h) = clamp_rect_geometry(
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        dpi_scale,
+        logical_size,
     );
-    let lh = sanitize_logical_dim(
-        logical_size.height,
-        DEFAULT_POPUP_HEIGHT_LOGICAL,
-        MIN_POPUP_HEIGHT_LOGICAL,
-    );
-    let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
-    let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
     let max_x = work_right.saturating_sub(w).max(work_left);
     let max_y = work_bottom.saturating_sub(h).max(work_top);
     PhysicalRect {
@@ -694,27 +688,14 @@ pub fn clamp_drag_monitor_rect(
     logical_size: LogicalSize,
     origin: (i32, i32),
 ) -> PhysicalRect {
-    let work_w = work_right.saturating_sub(work_left).max(1);
-    let work_h = work_bottom.saturating_sub(work_top).max(1);
-    let scale = sanitize_scale(dpi_scale);
-    let min_w = ((MIN_POPUP_WIDTH_LOGICAL * scale).round() as i32)
-        .max(1)
-        .min(work_w);
-    let min_h = ((MIN_POPUP_HEIGHT_LOGICAL * scale).round() as i32)
-        .max(1)
-        .min(work_h);
-    let lw = sanitize_logical_dim(
-        logical_size.width,
-        DEFAULT_POPUP_WIDTH_LOGICAL,
-        MIN_POPUP_WIDTH_LOGICAL,
+    let (work_w, work_h, scale, w, h) = clamp_rect_geometry(
+        work_left,
+        work_top,
+        work_right,
+        work_bottom,
+        dpi_scale,
+        logical_size,
     );
-    let lh = sanitize_logical_dim(
-        logical_size.height,
-        DEFAULT_POPUP_HEIGHT_LOGICAL,
-        MIN_POPUP_HEIGHT_LOGICAL,
-    );
-    let w = ((lw * scale).round() as i32).clamp(min_w, work_w);
-    let h = ((lh * scale).round() as i32).clamp(min_h, work_h);
     let bar_h = ((DRAG_BAR_HEIGHT_LOGICAL * scale).round() as i32).clamp(1, work_h);
     let min_visible_x = ((80.0 * scale).round() as i32).min(w).min(work_w);
     let min_x = work_left.saturating_sub(w.saturating_sub(min_visible_x));
@@ -814,6 +795,18 @@ pub mod current {
             items: Vec::new(),
         }
     }
+
+    pub fn launched_as_login_item() -> bool {
+        false
+    }
+
+    pub fn is_window_foreground(hwnd: isize, prev_fg: isize) -> bool {
+        prev_fg == hwnd
+    }
+
+    pub fn window_coord_scale(window_scale_factor: f32) -> f32 {
+        window_scale_factor.max(0.5)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -823,11 +816,20 @@ pub mod current {
         MacWindowController as PlatformWindowController, SingleInstanceGuard,
         SingleInstanceOutcome, double_click_metrics_for_dpi, init_process_macos as init_process,
         install_popup_resize_observer as install_popup_resize_hook, is_accessibility_trusted,
-        ns_window_from_ns_view, open_system_settings, open_url_safe, process_cpu_ms,
-        process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
-        query_system_integration, request_accessibility_permission, request_running_instance_quit,
-        window_corner_radius, write_cli_stdout, write_clipboard_text,
+        launched_as_login_item, ns_window_from_ns_view, open_system_settings, open_url_safe,
+        process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now,
+        query_accessibility_settings, query_system_integration, request_accessibility_permission,
+        request_running_instance_quit, window_corner_radius, write_cli_stdout,
+        write_clipboard_text,
     };
+
+    pub fn is_window_foreground(hwnd: isize, prev_fg: isize) -> bool {
+        prev_fg == 0 && crate::macos::is_window_key(hwnd)
+    }
+
+    pub fn window_coord_scale(_window_scale_factor: f32) -> f32 {
+        1.0
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -879,5 +881,17 @@ pub mod current {
             login_item_enabled,
             items: Vec::new(),
         }
+    }
+
+    pub fn launched_as_login_item() -> bool {
+        false
+    }
+
+    pub fn is_window_foreground(hwnd: isize, prev_fg: isize) -> bool {
+        prev_fg == hwnd
+    }
+
+    pub fn window_coord_scale(window_scale_factor: f32) -> f32 {
+        window_scale_factor.max(0.5)
     }
 }

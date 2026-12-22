@@ -18,9 +18,24 @@ pub enum PreIdent {
 
 impl SemVer {
     pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        }) {
+            return Err(format!("invalid SemVer '{raw}'"));
+        }
         let s = raw.trim();
         let s = s.strip_prefix('v').unwrap_or(s);
-        if s.is_empty() || s.contains('+') || s.chars().any(|c| c.is_control() || c.is_whitespace())
+        if s.is_empty()
+            || s.len() > 64
+            || s.contains('+')
+            || !s.bytes().all(|b| (0x21..=0x7E).contains(&b))
         {
             return Err(format!("invalid SemVer '{raw}'"));
         }
@@ -41,8 +56,10 @@ impl SemVer {
             if p.is_empty() {
                 return Err(format!("empty prerelease suffix in SemVer '{raw}'"));
             }
-            for ident in p.split('.') {
-                if ident.is_empty()
+            for (count, ident) in p.split('.').enumerate() {
+                if count >= 8
+                    || ident.is_empty()
+                    || ident.len() > 32
                     || !ident
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'-')

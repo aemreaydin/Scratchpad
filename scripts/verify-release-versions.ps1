@@ -23,6 +23,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 $failures = [System.Collections.Generic.List[string]]::new()
 
 function Fail([string]$msg) {
@@ -35,13 +36,8 @@ function Pass([string]$msg) {
 }
 
 # 1. Cargo.toml [workspace.package] version
-$cargoTomlPath = Join-Path $RepoRoot "Cargo.toml"
-$cargoToml = Get-Content -Raw -Path $cargoTomlPath
-if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^\s*version\s*=\s*"([^"\r\n]+)"') {
-    throw "Could not parse [workspace.package] version from $cargoTomlPath"
-}
-$cargoVersion = $Matches[1]
-if ($cargoVersion -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+$cargoVersion = Get-WorkspaceVersion $RepoRoot
+if ($null -eq (ConvertTo-SemVer $cargoVersion)) {
     Fail "Cargo.toml version '$cargoVersion' is not valid SemVer"
 } else {
     Pass "Surface 1 (Cargo.toml): $cargoVersion"
@@ -160,6 +156,13 @@ if (-not (Test-Path -LiteralPath $packagerPath)) {
     }
 }
 
+$plistCheck = Test-InfoPlistVersion $RepoRoot $cargoVersion
+if (-not $plistCheck.Ok) {
+    Fail "Surface 4 (Info.plist): $($plistCheck.Message)"
+} else {
+    Pass "Surface 4 (Info.plist): $($plistCheck.Message)"
+}
+
 if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
     if (-not (Test-Path -LiteralPath $InstallerPath)) {
         Fail "Surface 4 (Installer PE): not found at $InstallerPath"
@@ -182,33 +185,25 @@ if (-not [string]::IsNullOrWhiteSpace($InstallerPath)) {
 }
 
 # 5. CHANGELOG.md top released section
-$changelogPath = Join-Path $RepoRoot "CHANGELOG.md"
-if (-not (Test-Path -LiteralPath $changelogPath)) {
-    Fail "Surface 5 (CHANGELOG.md): missing $changelogPath"
+$sections = Get-ChangelogSections $RepoRoot
+if ($sections.Count -eq 0) {
+    Fail "Surface 5 (CHANGELOG.md): missing or no '## [version]' section found"
 } else {
-    $lines = Get-Content -Path $changelogPath
-    $headings = @($lines | Where-Object { $_ -match '^## \[([^\]]+)\]' } | ForEach-Object {
-        if ($_ -match '^## \[([^\]]+)\]') { $Matches[1] }
-    })
-    if ($headings.Count -eq 0) {
-        Fail "Surface 5 (CHANGELOG.md): no '## [version]' section found"
-    } else {
-        $topHeading = $headings[0]
-        if ($topHeading -eq "Unreleased") {
-            if ($AllowUnreleased -and $headings.Count -gt 1) {
-                $topReleased = $headings[1]
-            } else {
-                Fail "Surface 5 (CHANGELOG.md): top section is [Unreleased], expected [$cargoVersion]"
-                $topReleased = ""
-            }
+    $topHeading = $sections[0].Version
+    if ($topHeading -eq "Unreleased") {
+        if ($AllowUnreleased -and $sections.Count -gt 1) {
+            $topReleased = $sections[1].Version
         } else {
-            $topReleased = $topHeading
+            Fail "Surface 5 (CHANGELOG.md): top section is [Unreleased], expected [$cargoVersion]"
+            $topReleased = ""
         }
-        if ($topReleased -and $topReleased -ne $cargoVersion) {
-            Fail "Surface 5 (CHANGELOG.md): top released section '[$topReleased]' != '[$cargoVersion]'"
-        } elseif ($topReleased) {
-            Pass "Surface 5 (CHANGELOG.md): [$topReleased]"
-        }
+    } else {
+        $topReleased = $topHeading
+    }
+    if ($topReleased -and $topReleased -ne $cargoVersion) {
+        Fail "Surface 5 (CHANGELOG.md): top released section '[$topReleased]' != '[$cargoVersion]'"
+    } elseif ($topReleased) {
+        Pass "Surface 5 (CHANGELOG.md): [$topReleased]"
     }
 }
 

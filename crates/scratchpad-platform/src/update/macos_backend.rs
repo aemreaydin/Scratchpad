@@ -134,9 +134,7 @@ impl HttpTransport for NsUrlSessionTransport {
             Some(&NSString::from_str(UPDATE_USER_AGENT)),
             ns_string!("User-Agent"),
         );
-        if let Some(etag) = if_none_match.filter(|tag| {
-            !tag.is_empty() && tag.len() <= 256 && tag.bytes().all(|b| (0x20..=0x7E).contains(&b))
-        }) {
+        if let Some(etag) = if_none_match.and_then(super::sanitize_etag) {
             req.setValue_forHTTPHeaderField(
                 Some(&NSString::from_str(etag)),
                 ns_string!("If-None-Match"),
@@ -254,10 +252,10 @@ unsafe fn parse_http_completion(
     let retry_after_secs = http
         .valueForHTTPHeaderField(ns_string!("Retry-After"))
         .and_then(|s| s.to_string().parse::<u64>().ok());
-    let remaining_zero = http
+    let remaining = http
         .valueForHTTPHeaderField(ns_string!("X-RateLimit-Remaining"))
-        .is_some_and(|s| s.to_string().trim() == "0");
-    if status == 429 || (status == 403 && (retry_after_secs.is_some() || remaining_zero)) {
+        .map(|s| s.to_string());
+    if super::is_rate_limit_response(status, retry_after_secs, remaining.as_deref()) {
         return Ok(HttpFetchResult::RateLimited {
             retry_after_secs,
             status,
@@ -449,13 +447,7 @@ pub struct PosixStagingGuard;
 
 impl StagingGuard for PosixStagingGuard {
     fn ensure_safe_dir(&self, dir: &Path) -> Result<(), UpdateError> {
-        std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
-        if self.is_reparse_point(dir)? {
-            return Err(UpdateError::ReparsePointRejected {
-                path: dir.to_path_buf(),
-            });
-        }
-        Ok(())
+        super::ensure_safe_dir_with(dir, &|p| self.is_reparse_point(p))
     }
 
     fn is_reparse_point(&self, path: &Path) -> Result<bool, UpdateError> {
@@ -480,7 +472,19 @@ impl StagingGuard for PosixStagingGuard {
         &self,
         path: &Path,
     ) -> Result<Box<dyn LockedStagedFile>, UpdateError> {
-        let file = File::open(path).map_err(|e| UpdateError::Io(e.to_string()))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        if !meta.file_type().is_file() {
+            return Err(UpdateError::ReparsePointRejected {
+                path: path.to_path_buf(),
+            });
+        }
         Ok(Box::new(PosixLockedFile {
             path: path.to_path_buf(),
             file,
@@ -488,7 +492,7 @@ impl StagingGuard for PosixStagingGuard {
     }
 
     fn remove_file_best_effort(&self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+        super::remove_file_best_effort_with(path, &|p| self.is_reparse_point(p));
     }
 
     fn spawn_verified_installer(&self, _locked: &dyn LockedStagedFile) -> Result<(), UpdateError> {

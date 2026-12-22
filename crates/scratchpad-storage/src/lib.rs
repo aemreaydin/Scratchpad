@@ -1,6 +1,7 @@
 pub mod error;
 pub mod format;
 pub mod fs_ops;
+pub mod paths;
 pub mod store;
 pub mod workspace_store;
 
@@ -12,6 +13,7 @@ pub use format::{
     MAX_DOC_BYTES, ParsedSnapshot, WalFrame, decode_wal_stream, encode_snapshot, encode_wal_frame,
     parse_snapshot,
 };
+pub use paths::default_storage_dir;
 pub use store::{CommitStats, DurableDocStore, RecoveryReport, StoreConfig};
 pub use workspace_store::{
     AppMetadata, AppSettings, CUSTOM_THEME_PREFIX, DEFAULT_CONTENT_MAX_WIDTH, DEFAULT_FONT_FAMILY,
@@ -20,6 +22,6 @@ pub use workspace_store::{
     MAX_FONT_WEIGHT, MAX_WINDOW_DIMENSION, MIN_CONTENT_MAX_WIDTH, MIN_FONT_SIZE, MIN_FONT_WEIGHT,
     MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, SETTINGS_SCHEMA_VERSION, SavedWindowPos, StorageBackend,
     THEME_ID_DARK, THEME_ID_HIGH_CONTRAST, THEME_ID_LIGHT, THEME_ID_PAPER, TabManifest, TabRecord,
-    ThemeId, WindowCorner, WorkspaceStorage, default_storage_dir, is_safe_tab_id,
-    is_valid_theme_id,
+    ThemeId, UpdateHandoffReceipt, WindowCorner, WorkspaceStorage, is_safe_tab_id,
+    is_valid_theme_id, sanitize_semver_string,
 };

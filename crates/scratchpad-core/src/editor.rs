@@ -995,34 +995,37 @@ impl SlotDocument {
     pub fn indent(&mut self) -> bool {
         self.marked_range = None;
         let (start, end) = self.selection.ordered();
+        let can_indent = (start.block..=end.block).any(|b| match self.blocks[b].kind {
+            BlockKind::BulletList { indent }
+            | BlockKind::NumberedList { indent }
+            | BlockKind::Checklist { indent, .. } => indent < MAX_LIST_INDENT,
+            _ => false,
+        });
         let any_list = (start.block..=end.block).any(|b| self.blocks[b].kind.is_list());
         if any_list {
+            if !can_indent {
+                return false;
+            }
             self.push_undo();
-            let mut changed = false;
             for block in &mut self.blocks[start.block..=end.block] {
                 match block.kind {
                     BlockKind::BulletList { indent } if indent < MAX_LIST_INDENT => {
                         block.kind = BlockKind::BulletList { indent: indent + 1 };
-                        changed = true;
                     }
                     BlockKind::NumberedList { indent } if indent < MAX_LIST_INDENT => {
                         block.kind = BlockKind::NumberedList { indent: indent + 1 };
-                        changed = true;
                     }
                     BlockKind::Checklist { indent, checked } if indent < MAX_LIST_INDENT => {
                         block.kind = BlockKind::Checklist {
                             indent: indent + 1,
                             checked,
                         };
-                        changed = true;
                     }
                     _ => {}
                 }
             }
-            if changed {
-                self.dirty = true;
-            }
-            return changed;
+            self.dirty = true;
+            return true;
         }
         self.insert_text_internal("  ", false).mutated
     }
@@ -1469,30 +1472,41 @@ impl SlotDocument {
                     from = e.max(from + 1);
                 }
             } else {
-                // Non-length-preserving Unicode casefold fallback (e.g. Turkish İ / ß)
+                // Non-length-preserving Unicode casefold fallback (e.g. Turkish İ -> i\u{307} / ß)
                 let orig_chars: Vec<(usize, char)> = block.text.char_indices().collect();
                 let q_chars: Vec<char> = q_lower.chars().collect();
                 let mut i = 0;
-                while i + q_chars.len() <= orig_chars.len() {
+                while i < orig_chars.len() {
+                    let mut orig_idx = i;
+                    let mut q_idx = 0;
                     let mut ok = true;
-                    for (k, &qc) in q_chars.iter().enumerate() {
-                        let mut lc = orig_chars[i + k].1.to_lowercase();
-                        if lc.next() != Some(qc) || lc.next().is_some() {
+                    while q_idx < q_chars.len() {
+                        if orig_idx >= orig_chars.len() {
                             ok = false;
                             break;
                         }
+                        for lc in orig_chars[orig_idx].1.to_lowercase() {
+                            if q_chars.get(q_idx) != Some(&lc) {
+                                ok = false;
+                                break;
+                            }
+                            q_idx += 1;
+                        }
+                        if !ok {
+                            break;
+                        }
+                        orig_idx += 1;
                     }
-                    if ok {
+                    if ok && q_idx == q_chars.len() {
                         let s = orig_chars[i].0;
-                        let end_idx = i + q_chars.len();
                         let e = orig_chars
-                            .get(end_idx)
+                            .get(orig_idx)
                             .map_or(block.text.len(), |&(b, _)| b);
                         matches.push(MatchSpan {
                             block: b_idx,
                             range: s..e,
                         });
-                        i = end_idx;
+                        i = orig_idx.max(i + 1);
                     } else {
                         i += 1;
                     }
@@ -1980,7 +1994,13 @@ impl SlotDocument {
 }
 
 pub fn is_safe_url(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return false;
+    }
+    trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:")
 }
 
 fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {

@@ -59,26 +59,7 @@ jobs:
       - name: Verify single gpui-kit dependency and no raw color literals
         if: runner.os == 'Linux'
         shell: pwsh
-        run: |
-          $appCargo = Get-Content -Raw crates/scratchpad-app/Cargo.toml
-          if ($appCargo -match '(?m)^(gpui|gpui_platform)\s*=') {
-            throw "crates/scratchpad-app/Cargo.toml must depend on gpui-kit alone, not gpui or gpui_platform directly."
-          }
-          $allowed = @('theme.rs', 'theme_catalog.rs', 'theme_color.rs')
-          $violations = @()
-          foreach ($file in Get-ChildItem crates/scratchpad-app/src -Filter *.rs) {
-            if ($allowed -contains $file.Name) { continue }
-            $lines = Get-Content $file.FullName
-            for ($i = 0; $i -lt $lines.Count; $i++) {
-              $line = $lines[$i]
-              if ($line -match '\b(rgb|rgba|hsla)\s*\(' -or $line -match '#[0-9a-fA-F]{3,8}\b') {
-                $violations += "$($file.Name):$($i + 1): $line"
-              }
-            }
-          }
-          if ($violations.Count -gt 0) {
-            throw "Raw color literals found outside theme token definitions:`n$($violations -join "`n")"
-          }
+        run: .\scripts\release-ops.ps1 -Action ui-guard
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -98,8 +79,7 @@ jobs:
             .\scripts\check-schema-changelog.ps1
           }
 
-      - name: Verify network isolation and Info.plist metadata guard
-        if: runner.os == 'Windows'
+      - name: Verify network isolation guard
         shell: pwsh
         run: .\scripts\check-network-isolation.ps1
 
