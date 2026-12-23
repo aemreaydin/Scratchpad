@@ -1294,4 +1294,31 @@ fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
             .all(|s| s.link.is_none())
     );
     assert!(!scratchpad_core::editor::is_safe_url("https://a.com/\0"));
+
+    // Leading backslash + italic `*  *` must round-trip without shifting escapes.
+    let mut esc = SlotDocument::new();
+    esc.paste_plain_text(r"\*escaped\*");
+    esc.move_up(false);
+    esc.move_word_right(false);
+    esc.insert_text("**bold**");
+    assert!(esc.undo());
+    assert!(esc.undo());
+    esc.toggle_mark(InlineMarks::ITALIC);
+    esc.indent();
+    let md1 = esc.to_markdown();
+    let md2 = to_markdown(&from_markdown(&md1));
+    assert_eq!(md1, md2);
+
+    // Leading `\~~~...` must not be stripped as an escaped tilde code fence.
+    let mut fence = SlotDocument::new();
+    fence.paste_plain_text("~~cut~~");
+    fence.move_line_start(false);
+    fence.insert_text("a");
+    assert!(fence.undo());
+    fence.move_word_right(false);
+    fence.toggle_mark(InlineMarks::STRIKETHROUGH);
+    fence.insert_text("https://rust-lang.org ");
+    let fmd1 = fence.to_markdown();
+    let fmd2 = to_markdown(&from_markdown(&fmd1));
+    assert_eq!(fmd1, fmd2);
 }

@@ -149,12 +149,15 @@ fn serialize_paragraph_text(text: &str, spans: &[InlineSpan], out: &mut String) 
     }
     let mut rendered = String::with_capacity(text.len() + 8);
     serialize_inline(text, spans, &mut rendered);
-    // Escape leading block-trigger syntax only when the serialized line itself would parse as a block.
-    // Also double-escape literal `\* ` so `parse_line` never mistakes it for an escaped `* ` italic run.
-    if looks_like_block_prefix(&rendered) || rendered.starts_with("\\* ") {
+    // Shift any line matching `\*(block_prefix)` up by one backslash so `parse_line` inverts it bijectively.
+    if needs_leading_block_escape(&rendered) {
         out.push('\\');
     }
     out.push_str(&rendered);
+}
+
+fn needs_leading_block_escape(text: &str) -> bool {
+    looks_like_block_prefix(text.trim_start_matches('\\'))
 }
 
 fn looks_like_block_prefix(text: &str) -> bool {
@@ -470,9 +473,9 @@ fn parse_line(line: &str) -> Block {
         return build_block(BlockKind::NumberedList { indent }, rest);
     }
 
-    // Paragraph: strip a single escape before a block prefix or double-escaped literal `\* `.
+    // Paragraph: strip a single escape before any `\*(block_prefix)` run (inverse of `needs_leading_block_escape`).
     let body = if let Some(after_bs) = line.strip_prefix('\\')
-        && (looks_like_block_prefix(after_bs) || after_bs.starts_with("\\* "))
+        && needs_leading_block_escape(after_bs)
     {
         after_bs
     } else {
