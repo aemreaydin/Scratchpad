@@ -8,10 +8,12 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$Path,
     [string]$TimestampUrl = "http://timestamp.digicert.com",
+    [string]$ExpectedThumbprint = "",
     [switch]$RequireSigning
 )
 
 $ErrorActionPreference = "Stop"
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 
 if (-not (Test-Path -LiteralPath $Path)) {
     throw "Artifact not found for signing: $Path"
@@ -29,18 +31,7 @@ if ([string]::IsNullOrWhiteSpace($certB64) -or [string]::IsNullOrWhiteSpace($cer
     exit 0
 }
 
-$kitCandidates = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-    Sort-Object {
-        $seg = $_.Directory.Parent.Name
-        $v = [version]"0.0.0.0"
-        if ([version]::TryParse($seg, [ref]$v)) { $v } else { [version]"0.0.0.0" }
-    }
-$signtoolPath = if ($kitCandidates) {
-    $kitCandidates[-1].FullName
-} else {
-    $st = Get-Command signtool.exe -ErrorAction SilentlyContinue
-    if ($st) { $st.Source } else { $null }
-}
+$signtoolPath = Find-WindowsSdkTool "signtool.exe"
 if (-not $signtoolPath) {
     throw "signtool.exe not found; cannot sign $Path"
 }
@@ -49,6 +40,19 @@ $tempPfx = Join-Path ([System.IO.Path]::GetTempPath()) ("scratchpad-sign-" + [Gu
 try {
     $bytes = [Convert]::FromBase64String($certB64)
     [System.IO.File]::WriteAllBytes($tempPfx, $bytes)
+
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedThumbprint)) {
+        $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($tempPfx, $certPassword)
+        try {
+            $actualTp = $cert.Thumbprint.Trim().ToLowerInvariant()
+            $expectedTp = $ExpectedThumbprint.Trim().ToLowerInvariant()
+            if ($actualTp -ne $expectedTp) {
+                throw "PFX certificate thumbprint '$actualTp' does not match expected WINDOWS_CERT_THUMBPRINT '$expectedTp'"
+            }
+        } finally {
+            $cert.Dispose()
+        }
+    }
 
     & $signtoolPath sign /fd sha256 /tr $TimestampUrl /td sha256 /f $tempPfx /p $certPassword $Path
     if ($LASTEXITCODE -ne 0) {

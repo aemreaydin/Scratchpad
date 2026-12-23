@@ -5,7 +5,7 @@
 name = "scratchpad"
 productName = "Scratchpad"
 identifier = "com.scratchpad.app"
-version = "0.4.1"
+version = "0.5.0"
 description = "Scratchpad - Instant Markdown Scratchpad"
 publisher = "Scratchpad"
 copyright = "MIT OR Apache-2.0"

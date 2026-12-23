@@ -13,7 +13,7 @@ pub use manifest::{
     DEFAULT_RELEASES_PAGE_URL, KeyStatus, MANIFEST_ALGORITHM, MANIFEST_SCHEMA_VERSION,
     ManifestAsset, ManifestPolicy, ManifestSignature, ManifestVerifyError, ReleaseManifest,
     TRUSTED_MANIFEST_KEYS, TrustedManifestKey, UpdateChannel, VerifiedUpdateOffer,
-    is_allowed_update_url, verify_signed_manifest,
+    is_allowed_update_url, is_safe_asset_filename, verify_signed_manifest,
 };
 pub use semver::SemVer;
 
@@ -129,6 +129,61 @@ pub fn default_staging_dir() -> PathBuf {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::env::temp_dir().join("scratchpad-updates")
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn sanitize_etag(tag: &str) -> Option<&str> {
+    (!tag.is_empty() && tag.len() <= 256 && tag.bytes().all(|b| (0x20..=0x7E).contains(&b)))
+        .then_some(tag)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn is_rate_limit_response(
+    status: u16,
+    retry_after_secs: Option<u64>,
+    rate_limit_remaining: Option<&str>,
+) -> bool {
+    status == 429
+        || (status == 403
+            && (retry_after_secs.is_some()
+                || rate_limit_remaining.is_some_and(|v| v.trim() == "0")))
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn ensure_safe_dir_with(
+    dir: &Path,
+    is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
+) -> Result<(), UpdateError> {
+    for ancestor in dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if is_reparse(ancestor)? {
+            return Err(UpdateError::ReparsePointRejected {
+                path: ancestor.to_path_buf(),
+            });
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    if is_reparse(dir)? {
+        return Err(UpdateError::ReparsePointRejected {
+            path: dir.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn remove_file_best_effort_with(
+    path: &Path,
+    is_reparse: &dyn Fn(&Path) -> Result<bool, UpdateError>,
+) {
+    if matches!(is_reparse(path), Ok(false))
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_file()
+    {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -352,6 +407,10 @@ pub enum UpdateState {
     Installing {
         version: String,
     },
+    JustUpdated {
+        from_version: Option<String>,
+        version: String,
+    },
     Error {
         kind: UpdateErrorKind,
         message: String,
@@ -390,6 +449,11 @@ pub enum UpdateEvent {
     BeginInstall {
         version: String,
     },
+    PostUpdateConfirmed {
+        from_version: Option<String>,
+        version: String,
+    },
+    AcknowledgeUpdated,
     Cancel,
     Fail {
         kind: UpdateErrorKind,
@@ -404,6 +468,17 @@ pub enum UpdateEvent {
 pub fn transition_state(current: &UpdateState, event: UpdateEvent) -> UpdateState {
     match (current, event) {
         (_, UpdateEvent::Reset) => UpdateState::Idle,
+        (UpdateState::JustUpdated { .. }, UpdateEvent::AcknowledgeUpdated) => UpdateState::Idle,
+        (
+            UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Error { .. },
+            UpdateEvent::PostUpdateConfirmed {
+                from_version,
+                version,
+            },
+        ) => UpdateState::JustUpdated {
+            from_version,
+            version,
+        },
         (_, UpdateEvent::Cancel) => match current {
             UpdateState::Checking | UpdateState::Downloading { .. } => UpdateState::Idle,
             other => other.clone(),
@@ -411,6 +486,7 @@ pub fn transition_state(current: &UpdateState, event: UpdateEvent) -> UpdateStat
         (
             UpdateState::Idle
             | UpdateState::UpToDate { .. }
+            | UpdateState::JustUpdated { .. }
             | UpdateState::Error { .. }
             | UpdateState::UpdateAvailable { .. },
             UpdateEvent::StartCheck,
@@ -487,6 +563,147 @@ pub fn transition_state(current: &UpdateState, event: UpdateEvent) -> UpdateStat
         // Ignore invalid transitions cleanly without corrupting state.
         (state, _) => state.clone(),
     }
+}
+
+/// Minimal local handoff descriptor passed to `reconcile_post_update`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostUpdateHandoff {
+    pub from_version: String,
+    pub target_version: String,
+    pub staged_filename: Option<String>,
+}
+
+/// Pure, wall-clock-independent outcome of reconciling the running version on startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    FirstRun,
+    NoChange,
+    Updated {
+        from_version: String,
+        to_version: String,
+        clear_skipped: bool,
+    },
+    InstallFailed {
+        from_version: String,
+        target_version: String,
+    },
+    Downgraded {
+        from_version: String,
+        current_version: String,
+    },
+}
+
+/// Determines whether a restart genuinely advanced the running version.
+/// Never relies on wall-clock timestamps and never claims success on repair, failure, or downgrade.
+pub fn reconcile_post_update(
+    current_version: &SemVer,
+    last_run_version: Option<&str>,
+    handoff: Option<&PostUpdateHandoff>,
+) -> ReconcileOutcome {
+    if let Some(h) = handoff
+        && let (Ok(from), Ok(target)) = (
+            SemVer::parse(&h.from_version),
+            SemVer::parse(&h.target_version),
+        )
+    {
+        if *current_version > from {
+            return ReconcileOutcome::Updated {
+                from_version: from.to_string(),
+                to_version: current_version.to_string(),
+                clear_skipped: true,
+            };
+        }
+        if *current_version < from {
+            return ReconcileOutcome::Downgraded {
+                from_version: from.to_string(),
+                current_version: current_version.to_string(),
+            };
+        }
+        return ReconcileOutcome::InstallFailed {
+            from_version: from.to_string(),
+            target_version: target.to_string(),
+        };
+    }
+
+    match last_run_version.and_then(|v| SemVer::parse(v).ok()) {
+        None => ReconcileOutcome::FirstRun,
+        Some(prev) if *current_version > prev => ReconcileOutcome::Updated {
+            from_version: prev.to_string(),
+            to_version: current_version.to_string(),
+            clear_skipped: true,
+        },
+        Some(prev) if *current_version < prev => ReconcileOutcome::Downgraded {
+            from_version: prev.to_string(),
+            current_version: current_version.to_string(),
+        },
+        Some(_) => ReconcileOutcome::NoChange,
+    }
+}
+
+/// Allowlist for direct child files deleted during staging cleanup (never recurses).
+pub fn is_safe_staging_cleanup_name(name: &str) -> bool {
+    let base = name.strip_suffix(".partial").unwrap_or(name);
+    if !is_safe_asset_filename(base) {
+        return false;
+    }
+    let lower = base.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".zip") || lower.ends_with(".dmg")
+}
+
+/// Deletes stale verified/partial installer artifacts strictly inside `staging_dir`.
+/// Never calls `remove_dir_all`, skips symlinks/reparse points and directories, and ignores locked files.
+pub fn cleanup_staging_dir(
+    guard: &dyn StagingGuard,
+    staging_dir: &Path,
+    protected_dirs: &[&Path],
+) -> usize {
+    if staging_dir.as_os_str().is_empty() || staging_dir.parent().is_none() {
+        return 0;
+    }
+    if protected_dirs.iter().any(|p| {
+        !p.as_os_str().is_empty() && (staging_dir.starts_with(p) || p.starts_with(staging_dir))
+    }) {
+        return 0;
+    }
+    // Check staging_dir and every existing ancestor against symlinks/reparse points.
+    for ancestor in staging_dir.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match guard.is_reparse_point(ancestor) {
+            Ok(true) | Err(_) => return 0,
+            Ok(false) => {}
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(staging_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() || file_type.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_safe_staging_cleanup_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if path.parent() != Some(staging_dir) {
+            continue;
+        }
+        if matches!(guard.is_reparse_point(&path), Ok(false)) {
+            guard.remove_file_best_effort(&path);
+            if !path.exists() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[derive(Debug, Clone)]
@@ -593,7 +810,7 @@ impl UpdateEngine {
             HttpFetchResult::Ok { body, etag } => (body, etag),
         };
 
-        let sig_url = format!("{}.sig", self.config.manifest_url);
+        let sig_url = format!("{manifest_url}.sig");
         let sig_resp = self.transport.get_bytes(
             &sig_url,
             None,
@@ -806,8 +1023,17 @@ impl UpdateEngine {
         )?;
         Ok((locked, sign_outcome == CodeSignOutcome::Verified))
     }
+
+    pub fn cleanup_staging(&self, protected_dirs: &[&Path]) -> usize {
+        cleanup_staging_dir(
+            self.staging.as_ref(),
+            &self.config.staging_dir,
+            protected_dirs,
+        )
+    }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub fn default_engine(current_version: SemVer, install_mode: InstallMode) -> UpdateEngine {
     let config = UpdateConfig::production(current_version, install_mode);
     #[cfg(windows)]

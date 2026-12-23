@@ -483,22 +483,59 @@ fn filename_matches_kind(name: &str, kind: AssetKind) -> bool {
     }
 }
 
-fn is_safe_asset_filename(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.contains("..")
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains('\0')
-        && name
+pub fn is_safe_asset_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || !name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 fn sanitize_release_notes(raw: &str) -> String {
     let mut out = String::new();
     for ch in raw.chars().take(8192) {
-        if ch == '\n' || ch == '\t' || !ch.is_control() {
+        let disallowed = ch.is_control()
+            || matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            );
+        if ch == '\n' || ch == '\t' || !disallowed {
             out.push(ch);
         }
     }

@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 
 $targets = @(
     @{
@@ -85,17 +86,9 @@ if ($changed.Count -eq 0) {
     exit 0
 }
 
-$changelogPath = Join-Path $RepoRoot "CHANGELOG.md"
-$changelog = Get-Content -Raw -Path $changelogPath
 # Only inspect the top changelog section so historical migration notes don't mask a new bump.
-$sectionMatches = [regex]::Matches($changelog, '(?m)^## \[[^\]]+\]')
-$topSection = if ($sectionMatches.Count -ge 2) {
-    $changelog.Substring($sectionMatches[0].Index, $sectionMatches[1].Index - $sectionMatches[0].Index)
-} elseif ($sectionMatches.Count -eq 1) {
-    $changelog.Substring($sectionMatches[0].Index)
-} else {
-    ""
-}
+$sections = Get-ChangelogSections $RepoRoot
+$topSection = if ($sections.Count -gt 0) { $sections[0].Raw } else { "" }
 $missingNotes = [System.Collections.Generic.List[string]]::new()
 
 foreach ($c in $changed) {

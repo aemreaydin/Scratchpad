@@ -2,128 +2,11 @@ use async_channel::{Receiver, Sender};
 use scratchpad_storage::AppSettings;
 use std::path::PathBuf;
 
-pub const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/aemreaydin/Scratchpad/releases";
-
-#[cfg(any(windows, target_os = "macos"))]
 pub use scratchpad_platform::update::{
-    InstallMode, UpdateErrorKind, UpdateEvent, UpdateState, VerifiedUpdateOffer, now_unix_secs,
-    transition_state,
+    DEFAULT_RELEASES_PAGE_URL, InstallMode, PostUpdateHandoff, ReconcileOutcome, SemVer,
+    UpdateErrorKind, UpdateEvent, UpdateState, VerifiedUpdateOffer, cleanup_staging_dir,
+    default_staging_dir, now_unix_secs, reconcile_post_update, transition_state,
 };
-
-#[cfg(not(any(windows, target_os = "macos")))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum InstallMode {
-    WindowsPortable,
-    MacOsBundle,
-    DevBuild,
-    Unsupported,
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-impl InstallMode {
-    pub fn supports_in_app_install(self) -> bool {
-        false
-    }
-
-    pub fn label(self) -> &'static str {
-        "Unsupported build"
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateErrorKind {
-    InstallModeMismatch,
-    Verification,
-    HashMismatch,
-    CodeSignature,
-    ReparsePoint,
-    RateLimited,
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedUpdateOffer {
-    pub version: String,
-    pub release_url: String,
-    pub release_notes: String,
-    pub size_bytes: u64,
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateState {
-    Idle,
-    Checking,
-    UpToDate {
-        checked_at_unix: i64,
-        manifest_seq: Option<u64>,
-    },
-    UpdateAvailable {
-        offer: Box<VerifiedUpdateOffer>,
-    },
-    Downloading {
-        version: String,
-        bytes_received: u64,
-        total_bytes: u64,
-    },
-    Verifying {
-        version: String,
-    },
-    ReadyToInstall {
-        version: String,
-        staged_path: PathBuf,
-        authenticode_verified: bool,
-        release_url: String,
-    },
-    Installing {
-        version: String,
-    },
-    Error {
-        kind: UpdateErrorKind,
-        message: String,
-        retryable: bool,
-        fallback_url: String,
-    },
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateEvent {
-    Reset,
-    Fail {
-        kind: UpdateErrorKind,
-        message: String,
-        retryable: bool,
-        fallback_url: String,
-    },
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn transition_state(_current: &UpdateState, event: UpdateEvent) -> UpdateState {
-    match event {
-        UpdateEvent::Reset => UpdateState::Idle,
-        UpdateEvent::Fail {
-            kind,
-            message,
-            retryable,
-            fallback_url,
-        } => UpdateState::Error {
-            kind,
-            message,
-            retryable,
-            fallback_url,
-        },
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn now_unix_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
 
 #[derive(Debug, Clone)]
 pub struct UpdateCheckMetadata {
@@ -136,6 +19,10 @@ pub struct UpdateCheckMetadata {
 pub enum UpdateUiMessage {
     Event(UpdateEvent),
     PersistCheckMeta(UpdateCheckMetadata),
+    PrepareAndInstall {
+        staged_path: PathBuf,
+        offer: Box<VerifiedUpdateOffer>,
+    },
     RequestQuit,
 }
 
@@ -201,10 +88,17 @@ mod platform_impl {
                 return false;
             }
             const DAY_SECS: i64 = 24 * 60 * 60;
+            const SKEW_TOLERANCE_SECS: i64 = 3600;
             match settings.last_update_check_unix {
                 None => true,
+                // If the clock jumped backward by more than an hour, don't suppress checks indefinitely.
+                Some(last) if last > now_unix.saturating_add(SKEW_TOLERANCE_SECS) => true,
                 Some(last) => now_unix.saturating_sub(last) >= DAY_SECS,
             }
+        }
+
+        pub fn cleanup_staging(&self, protected_dirs: &[&std::path::Path]) -> usize {
+            self.engine.cleanup_staging(protected_dirs)
         }
 
         fn begin_op(&self) -> (u64, Arc<AtomicBool>) {
@@ -458,6 +352,9 @@ mod platform_impl {
             } else {
                 url
             };
+            if !scratchpad_platform::update::is_allowed_update_url(candidate, false) {
+                return open_url_safe(DEFAULT_RELEASES_PAGE_URL);
+            }
             open_url_safe(candidate)
         }
     }
@@ -474,12 +371,14 @@ mod platform_impl {
             UpdateError::Timeout => {
                 format!("Update {phase} timed out. Check your connection and retry.")
             }
-            UpdateError::Manifest(m) => format!("Update manifest rejected: {m}"),
+            UpdateError::Manifest(_) => {
+                "Update manifest failed verification and was rejected.".to_owned()
+            }
             UpdateError::HashMismatch => {
                 "Downloaded installer failed SHA-256 verification and was discarded.".to_owned()
             }
-            UpdateError::CodeSignature(detail) => {
-                format!("Installer signature verification failed: {detail}")
+            UpdateError::CodeSignature(_) => {
+                "Installer signature verification failed and the file was discarded.".to_owned()
             }
             UpdateError::ReparsePointRejected { .. } => {
                 "Update staging folder is a symlink or reparse point and was rejected.".to_owned()
@@ -492,7 +391,17 @@ mod platform_impl {
                     "Couldn't reach GitHub during update {phase}. Check your connection or download manually."
                 )
             }
-            other => other.to_string(),
+            UpdateError::Io(_) => {
+                format!("Local file error during update {phase}. Retry or download manually.")
+            }
+            UpdateError::SizeMismatch { .. } | UpdateError::Oversized => {
+                "Downloaded installer size did not match the signed manifest.".to_owned()
+            }
+            UpdateError::InstallModeMismatch(_) => {
+                "In-app install is not supported for this build. Download from GitHub Releases."
+                    .to_owned()
+            }
+            UpdateError::Cancelled => "Update cancelled.".to_owned(),
         }
     }
 }

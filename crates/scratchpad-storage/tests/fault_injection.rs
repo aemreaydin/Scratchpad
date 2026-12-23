@@ -21,7 +21,10 @@ use scratchpad_storage::format::{
     ParsedSnapshot, decode_wal_stream, encode_snapshot, encode_wal_frame, parse_snapshot,
 };
 use scratchpad_storage::fs_ops::{FsOps, LockGuard, WalHandle};
-use scratchpad_storage::{DurableDocStore, StorageBackend, StoreConfig, WorkspaceStorage};
+use scratchpad_storage::{
+    AppMetadata, DurableDocStore, StorageBackend, StoreConfig, UpdateHandoffReceipt,
+    WorkspaceStorage, sanitize_semver_string,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -763,4 +766,129 @@ fn commit_tab_ignores_closed_tab_and_prevents_zombie_resurrection() {
     let _ = ws.commit_tab(&t2.id, "zombie text").unwrap();
     assert!(!dir.join(format!("{}.wal", t2.id)).exists());
     assert_eq!(ws.load_tabs().len(), 1);
+}
+
+#[test]
+fn update_handoff_receipt_sanitizes_and_persists() {
+    assert_eq!(sanitize_semver_string("v0.4.1"), Some("0.4.1".into()));
+    assert_eq!(
+        sanitize_semver_string("0.4.1-rc.2"),
+        Some("0.4.1-rc.2".into())
+    );
+    assert_eq!(sanitize_semver_string("0.4.1+sha"), None);
+    assert_eq!(sanitize_semver_string("0.4.1\u{202E}"), None);
+    assert_eq!(sanitize_semver_string("0.4.1\n"), None);
+    assert_eq!(sanitize_semver_string("01.2.3"), None);
+
+    let bad = UpdateHandoffReceipt {
+        from_version: "bad".into(),
+        target_version: "0.5.0".into(),
+        ..Default::default()
+    };
+    assert!(bad.sanitized().is_none());
+
+    let sanitized = UpdateHandoffReceipt {
+        from_version: "0.4.1".into(),
+        target_version: "0.5.0".into(),
+        staged_filename: Some("CON.exe".into()),
+        popup_visible: true,
+        settings_open: true,
+        settings_section: Some("updates".into()),
+        active_tab_id: Some("tab-1".into()),
+        cursor_offset: Some(12),
+        selection_anchor: Some(4),
+        scroll_y: Some(f32::NAN),
+    }
+    .sanitized()
+    .expect("valid versions keep receipt");
+    assert_eq!(sanitized.staged_filename, None);
+    assert_eq!(sanitized.scroll_y, None);
+
+    let tmp = tempfile::tempdir().unwrap();
+    {
+        let mut ws = WorkspaceStorage::open(tmp.path()).unwrap();
+        let mut meta = AppMetadata {
+            last_run_version: Some("0.4.1".into()),
+            pending_update_handoff: Some(sanitized.clone()),
+            ..Default::default()
+        };
+        meta.settings.skipped_update_version = Some("0.4.9\u{202E}".into());
+        meta.settings.last_seen_manifest_seq = Some(42);
+        ws.save_metadata(&meta).unwrap();
+    }
+    let reopened = WorkspaceStorage::open(tmp.path()).unwrap();
+    let loaded = reopened.load_metadata();
+    assert_eq!(loaded.last_run_version.as_deref(), Some("0.4.1"));
+    assert_eq!(loaded.settings.skipped_update_version, None);
+    assert_eq!(loaded.settings.last_seen_manifest_seq, Some(42));
+    assert_eq!(loaded.pending_update_handoff, Some(sanitized));
+}
+
+#[test]
+fn corrupt_meta_json_quarantines_and_recovers_from_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    {
+        let mut ws = WorkspaceStorage::open(dir).unwrap();
+        let mut m1 = ws.load_metadata();
+        m1.last_run_version = Some("0.4.1".into());
+        m1.settings.last_seen_manifest_seq = Some(77);
+        ws.save_metadata(&m1).unwrap();
+        let mut m2 = m1.clone();
+        m2.settings.last_seen_manifest_seq = Some(78);
+        ws.save_metadata(&m2).unwrap();
+    }
+    // Overwrite meta.md with a validly framed snapshot containing broken JSON.
+    let corrupt_snap = encode_snapshot(999, 1_700_000_000, "{truncated");
+    std::fs::write(dir.join("meta.md"), &corrupt_snap).unwrap();
+    let _ = std::fs::remove_file(dir.join("meta.wal"));
+
+    let ws = WorkspaceStorage::open(dir).unwrap();
+    let recovered = ws.load_metadata();
+    assert_eq!(recovered.last_run_version.as_deref(), Some("0.4.1"));
+    assert_eq!(recovered.settings.last_seen_manifest_seq, Some(77));
+    let quarantined = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("meta.md.corrupt.")
+        });
+    assert!(quarantined, "corrupt meta.md should be quarantined");
+}
+
+#[test]
+fn flush_all_urgent_returns_err_when_metadata_replace_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let state = Arc::new(Mutex::new(SpyState::default()));
+    let inner: Arc<dyn FsOps> = {
+        #[cfg(windows)]
+        {
+            Arc::new(scratchpad_storage::win_fs::Win32Fs)
+        }
+        #[cfg(not(windows))]
+        {
+            Arc::new(scratchpad_storage::fs_ops::posix_fs::PosixFs)
+        }
+    };
+    let spy = Arc::new(SpyFs {
+        inner,
+        state: state.clone(),
+    });
+    let mut ws = WorkspaceStorage::open_with_fs(spy, dir.to_path_buf()).unwrap();
+    let tab_id = ws.active_tab_id().to_owned();
+    ws.commit_tab(&tab_id, "saved tab").unwrap();
+
+    // Fail WAL append on metadata flush after tab is already up-to-date.
+    state.lock().unwrap().fail_wal_write_code = Some(TEST_IO_DEVICE_ERR);
+    let mut meta = ws.load_metadata();
+    meta.last_run_version = Some("0.9.0".into());
+    let active_id = ws.active_tab_id().to_owned();
+    let res = ws.flush_all_urgent(&[(tab_id, "saved tab".into())], &active_id, Some(&meta));
+    assert!(
+        res.is_err(),
+        "flush_all_urgent must not swallow metadata flush failure"
+    );
 }

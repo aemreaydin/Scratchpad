@@ -105,6 +105,9 @@ $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Sc
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Scratchpad.lnk"
 $resolvedInstaller = (Resolve-Path -LiteralPath $InstallerPath).Path
 $backupDir = $null
+$staleInstaller = $null
+$walSeedPath = $null
+$walSeedBytes = $null
 $preRunValue = (Get-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "Scratchpad" -ErrorAction SilentlyContinue).Scratchpad
 
 try {
@@ -143,7 +146,7 @@ try {
     $subsystem = Get-PeSubsystem $exePath
     Assert ($subsystem -eq 2) "Installed exe PE subsystem is WINDOWS_GUI (2), got $subsystem"
 
-    # 3. Seed workspace data + WAL sentinel in %LOCALAPPDATA%\Scratchpad and enable HKCU\...\Run\Scratchpad
+    # 3. Seed workspace data + WAL sentinel + meta.md (with pre-update state) + stale staged installer
     New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
     $seedPath = Join-Path $DataDir "lifecycle-sentinel.md"
     $seedContent = "Scratchpad upgrade sentinel — preserve every byte 🚀`nversion=$ExpectedVersion`n"
@@ -151,6 +154,35 @@ try {
     $walSeedPath = Join-Path $DataDir "lifecycle-sentinel.wal"
     $walSeedBytes = [System.Text.Encoding]::UTF8.GetBytes("SPWL_LIFECYCLE_SENTINEL_V1")
     [System.IO.File]::WriteAllBytes($walSeedPath, $walSeedBytes)
+
+    $seededFromVer = if (-not [string]::IsNullOrWhiteSpace($OldVersion)) { $OldVersion } else { "0.0.1" }
+    $seedMetaJson = @{
+        active_tab_id = "tab-1"
+        pinned = $true
+        window_width = 640.0
+        window_height = 480.0
+        last_run_version = $seededFromVer
+        pending_update_handoff = @{
+            from_version = $seededFromVer
+            target_version = $ExpectedVersion
+            popup_visible = $false
+            settings_open = $false
+        }
+        settings = @{
+            version = 2
+            font_size = 16.0
+            auto_check_updates = $false
+            skipped_update_version = $ExpectedVersion
+            last_seen_manifest_seq = 17
+            last_seen_manifest_timestamp = 1760000000
+        }
+    } | ConvertTo-Json -Compress -Depth 4
+    [System.IO.File]::WriteAllText((Join-Path $DataDir "meta.md"), $seedMetaJson, [System.Text.UTF8Encoding]::new($false))
+
+    $stagingDir = Join-Path $env:LOCALAPPDATA "Scratchpad-Updates"
+    New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
+    $staleInstaller = Join-Path $stagingDir "Scratchpad-0.0.1-windows-x86_64-setup.exe"
+    [System.IO.File]::WriteAllBytes($staleInstaller, [byte[]](0x4D, 0x5A, 0x90, 0x00))
 
     $expectedRunCmd = "`"$exePath`" --start-hidden"
     New-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Force | Out-Null
@@ -183,6 +215,32 @@ try {
         $walAfter = [System.IO.File]::ReadAllBytes($walSeedPath)
         Assert (([System.Linq.Enumerable]::SequenceEqual($walSeedBytes, $walAfter))) "Seeded WAL sentinel preserved byte-for-byte across upgrade"
     }
+
+    # Verify post-update metadata reconciliation & staging cleanup after brief background settle.
+    Start-Sleep -Milliseconds 600
+    $metaPath = Join-Path $DataDir "meta.md"
+    Assert (Test-Path -LiteralPath $metaPath) "Post-upgrade meta.md exists at $metaPath"
+    $metaRaw = [System.IO.File]::ReadAllText($metaPath, [System.Text.UTF8Encoding]::new($false))
+    $jsonStart = $metaRaw.IndexOf('{')
+    $jsonLine = if ($metaRaw.StartsWith("---`n")) {
+        $close = $metaRaw.IndexOf("`n---`n")
+        if ($close -ge 0) { $metaRaw.Substring($close + 5) } else { $metaRaw }
+    } elseif ($jsonStart -ge 0) {
+        $metaRaw.Substring($jsonStart)
+    } else {
+        ""
+    }
+    Assert (-not [string]::IsNullOrWhiteSpace($jsonLine)) "Post-upgrade meta.md contains parseable JSON payload"
+    $metaObj = $jsonLine | ConvertFrom-Json
+    Assert ($metaObj.pinned -eq $true) "Pinned state preserved across upgrade"
+    Assert ([double]$metaObj.window_width -eq 640.0 -and [double]$metaObj.window_height -eq 480.0) "Window dimensions preserved across upgrade"
+    Assert ([double]$metaObj.settings.font_size -eq 16.0) "Font size setting preserved across upgrade"
+    Assert ($metaObj.settings.last_seen_manifest_seq -eq 17) "Anti-rollback manifest seq preserved across upgrade"
+    Assert ($metaObj.last_run_version -eq $ExpectedVersion) "Post-upgrade last_run_version updated to '$ExpectedVersion'"
+    Assert ($null -eq $metaObj.pending_update_handoff) "Post-upgrade pending_update_handoff consumed and cleared"
+    Assert ($null -eq $metaObj.settings.skipped_update_version) "Obsolete skipped_update_version cleared after upgrade"
+    Assert ($metaObj.pending_update_notice_version -eq $ExpectedVersion) "One-shot pending_update_notice_version armed for '$ExpectedVersion'"
+    Assert (-not (Test-Path -LiteralPath $staleInstaller)) "Stale staged installer cleaned up after upgrade"
 
     # 6. Confirm PE FileVersion, --version, and quoted Run entry match
     $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
@@ -254,6 +312,9 @@ finally {
     $sentinel = Join-Path $DataDir "lifecycle-sentinel.md"
     if (Test-Path -LiteralPath $sentinel) {
         Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $staleInstaller -and (Test-Path -LiteralPath $staleInstaller)) {
+        Remove-Item -LiteralPath $staleInstaller -Force -ErrorAction SilentlyContinue
     }
     if ($null -ne $walSeedBytes -and (Test-Path -LiteralPath $walSeedPath)) {
         Remove-Item -LiteralPath $walSeedPath -Force -ErrorAction SilentlyContinue

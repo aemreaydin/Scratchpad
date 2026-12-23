@@ -6,12 +6,10 @@ Never pushes unless -Push is explicitly passed.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+(-(?:alpha|beta|rc)\.\d+)?$')]
+    [ValidatePattern('^\d+\.\d+\.\d+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$')]
     [string]$Version,
     [string]$RepoRoot = "",
     [switch]$Commit,
-    [switch]$Tag,
-    [switch]$Push,
     [switch]$SkipCliff
 )
 
@@ -19,6 +17,7 @@ $ErrorActionPreference = "Stop"
 if ([string]::IsNullOrWhiteSpace($RepoRoot)) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 }
+Import-Module (Join-Path $PSScriptRoot "lib/release-common.psm1") -Force
 
 $status = & git -C $RepoRoot status --porcelain
 if ($status) {
@@ -65,6 +64,22 @@ if ($packagerUpdated -eq $packagerRaw) {
 }
 [System.IO.File]::WriteAllText($packagerPath, $packagerUpdated, [System.Text.UTF8Encoding]::new($false))
 
+$plistPath = Join-Path $RepoRoot "packaging/macos/Info.plist"
+if (Test-Path -LiteralPath $plistPath) {
+    $plistRaw = Get-Content -Raw -Path $plistPath
+    $plistUpdated = [regex]::Replace(
+        $plistRaw,
+        '(<key>CFBundleShortVersionString</key>\s*<string>)[^<]+(</string>)',
+        "`${1}$Version`${2}"
+    )
+    $plistUpdated = [regex]::Replace(
+        $plistUpdated,
+        '(<key>CFBundleVersion</key>\s*<string>)[^<]+(</string>)',
+        "`${1}$Version`${2}"
+    )
+    [System.IO.File]::WriteAllText($plistPath, $plistUpdated, [System.Text.UTF8Encoding]::new($false))
+}
+
 # 2. Refresh Cargo.lock deterministically
 & cargo check --manifest-path $cargoPath --workspace
 if ($LASTEXITCODE -ne 0) {
@@ -96,37 +111,17 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($Commit) {
-    & git -C $RepoRoot add Cargo.toml Cargo.lock Packager.toml CHANGELOG.md
+    & git -C $RepoRoot add Cargo.toml Cargo.lock Packager.toml packaging/macos/Info.plist CHANGELOG.md
     & git -C $RepoRoot commit -m "chore(release): prepare $tagName"
     if ($LASTEXITCODE -ne 0) {
         throw "git commit failed"
     }
 }
 
-if ($Tag) {
-    if (-not $Commit) {
-        throw "-Tag requires -Commit so the tag points at the release commit."
-    }
-    & git -C $RepoRoot tag -a $tagName -m "Scratchpad $tagName"
-    if ($LASTEXITCODE -ne 0) {
-        throw "git tag failed"
-    }
+Write-Host "`nPrepared $tagName locally (no tag needed for develop -> master auto-release). Next commands:" -ForegroundColor Cyan
+if (-not $Commit) {
+    Write-Host "  git add Cargo.toml Cargo.lock Packager.toml packaging/macos/Info.plist CHANGELOG.md"
+    Write-Host "  git commit -m `"chore(release): prepare $tagName`""
 }
-
-if ($Push) {
-    if (-not $Tag) {
-        throw "-Push requires -Tag."
-    }
-    & git -C $RepoRoot push --atomic origin HEAD $tagName
-    if ($LASTEXITCODE -ne 0) {
-        throw "git push failed"
-    }
-} else {
-    Write-Host "`nPrepared $tagName locally (no tag needed for develop -> master auto-release). Next commands:" -ForegroundColor Cyan
-    if (-not $Commit) {
-        Write-Host "  git add Cargo.toml Cargo.lock Packager.toml CHANGELOG.md"
-        Write-Host "  git commit -m `"chore(release): prepare $tagName`""
-    }
-    Write-Host "  git push origin develop"
-    Write-Host "  gh pr create --base master --head develop --title `"Release $tagName`""
-}
+Write-Host "  git push origin develop"
+Write-Host "  gh pr create --base master --head develop --title `"Release $tagName`""

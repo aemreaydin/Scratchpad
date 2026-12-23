@@ -224,9 +224,9 @@ pub struct PointerGestureMachine {
     state: PointerState,
     last_click: Option<ClickRecord>,
     active_seed: Option<AnchorSeed>,
-    pub dbl_click_ms: u64,
-    pub dbl_click_slop_x: i32,
-    pub dbl_click_slop_y: i32,
+    dbl_click_ms: u64,
+    dbl_click_slop_x: i32,
+    dbl_click_slop_y: i32,
 }
 
 impl Default for PointerGestureMachine {

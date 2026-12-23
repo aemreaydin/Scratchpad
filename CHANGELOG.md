@@ -3,6 +3,23 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- Atomic post-update handoff receipt, Windows tray notification, state preservation (active tab, cursor, selection, scroll, pinned window, settings), and stale staging cleanup across upgrades (`9d5ff1a`).
+- Shared release gate module (`scripts/lib/release-common.psm1`) and CLI (`scripts/release-ops.ps1`) consolidating version, SemVer, `Info.plist`, `CHANGELOG.md`, `SHA256SUMS.txt`, UI token guard, and `TRUSTED_MANIFEST_KEYS` verification.
+- Extracted `scratchpad-storage::paths` for platform-native data directory resolution and added regression tests for `indent()` redo preservation, Turkish `İ` casefold search, and unsafe Markdown link rejection.
+
+### Changed
+- Un-gated pure `scratchpad-platform::update` modules across all targets, removing the drifted Linux stub in `update_service.rs` and `#[cfg]` forks in `main.rs` / `settings_view.rs`, and unified shared update backend helpers (`sanitize_etag`, `is_rate_limit_response`, `ensure_safe_dir_with`, `remove_file_best_effort_with`).
+- Consolidated `scratchpad-storage` locking (preserving `AlreadyLocked { pid }`), backup recovery, reserved device names, title normalization, and lazy `flush_all_urgent` store opening.
+- Hardened `check-network-isolation.ps1` across all workspace crates (including `build` deps, `build.rs`, and `tests/`), fail-closed `--offline`, PFX thumbprint checks in `sign-windows.ps1`, `TRUSTED_MANIFEST_KEYS` verification in `manifest-signing.ps1`, `--locked` and `REQUIRE_SIGNING` guards in `bundle-macos.sh`, and cached `cargo-packager` with draft-first attestation ordering in `release.yml`.
+
+### Fixed
+- Prevented `indent()` at `MAX_LIST_INDENT` from pushing a no-op undo snapshot and clearing redo history.
+- Fixed multi-character Unicode casefold matching (e.g. Turkish `İ`) in `find_matches`.
+- Enforced `is_safe_url` (scheme plus control/NUL char rejection) in `parse_link_at` and made `PointerGestureMachine` double-click fields private behind clamping setters.
+
 ## [0.4.1] - 2026-12-21
 
 ### Added
