@@ -1294,4 +1294,18 @@ fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
             .all(|s| s.link.is_none())
     );
     assert!(!scratchpad_core::editor::is_safe_url("https://a.com/\0"));
+
+    // Leading backslash + italic `*  *` must round-trip without shifting escapes.
+    let mut esc = SlotDocument::new();
+    esc.paste_plain_text(r"\*escaped\*");
+    esc.move_up(false);
+    esc.move_word_right(false);
+    esc.insert_text("**bold**");
+    assert!(esc.undo());
+    assert!(esc.undo());
+    esc.toggle_mark(InlineMarks::ITALIC);
+    esc.indent();
+    let md1 = esc.to_markdown();
+    let md2 = to_markdown(&from_markdown(&md1));
+    assert_eq!(md1, md2);
 }
