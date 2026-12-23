@@ -104,7 +104,10 @@ jobs:
         (github.base_ref == 'master' ||
           (github.event.action == 'labeled' && github.event.label.name == 'ci:macos') ||
           (github.event.action != 'labeled' && contains(github.event.pull_request.labels.*.name, 'ci:macos'))))
-    runs-on: macos-latest
+    # Route trusted same-repo PRs & manual dispatches to the self-hosted Apple Silicon runner;
+    # keep external fork PRs isolated on GitHub-hosted macos-15.
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && 'scratchpad-macos-arm64' || 'macos-15' }}
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -119,7 +122,15 @@ jobs:
         with:
           components: clippy
 
+      - name: Configure local Cargo cache (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          mkdir -p "$HOME/.cache/scratchpad-actions-target/ci"
+          echo "CARGO_TARGET_DIR=$HOME/.cache/scratchpad-actions-target/ci" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=4" >> "$GITHUB_ENV"
+
       - name: Cache Cargo registry and target
+        if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
 
       - name: Ensure Xcode Metal Toolchain is available
