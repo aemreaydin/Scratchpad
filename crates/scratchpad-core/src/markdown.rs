@@ -169,8 +169,31 @@ fn looks_like_block_prefix(text: &str) -> bool {
         || text.starts_with("> ")
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || parse_checklist_prefix(trimmed).is_some()
         || parse_numbered_prefix(trimmed).is_some()
         || parse_code_fence(text).is_some()
+}
+
+fn parse_checklist_prefix(s: &str) -> Option<(bool, &str)> {
+    let after_marker = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("+ "))?;
+    let (checked, after_box) = if let Some(rest) = after_marker
+        .strip_prefix("[x]")
+        .or_else(|| after_marker.strip_prefix("[X]"))
+    {
+        (true, rest)
+    } else {
+        let rest = after_marker.strip_prefix("[ ]")?;
+        (false, rest)
+    };
+    if after_box.is_empty() {
+        Some((checked, ""))
+    } else {
+        after_box.strip_prefix(' ').map(|rest| (checked, rest))
+    }
 }
 
 pub fn parse_code_fence(line: &str) -> Option<(char, usize, Option<String>)> {
@@ -442,30 +465,13 @@ fn parse_line(line: &str) -> Block {
     let indent = ((leading_spaces / 2) as u8).min(MAX_LIST_INDENT);
     let after_indent = &line[leading_spaces..];
 
-    if let Some(rest) = after_indent
-        .strip_prefix("- [x] ")
-        .or_else(|| after_indent.strip_prefix("- [X] "))
-    {
-        return build_block(
-            BlockKind::Checklist {
-                indent,
-                checked: true,
-            },
-            rest,
-        );
-    }
-    if let Some(rest) = after_indent.strip_prefix("- [ ] ") {
-        return build_block(
-            BlockKind::Checklist {
-                indent,
-                checked: false,
-            },
-            rest,
-        );
+    if let Some((checked, rest)) = parse_checklist_prefix(after_indent) {
+        return build_block(BlockKind::Checklist { indent, checked }, rest);
     }
     if let Some(rest) = after_indent
         .strip_prefix("- ")
         .or_else(|| after_indent.strip_prefix("* "))
+        .or_else(|| after_indent.strip_prefix("+ "))
     {
         return build_block(BlockKind::BulletList { indent }, rest);
     }

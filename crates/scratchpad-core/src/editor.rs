@@ -1536,8 +1536,13 @@ impl SlotDocument {
     }
 
     fn try_block_trigger(&mut self, block_idx: usize) -> bool {
-        let is_heading = matches!(self.blocks[block_idx].kind, BlockKind::Heading(_));
-        if self.blocks[block_idx].kind != BlockKind::Paragraph && !is_heading {
+        let current_kind = self.blocks[block_idx].kind.clone();
+        let is_heading = matches!(current_kind, BlockKind::Heading(_));
+        let bullet_indent = match current_kind {
+            BlockKind::BulletList { indent } => Some(indent),
+            _ => None,
+        };
+        if current_kind != BlockKind::Paragraph && !is_heading && bullet_indent.is_none() {
             return false;
         }
         let caret = self.selection.head.offset;
@@ -1546,7 +1551,32 @@ impl SlotDocument {
             return false;
         }
         let prefix = &text[..caret];
-        let matched: Option<(BlockKind, usize)> = if is_heading {
+        let matched: Option<(BlockKind, usize)> = if let Some(indent) = bullet_indent {
+            match prefix {
+                "[ ] " => Some((
+                    BlockKind::Checklist {
+                        indent,
+                        checked: false,
+                    },
+                    4,
+                )),
+                "[] " => Some((
+                    BlockKind::Checklist {
+                        indent,
+                        checked: false,
+                    },
+                    3,
+                )),
+                "[x] " | "[X] " => Some((
+                    BlockKind::Checklist {
+                        indent,
+                        checked: true,
+                    },
+                    4,
+                )),
+                _ => None,
+            }
+        } else if is_heading {
             match prefix {
                 "# " => Some((BlockKind::Heading(1), 2)),
                 "## " => Some((BlockKind::Heading(2), 3)),
@@ -1558,13 +1588,20 @@ impl SlotDocument {
                 "# " => Some((BlockKind::Heading(1), 2)),
                 "## " => Some((BlockKind::Heading(2), 3)),
                 "### " => Some((BlockKind::Heading(3), 4)),
-                "- " | "* " => Some((BlockKind::BulletList { indent: 0 }, 2)),
-                "- [ ] " => Some((
+                "- " | "* " | "+ " => Some((BlockKind::BulletList { indent: 0 }, 2)),
+                "[ ] " => Some((
                     BlockKind::Checklist {
                         indent: 0,
                         checked: false,
                     },
-                    6,
+                    4,
+                )),
+                "[x] " | "[X] " => Some((
+                    BlockKind::Checklist {
+                        indent: 0,
+                        checked: true,
+                    },
+                    4,
                 )),
                 "[] " => Some((
                     BlockKind::Checklist {
@@ -1573,7 +1610,14 @@ impl SlotDocument {
                     },
                     3,
                 )),
-                "- [x] " | "- [X] " => Some((
+                "- [ ] " | "* [ ] " | "+ [ ] " => Some((
+                    BlockKind::Checklist {
+                        indent: 0,
+                        checked: false,
+                    },
+                    6,
+                )),
+                "- [x] " | "- [X] " | "* [x] " | "* [X] " | "+ [x] " | "+ [X] " => Some((
                     BlockKind::Checklist {
                         indent: 0,
                         checked: true,
