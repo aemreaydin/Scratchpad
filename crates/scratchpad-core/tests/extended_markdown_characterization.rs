@@ -184,66 +184,131 @@ fn checklists_parse_and_roundtrip_markers_and_bare_eol() {
 }
 
 #[test]
-fn char_code_fences_current_behavior() {
+fn code_fences_enforce_0_to_3_leading_spaces() {
     assert_eq!(
         parse_code_fence("```rust"),
         Some(('`', 3, Some("rust".to_owned())))
     );
-    // Current parse_code_fence requires column 0.
-    assert_eq!(parse_code_fence("  ```rust"), None);
-    // Current is_closing_code_fence uses line.trim(), accepting 4+ leading spaces.
-    assert!(is_closing_code_fence("    ```", '`', 3));
-
-    let md = "```rust\nfn main() {}\n```";
-    let blocks = from_markdown(md);
     assert_eq!(
-        blocks[0].kind,
-        BlockKind::CodeBlock {
-            language: Some("rust".to_owned())
-        }
+        parse_code_fence("   ```rust"),
+        Some(('`', 3, Some("rust".to_owned())))
     );
-    assert_eq!(to_markdown(&blocks), md);
+    assert_eq!(parse_code_fence("    ```rust"), None);
+    assert_eq!(parse_code_fence("\t```rust"), None);
 
-    let prefixed = vec![Block::paragraph("```rust")];
+    assert!(is_closing_code_fence("```", '`', 3));
+    assert!(is_closing_code_fence("   ```  \t", '`', 3));
+    assert!(!is_closing_code_fence("    ```", '`', 3));
+    assert!(!is_closing_code_fence("\t```", '`', 3));
+
+    // Leading-space code fence in paragraph escapes and round-trips losslessly.
+    let prefixed = vec![
+        Block::paragraph("```rust"),
+        Block::paragraph("  ```rust"),
+        Block::paragraph("   ~~~py"),
+    ];
     let serialized = to_markdown(&prefixed);
     assert_eq!(from_markdown(&serialized), prefixed);
 }
 
 #[test]
-fn char_links_and_autolinks_current_behavior() {
-    let md = "[label](https://example.com)";
-    let blocks = from_markdown(md);
-    assert_eq!(blocks[0].text, "label");
-    assert_eq!(blocks[0].link_at(0), Some("https://example.com"));
-    assert_eq!(to_markdown(&blocks), md);
+fn autolinks_and_url_validation_hardening() {
+    use scratchpad_core::editor::is_safe_url;
 
-    // Disallowed schemes are already rejected at parse time by parse_link_at.
-    let bad_js = from_markdown("[x](javascript:alert(1))");
-    assert_eq!(bad_js[0].link_at(0), None);
-    let bad_file = from_markdown("[x](file:///etc/passwd)");
-    assert_eq!(bad_file[0].link_at(0), None);
+    // Tightened URL validation: reject leading/trailing/internal whitespace and bare schemes.
+    for bad in [
+        " https://a.com",
+        "https://a.com ",
+        "https://a.com/x y",
+        "https://a.com/\tfoo",
+        "https://",
+        "http://",
+        "mailto:",
+        "https://a.com/\0",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+    ] {
+        assert!(!is_safe_url(bad), "expected reject for {bad:?}");
+    }
+    for good in [
+        "http://a",
+        "https://example.org/a(b)",
+        "mailto:user@example.com",
+    ] {
+        assert!(is_safe_url(good), "expected accept for {good:?}");
+    }
 
-    // Bare URL stays plain paragraph in from_markdown.
+    // parse_link_at rejects untrimmed spaces in URL destination.
+    let untrimmed = from_markdown("[click]( https://example.com )");
+    assert_eq!(untrimmed[0].link_at(0), None);
+
+    // Explicit angle-bracket autolinks parse in from_markdown and round-trip losslessly.
+    let angle = from_markdown("<https://example.com> <http://a> <mailto:a@b.c> <user@example.com>");
+    assert_eq!(angle[0].link_at(0), Some("https://example.com"));
+    assert_eq!(angle[0].link_at(20), Some("http://a"));
+    assert_eq!(angle[0].link_at(29), Some("mailto:a@b.c"));
+    assert_eq!(angle[0].link_at(42), Some("mailto:user@example.com"));
+    assert_eq!(
+        angle[0].text,
+        "https://example.com http://a mailto:a@b.c user@example.com"
+    );
+
+    // Literal "<https://example.com>" escapes '<' and round-trips as plain text.
+    let lit = vec![Block::paragraph("<https://example.com>")];
+    let md = to_markdown(&lit);
+    assert_eq!(from_markdown(&md), lit);
+
+    // Unlinked bare URL stays unlinked across from_markdown/to_markdown (preserves md1 == md2).
     let bare = from_markdown("https://example.com");
     assert_eq!(bare[0].link_at(0), None);
-    assert_eq!(bare[0].text, "https://example.com");
+    assert_eq!(to_markdown(&bare), "https://example.com");
 
-    // Angle-bracket autolink currently stays plain paragraph.
-    let angle = from_markdown("<https://example.com>");
-    assert_eq!(angle[0].link_at(1), None);
-    assert_eq!(angle[0].text, "<https://example.com>");
+    // Live typing autolinks "http://a", preserves balanced parens, strips unmatched trailing punct.
+    let mut short = SlotDocument::new();
+    short.insert_text("http://a");
+    short.insert_text(" ");
+    assert_eq!(short.blocks()[0].link_at(0), Some("http://a"));
 
-    // Live typing autolinks on Space.
-    let mut on_space = SlotDocument::new();
-    on_space.insert_text("https://example.com");
-    on_space.insert_text(" ");
-    assert_eq!(on_space.blocks()[0].link_at(0), Some("https://example.com"));
+    let mut parens = SlotDocument::new();
+    parens.insert_text("https://example.org/a(b).)");
+    parens.insert_text(" ");
+    assert_eq!(
+        parens.blocks()[0].link_at(0),
+        Some("https://example.org/a(b)")
+    );
+    assert_eq!(parens.blocks()[0].text, "https://example.org/a(b).) ");
 
-    // Live typing autolinks on Enter.
-    let mut on_enter = SlotDocument::new();
-    on_enter.insert_text("https://example.com");
-    on_enter.insert_newline();
-    assert_eq!(on_enter.blocks()[0].link_at(0), Some("https://example.com"));
+    // Live autolink must NOT strip InlineMarks::CODE (neither on Space nor Enter).
+    let mut code_space = SlotDocument::new();
+    code_space.toggle_mark(InlineMarks::CODE);
+    code_space.insert_text("https://example.com");
+    code_space.insert_text(" ");
+    assert_eq!(code_space.blocks()[0].link_at(0), None);
+    assert!(
+        code_space.blocks()[0].spans[0]
+            .marks
+            .contains(InlineMarks::CODE)
+    );
+
+    let mut code_enter = SlotDocument::new();
+    code_enter.toggle_mark(InlineMarks::CODE);
+    code_enter.insert_text("https://example.com");
+    code_enter.insert_newline();
+    assert_eq!(code_enter.blocks()[0].link_at(0), None);
+    assert!(
+        code_enter.blocks()[0].spans[0]
+            .marks
+            .contains(InlineMarks::CODE)
+    );
+
+    // Code span inside a token must block autolink even when not starting at word_start.
+    let mut mid_code = SlotDocument::new();
+    mid_code.insert_text("https://");
+    mid_code.toggle_mark(InlineMarks::CODE);
+    mid_code.insert_text("example.com");
+    mid_code.toggle_mark(InlineMarks::CODE);
+    mid_code.insert_text(" ");
+    assert_eq!(mid_code.blocks()[0].link_at(0), None);
 }
 
 #[test]

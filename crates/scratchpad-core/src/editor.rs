@@ -1741,20 +1741,24 @@ impl SlotDocument {
         let word_start = prefix.rfind(char::is_whitespace).map_or(0, |i| {
             i + prefix[i..].chars().next().map_or(1, char::len_utf8)
         });
-        let token = &text[word_start..word_end];
-        if !is_safe_url(token) || token.len() <= 8 {
+        let raw_token = &text[word_start..word_end];
+        let trimmed = trim_autolink_trailing_punct(raw_token);
+        if trimmed.is_empty() || !is_safe_url(trimmed) {
             return false;
         }
-        if self.blocks[block_idx].link_at(word_start).is_some() {
+        let url_end = word_start + trimmed.len();
+        // Skip if any span overlapping the URL range carries CODE or an existing link.
+        let blocked = self.blocks[block_idx].spans.iter().any(|sp| {
+            sp.range.start < url_end
+                && sp.range.end > word_start
+                && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
+        });
+        if blocked {
             return false;
         }
-        let url_owned = token.to_owned();
+        let url_owned = trimmed.to_owned();
         self.push_undo();
-        apply_link_to_block_range(
-            &mut self.blocks[block_idx],
-            word_start..word_end,
-            &url_owned,
-        );
+        apply_link_to_block_range(&mut self.blocks[block_idx], word_start..url_end, &url_owned);
         true
     }
 
@@ -2037,14 +2041,41 @@ impl SlotDocument {
     }
 }
 
+/// Iteratively trims trailing sentence punctuation and unmatched closing parens per GFM §6.9.1.
+pub(crate) fn trim_autolink_trailing_punct(mut s: &str) -> &str {
+    loop {
+        let prev_len = s.len();
+        s = s.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        while s.ends_with(')') {
+            let opens = s.bytes().filter(|&b| b == b'(').count();
+            let closes = s.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                s = &s[..s.len() - 1];
+            } else {
+                break;
+            }
+        }
+        if s.len() == prev_len {
+            break;
+        }
+    }
+    s
+}
+
 pub fn is_safe_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
         return false;
     }
-    trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("mailto:")
+    for prefix in ["https://", "http://", "mailto:"] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return !rest.is_empty();
+        }
+    }
+    false
 }
 
 fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {

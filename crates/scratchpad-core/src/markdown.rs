@@ -137,12 +137,13 @@ fn serialize_paragraph_text(text: &str, spans: &[InlineSpan], out: &mut String) 
     // Emit a single leading `\` for unclosed opening code fences instead of escaping every
     // fence delimiter, matching `parse_line` and CommonMark while keeping round-trips lossless.
     if spans.is_empty()
-        && let Some((ch, fence_len, _)) = parse_code_fence(text)
+        && let Some((leading_spaces, ch, fence_len, _)) = parse_code_fence_with_offset(text)
     {
-        let rest = &text[fence_len..];
+        let fence_end = leading_spaces + fence_len;
+        let rest = &text[fence_end..];
         if !rest.contains(ch) {
             out.push('\\');
-            out.push_str(&text[..fence_len]);
+            out.push_str(&text[..fence_end]);
             escape_inline_text(rest, out);
             return;
         }
@@ -196,17 +197,23 @@ fn parse_checklist_prefix(s: &str) -> Option<(bool, &str)> {
     }
 }
 
-pub fn parse_code_fence(line: &str) -> Option<(char, usize, Option<String>)> {
-    let first = line.as_bytes().first().copied()?;
+fn parse_code_fence_with_offset(line: &str) -> Option<(usize, char, usize, Option<String>)> {
+    let bytes = line.as_bytes();
+    let leading_spaces = bytes.iter().take_while(|&&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    let first = rest.as_bytes().first().copied()?;
     if first != b'`' && first != b'~' {
         return None;
     }
     let ch = first as char;
-    let fence_len = line.bytes().take_while(|&b| b == first).count();
+    let fence_len = rest.bytes().take_while(|&b| b == first).count();
     if fence_len < 3 {
         return None;
     }
-    let info = line[fence_len..].trim();
+    let info = rest[fence_len..].trim();
     if ch == '`' && info.contains('`') {
         return None;
     }
@@ -215,14 +222,28 @@ pub fn parse_code_fence(line: &str) -> Option<(char, usize, Option<String>)> {
         .next()
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    Some((ch, fence_len, lang))
+    Some((leading_spaces, ch, fence_len, lang))
+}
+
+pub fn parse_code_fence(line: &str) -> Option<(char, usize, Option<String>)> {
+    parse_code_fence_with_offset(line).map(|(_, ch, len, lang)| (ch, len, lang))
 }
 
 pub fn is_closing_code_fence(line: &str, ch: char, min_len: usize) -> bool {
-    let trimmed = line.trim();
+    let bytes = line.as_bytes();
+    let leading_spaces = bytes.iter().take_while(|&&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let after_indent = &line[leading_spaces..];
     let byte = ch as u8;
-    let count = trimmed.bytes().take_while(|&b| b == byte).count();
-    count >= min_len && count == trimmed.len()
+    let count = after_indent.bytes().take_while(|&b| b == byte).count();
+    if count < min_len {
+        return false;
+    }
+    after_indent[count..]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
 }
 
 fn max_consecutive_char(s: &str, target: char) -> usize {
@@ -353,7 +374,7 @@ fn write_code_span(seg: &str, out: &mut String) {
 fn escape_inline_text(s: &str, out: &mut String) {
     for ch in s.chars() {
         match ch {
-            '\\' | '*' | '~' | '`' | '[' | ']' => {
+            '\\' | '*' | '~' | '`' | '[' | ']' | '<' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -534,13 +555,28 @@ fn parse_inline_segment(
         // Backslash escape
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             let next_ch = src[i + 1..].chars().next().unwrap();
-            if matches!(next_ch, '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')') {
+            if matches!(
+                next_ch,
+                '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')' | '<'
+            ) {
                 let start = out_text.len();
                 out_text.push(next_ch);
                 push_styled(out_spans, start..out_text.len(), active_marks, active_link);
                 i += 1 + next_ch.len_utf8();
                 continue;
             }
+        }
+
+        // Angle-bracket autolink: <https://...>, <http://...>, <mailto:...>, <user@example.com>
+        if bytes[i] == b'<'
+            && active_link.is_none()
+            && let Some((display, url, consumed)) = parse_angle_autolink_at(&src[i..])
+        {
+            let start = out_text.len();
+            out_text.push_str(display);
+            push_styled(out_spans, start..out_text.len(), active_marks, Some(&url));
+            i += consumed;
+            continue;
         }
 
         // Inline code span (ticks)
@@ -745,6 +781,51 @@ fn find_unescaped_single_star(s: &str) -> Option<usize> {
             return Some(i);
         }
         i += s[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn is_valid_autolink_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return false;
+    }
+    local
+        .bytes()
+        .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+fn parse_angle_autolink_at(s: &str) -> Option<(&str, String, usize)> {
+    debug_assert!(s.starts_with('<'));
+    let bytes = s.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'>' {
+            let inner = &s[1..i];
+            if crate::editor::is_safe_url(inner) {
+                return Some((inner, inner.to_owned(), i + 1));
+            }
+            if is_valid_autolink_email(inner) {
+                return Some((inner, format!("mailto:{inner}"), i + 1));
+            }
+            return None;
+        }
+        if b == b'<' || b.is_ascii_control() || b.is_ascii_whitespace() {
+            return None;
+        }
+        i += 1;
     }
     None
 }
