@@ -1,0 +1,558 @@
+mod input;
+mod keymap;
+mod render;
+mod tabs;
+
+pub use keymap::*;
+
+use crate::editor_element::EditorLayoutSnapshot;
+use crate::settings_view::SettingsSection;
+use crate::syntax::HighlightCache;
+use crate::theme::{ScratchpadSpacing, Theme};
+use async_channel::Sender;
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, Pixels, Point, ScrollHandle,
+    Subscription, Window,
+};
+use parking_lot::Mutex;
+use scratchpad_core::{
+    CancelReason, MatchSpan, PointerGestureMachine, Position, TabId, WorkspaceState,
+};
+use scratchpad_platform::{LogicalSize, WindowController};
+use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopoverMode {
+    None,
+    Find,
+    Link,
+    RenameTab,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum PositionCommand {
+    DragMove {
+        grab_frac_x: f32,
+        grab_offset_y_logical: f32,
+    },
+    DragEnd,
+    ApplyCorner(WindowCorner),
+}
+
+pub struct SharedAppState {
+    pub storage: Arc<Mutex<Box<dyn StorageBackend>>>,
+    pub controller: Arc<dyn WindowController>,
+    pub raw_hwnd: AtomicIsize,
+    pub prev_foreground: AtomicIsize,
+    pub active_tab_id: Mutex<String>,
+    pub pinned: Mutex<bool>,
+    pub window_size: Mutex<LogicalSize>,
+    pub manual_window_pos: Mutex<Option<SavedWindowPos>>,
+    pub settings: Mutex<AppSettings>,
+    pub last_run_version: Mutex<Option<String>>,
+    pub pending_update_notice: Mutex<Option<String>>,
+    pub meta_save_gen: AtomicU64,
+    pub settings_open: AtomicBool,
+    pub is_dragging: AtomicBool,
+    pub in_size_move: Mutex<Arc<AtomicBool>>,
+    pub pending_pos_cmd: Mutex<Option<PositionCommand>>,
+    pub pos_wake_tx: Sender<()>,
+    pub open_settings_tx: Sender<Option<SettingsSection>>,
+    pub idle_wake_tx: Sender<()>,
+    pub last_dismiss_instant: Mutex<Option<Instant>>,
+    pub suppress_blur_until: Mutex<Option<Instant>>,
+    pub render_count: AtomicUsize,
+    pub last_render_qpc: AtomicI64,
+}
+
+impl SharedAppState {
+    pub fn snapshot_metadata(&self) -> AppMetadata {
+        let size = *self.window_size.lock();
+        AppMetadata {
+            active_slot: None,
+            active_tab_id: Some(self.active_tab_id.lock().clone()),
+            pinned: *self.pinned.lock(),
+            window_width: size.width,
+            window_height: size.height,
+            manual_window_pos: *self.manual_window_pos.lock(),
+            last_run_version: self.last_run_version.lock().clone(),
+            pending_update_handoff: None,
+            pending_update_notice_version: self.pending_update_notice.lock().clone(),
+            settings: self.settings.lock().clone().sanitized(),
+        }
+        .sanitized()
+    }
+
+    pub fn save_metadata_ordered(&self, meta: &AppMetadata, save_gen: u64) {
+        let mut guard = self.storage.lock();
+        if self.meta_save_gen.load(Ordering::Acquire) == save_gen {
+            let _ = guard.save_metadata(meta);
+        }
+    }
+
+    pub fn next_meta_save_gen(&self) -> u64 {
+        self.meta_save_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+}
+
+pub struct ScratchpadView {
+    pub focus_handle: FocusHandle,
+    tab_strip_scroll: ScrollHandle,
+    popover_input_state: Entity<InputState>,
+    _subscriptions: Vec<Subscription>,
+    pub workspace: WorkspaceState,
+    pub shared: Arc<SharedAppState>,
+    metadata: AppMetadata,
+    theme: Theme,
+    spacing: ScratchpadSpacing,
+    high_contrast: bool,
+    pub last_layout: EditorLayoutSnapshot,
+    pub gesture: PointerGestureMachine,
+    gesture_epoch: Instant,
+    auto_scroll_active: bool,
+    last_pointer_pt: Point<Pixels>,
+    last_ctrl_held: bool,
+    pub hovered_link_url: Option<String>,
+    pub pending_scroll_to_caret: bool,
+    pub scroll_y: f32,
+    last_footnote_origin: Option<Position>,
+    popover: PopoverMode,
+    pub find_matches: Vec<MatchSpan>,
+    pub active_find_index: usize,
+    pub status_pill: Option<(String, Instant)>,
+    pub hotkey_error: Option<String>,
+    pub setup_banner_dismissed: bool,
+    pub pinned: bool,
+    pending_save_generation: u64,
+    tab_manifest_dirty: bool,
+    pub highlight_cache: Mutex<HighlightCache>,
+}
+
+impl ScratchpadView {
+    pub fn new(
+        shared: Arc<SharedAppState>,
+        theme: Theme,
+        high_contrast: bool,
+        hotkey_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (tabs, active_id) = {
+            let store = shared.storage.lock();
+            let loaded = store
+                .load_tabs()
+                .into_iter()
+                .map(|(rec, md)| (TabId(rec.id), rec.title, md))
+                .collect();
+            let active = TabId(store.active_tab_id().to_owned());
+            (loaded, active)
+        };
+        let workspace = WorkspaceState::from_tabs(tabs, Some(&active_id));
+        *shared.active_tab_id.lock() = workspace.active_tab_id().as_str().to_owned();
+        let meta = shared.snapshot_metadata();
+        let initial_status = hotkey_error
+            .as_ref()
+            .map(|msg| (msg.clone(), Instant::now()));
+
+        let popover_input_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Type to search…"));
+        let sub = cx.subscribe_in(
+            &popover_input_state,
+            window,
+            |this, state, event, window, cx| match event {
+                InputEvent::Change => {
+                    if this.popover == PopoverMode::Find {
+                        let query = state.read(cx).value().to_string();
+                        this.recompute_find_matches(&query);
+                        this.jump_to_active_find(window, cx);
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.commit_popover(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
+
+        let a11y = scratchpad_platform::current::query_accessibility_settings();
+        theme.sync_component_theme(
+            high_contrast || theme.id.is_high_contrast(),
+            a11y.reduced_motion,
+            cx,
+        );
+
+        Self {
+            focus_handle: cx.focus_handle().tab_stop(true),
+            tab_strip_scroll: ScrollHandle::new(),
+            popover_input_state,
+            _subscriptions: vec![sub],
+            workspace,
+            shared,
+            pinned: meta.pinned,
+            metadata: meta,
+            theme,
+            spacing: ScratchpadSpacing::default(),
+            high_contrast,
+            last_layout: EditorLayoutSnapshot::default(),
+            gesture: PointerGestureMachine::default(),
+            gesture_epoch: Instant::now(),
+            auto_scroll_active: false,
+            last_pointer_pt: Point::default(),
+            last_ctrl_held: false,
+            hovered_link_url: None,
+            pending_scroll_to_caret: false,
+            scroll_y: 0.0,
+            last_footnote_origin: None,
+            popover: PopoverMode::None,
+            find_matches: Vec::new(),
+            active_find_index: 0,
+            status_pill: initial_status,
+            hotkey_error,
+            setup_banner_dismissed: false,
+            pending_save_generation: 0,
+            tab_manifest_dirty: false,
+            highlight_cache: Mutex::new(HighlightCache::default()),
+        }
+    }
+
+    pub fn popover_mode(&self) -> PopoverMode {
+        self.popover
+    }
+
+    pub fn status_text(&self) -> Option<&str> {
+        self.status_pill.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    /// Footer text precedence at all widths (including 332px):
+    /// hovered URL > caret URL > status_pill > word/char count.
+    pub fn effective_footer_text(&self) -> String {
+        if let Some(ref url) = self.hovered_link_url {
+            return url.clone();
+        }
+        if let Some(url) = self.workspace.active().link_at_caret() {
+            return url.to_owned();
+        }
+        if let Some((ref status, _)) = self.status_pill {
+            return status.clone();
+        }
+        let words = self.workspace.active().word_count();
+        let chars = self.workspace.active().char_count();
+        format!("{words}w · {chars}c")
+    }
+
+    pub fn popover_input_entity(&self) -> &Entity<InputState> {
+        &self.popover_input_state
+    }
+
+    pub fn editor_focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn theme(&self) -> &Theme {
+        &self.theme
+    }
+
+    pub fn apply_settings(
+        &mut self,
+        settings: AppSettings,
+        os_high_contrast: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = settings.sanitized();
+        self.high_contrast = os_high_contrast;
+        self.theme = Theme::effective(&clean.theme_id, os_high_contrast);
+        let a11y = scratchpad_platform::current::query_accessibility_settings();
+        self.theme.sync_component_theme(
+            os_high_contrast || self.theme.id.is_high_contrast(),
+            a11y.reduced_motion,
+            cx,
+        );
+        self.metadata.settings = clean;
+        self.metadata.manual_window_pos = *self.shared.manual_window_pos.lock();
+        let sz = *self.shared.window_size.lock();
+        self.metadata.window_width = sz.width;
+        self.metadata.window_height = sz.height;
+        self.workspace.active_mut().clear_preferred_x();
+        cx.notify();
+    }
+
+    pub fn sync_window_geometry(&mut self, size: LogicalSize, pos: Option<SavedWindowPos>) {
+        self.metadata.window_width = size.width;
+        self.metadata.window_height = size.height;
+        self.metadata.manual_window_pos = pos;
+        if pos.is_some() {
+            self.metadata.settings.window_corner = WindowCorner::Free;
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.set_status_for(msg, Duration::from_millis(1300), cx);
+    }
+
+    pub fn set_status_for(
+        &mut self,
+        msg: impl Into<String>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_pill = Some((msg.into(), Instant::now()));
+        cx.notify();
+        let clear_after = duration.saturating_sub(Duration::from_millis(100));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some((_, ts)) = view.status_pill
+                    && ts.elapsed() >= clear_after
+                {
+                    view.status_pill = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Captures active tab ID, UTF-16 cursor/selection anchor, and scroll offset for update handoff.
+    pub fn capture_editor_restore(&self) -> (String, usize, usize, f32) {
+        let active_id = self.workspace.active_tab_id().as_str().to_owned();
+        let (range, reversed) = self.workspace.active().global_utf16_selection();
+        let (anchor, cursor) = if reversed {
+            (range.end, range.start)
+        } else {
+            (range.start, range.end)
+        };
+        (active_id, cursor, anchor, self.scroll_y.max(0.0))
+    }
+
+    /// Restores editor selection and scroll after an in-app update relaunch (clamped safely).
+    pub fn restore_editor_state(
+        &mut self,
+        tab_id: Option<&str>,
+        cursor_utf16: Option<usize>,
+        anchor_utf16: Option<usize>,
+        scroll_y: Option<f32>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(target_id) = tab_id
+            && let Some(ix) = (0..self.workspace.tab_count()).find(|&i| {
+                self.workspace
+                    .tab(i)
+                    .is_some_and(|t| t.id.as_str() == target_id)
+            })
+        {
+            self.workspace.switch_tab(ix);
+        }
+        if let (Some(cursor), Some(anchor)) = (cursor_utf16, anchor_utf16) {
+            let (start, end, reversed) = if cursor < anchor {
+                (cursor, anchor, true)
+            } else {
+                (anchor, cursor, false)
+            };
+            self.workspace
+                .active_mut()
+                .set_selection_from_global_utf16(start..end, reversed);
+        }
+        if let Some(y) = scroll_y
+            && y.is_finite()
+            && y >= 0.0
+        {
+            self.scroll_y = y.min(1_000_000.0);
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// Shows the one-shot post-update confirmation pill once when the popup becomes visible.
+    pub fn show_pending_update_notice_if_any(&mut self, cx: &mut Context<Self>) {
+        let ver = self.shared.pending_update_notice.lock().take();
+        if let Some(version) = ver {
+            self.set_status_for(
+                format!("Updated to Scratchpad {version}"),
+                Duration::from_secs(5),
+                cx,
+            );
+            let meta = self.shared.snapshot_metadata();
+            let save_gen = self.shared.next_meta_save_gen();
+            let shared = self.shared.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    shared.save_metadata_ordered(&meta, save_gen);
+                })
+                .detach();
+        }
+    }
+
+    pub fn flush_sync_all(&mut self) {
+        let _ = self.flush_sync_all_checked();
+    }
+
+    pub fn flush_sync_all_checked(&mut self) -> Result<(), String> {
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let exported: Vec<(String, String)> = self
+            .workspace
+            .export_all_tabs()
+            .into_iter()
+            .map(|(id, md)| (id.0, md))
+            .collect();
+        let active_id = self.workspace.active_tab_id().as_str().to_owned();
+        *self.shared.active_tab_id.lock() = active_id.clone();
+        *self.shared.pinned.lock() = self.pinned;
+        self.metadata = self.shared.snapshot_metadata();
+        let meta = self.metadata.clone();
+        let ordered: Vec<String> = self
+            .workspace
+            .ordered_ids()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let titles: Vec<(String, Option<String>)> = (0..self.workspace.tab_count())
+            .filter_map(|i| {
+                self.workspace
+                    .tab(i)
+                    .map(|t| (t.id.0.clone(), t.custom_title.clone()))
+            })
+            .collect();
+        let mut store = self.shared.storage.lock();
+        if self.tab_manifest_dirty {
+            store
+                .reorder_tabs(&ordered, &active_id)
+                .map_err(|e| e.to_string())?;
+            for (id, title) in titles {
+                store.rename_tab(&id, title).map_err(|e| e.to_string())?;
+            }
+            self.tab_manifest_dirty = false;
+        }
+        let flushed_ids = store
+            .flush_all_urgent(&exported, &active_id, Some(&meta))
+            .map_err(|e| e.to_string())?;
+        for idx in 0..self.workspace.tab_count() {
+            if let Some(tab) = self.workspace.tab_mut(idx)
+                && flushed_ids.iter().any(|id| id == tab.id.as_str())
+            {
+                tab.doc.clear_dirty();
+            }
+        }
+        Ok(())
+    }
+
+    fn persist_metadata_bg(&mut self, cx: &mut Context<Self>) {
+        *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
+        *self.shared.pinned.lock() = self.pinned;
+        self.metadata = self.shared.snapshot_metadata();
+        let meta = self.metadata.clone();
+        let save_gen = self.shared.next_meta_save_gen();
+        let shared = self.shared.clone();
+        cx.background_executor()
+            .spawn(async move {
+                shared.save_metadata_ordered(&meta, save_gen);
+            })
+            .detach();
+    }
+
+    fn schedule_debounced_save(&mut self, cx: &mut Context<Self>) {
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let save_gen = self.pending_save_generation;
+        let tab_id = self.workspace.active_tab_id().as_str().to_owned();
+        let snapshot = self.workspace.active().to_markdown();
+        let storage = self.shared.storage.clone();
+
+        cx.spawn(async move |this, cx| {
+            // Short 180 ms debounce keeps typing at 0 ms disk latency on the UI thread.
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let still_latest = this
+                .read_with(cx, |view, _| view.pending_save_generation == save_gen)
+                .unwrap_or(false);
+            if !still_latest {
+                return;
+            }
+            let storage_bg = storage.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = storage_bg.lock();
+                    guard.commit_tab(&tab_id, &snapshot)
+                })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |view, cx| {
+                    view.set_status(format!("Couldn't save: {err}"), cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn on_mutated(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.cancel_pointer_gesture(CancelReason::DocMutated);
+        if self.popover == PopoverMode::Find {
+            let query = self.popover_input_state.read(cx).value().to_string();
+            self.recompute_find_matches(&query);
+        }
+        self.pending_scroll_to_caret = true;
+        self.schedule_debounced_save(cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn on_selection_changed(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.pending_scroll_to_caret = true;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        self.pinned = !self.pinned;
+        *self.shared.pinned.lock() = self.pinned;
+        let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
+        if hwnd != 0 {
+            self.shared.controller.set_always_on_top(hwnd, self.pinned);
+        }
+        self.persist_metadata_bg(cx);
+        self.set_status(
+            if self.pinned {
+                "Pinned on top"
+            } else {
+                "Unpinned"
+            },
+            cx,
+        );
+    }
+
+    fn dismiss_self(&mut self, cx: &mut Context<Self>) {
+        let tab_id = self.workspace.active_tab_id().as_str().to_owned();
+        let md = self.workspace.active().to_markdown();
+        let storage = self.shared.storage.clone();
+        let shared = self.shared.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut guard = storage.lock();
+                let _ = guard.commit_tab(&tab_id, &md);
+            })
+            .detach();
+
+        let hwnd = shared.raw_hwnd.load(Ordering::Acquire);
+        let prev = shared.prev_foreground.swap(0, Ordering::AcqRel);
+        if hwnd != 0 {
+            shared
+                .controller
+                .hide_and_restore_focus(hwnd, (prev != 0).then_some(prev));
+            shared.controller.trim_working_set();
+            *shared.last_dismiss_instant.lock() = Some(Instant::now());
+            let _ = shared.idle_wake_tx.try_send(());
+        }
+    }
+}
+
+impl Focusable for ScratchpadView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}

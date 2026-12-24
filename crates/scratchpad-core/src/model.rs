@@ -12,6 +12,8 @@ pub enum BlockKind {
     NumberedList { indent: u8 },
     Checklist { indent: u8, checked: bool },
     Blockquote,
+    DefinitionDesc,
+    FootnoteDef { id: String },
     CodeBlock { language: Option<String> },
     HorizontalRule,
 }
@@ -42,10 +44,14 @@ impl BlockKind {
                 checked: false,
             },
             Self::Blockquote => Self::Blockquote,
+            Self::DefinitionDesc => Self::DefinitionDesc,
             Self::CodeBlock { ref language } => Self::CodeBlock {
                 language: language.clone(),
             },
-            Self::Paragraph | Self::Heading(_) | Self::HorizontalRule => Self::Paragraph,
+            Self::Paragraph
+            | Self::Heading(_)
+            | Self::HorizontalRule
+            | Self::FootnoteDef { .. } => Self::Paragraph,
         }
     }
 }
@@ -59,6 +65,9 @@ impl InlineMarks {
     pub const ITALIC: Self = Self(1 << 1);
     pub const STRIKETHROUGH: Self = Self(1 << 2);
     pub const CODE: Self = Self(1 << 3);
+    pub const HIGHLIGHT: Self = Self(1 << 4);
+    pub const SUBSCRIPT: Self = Self(1 << 5);
+    pub const SUPERSCRIPT: Self = Self(1 << 6);
 
     pub const fn is_empty(self) -> bool {
         self.0 == 0
@@ -91,6 +100,33 @@ impl InlineMarks {
             self
         }
     }
+
+    /// Canonicalizes mutually exclusive `SUBSCRIPT`/`SUPERSCRIPT` bits within a single mark set.
+    /// Deterministic tie-break: `SUBSCRIPT` wins over `SUPERSCRIPT`.
+    pub fn with_script_exclusivity(self) -> Self {
+        if self.contains(Self::SUBSCRIPT) && self.contains(Self::SUPERSCRIPT) {
+            self.difference(Self::SUPERSCRIPT)
+        } else {
+            self
+        }
+    }
+
+    /// Inserts `mark` while clearing mutually exclusive counterpart bits (`CODE` or `SUB`/`SUP`).
+    pub fn insert_exclusive(self, mark: Self) -> Self {
+        if mark == Self::CODE {
+            Self::CODE
+        } else if mark == Self::SUBSCRIPT {
+            self.difference(Self::CODE)
+                .difference(Self::SUPERSCRIPT)
+                .union(Self::SUBSCRIPT)
+        } else if mark == Self::SUPERSCRIPT {
+            self.difference(Self::CODE)
+                .difference(Self::SUBSCRIPT)
+                .union(Self::SUPERSCRIPT)
+        } else {
+            self.difference(Self::CODE).union(mark)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +143,26 @@ impl InlineSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FootnoteRef {
+    pub id: String,
+    pub range: Range<usize>,
+}
+
+pub fn is_valid_footnote_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub kind: BlockKind,
     pub text: String,
     pub spans: Vec<InlineSpan>,
+    #[serde(default)]
+    pub footnote_refs: Vec<FootnoteRef>,
     pub word_count: usize,
     pub char_count: usize,
 }
@@ -121,6 +173,7 @@ impl Block {
             kind,
             text: text.into(),
             spans: Vec::new(),
+            footnote_refs: Vec::new(),
             word_count: 0,
             char_count: 0,
         };
@@ -140,6 +193,12 @@ impl Block {
         self.char_count = self.text.graphemes(true).count();
     }
 
+    pub fn clear_content(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+        self.footnote_refs.clear();
+    }
+
     /// Normalizes inline spans: clamps to valid char boundaries, enforces code exclusivity,
     /// removes empty/unstyled spans, sorts, resolves overlaps (later span wins on conflict),
     /// and coalesces adjacent spans with identical marks and link.
@@ -150,6 +209,7 @@ impl Block {
             || len == 0
         {
             self.spans.clear();
+            self.footnote_refs.clear();
             return;
         }
 
@@ -161,7 +221,7 @@ impl Block {
                 continue;
             }
             span.range = start..end;
-            span.marks = span.marks.with_code_exclusivity();
+            span.marks = span.marks.with_code_exclusivity().with_script_exclusivity();
             if span.marks.contains(InlineMarks::CODE) {
                 span.link = None;
             }
@@ -179,33 +239,56 @@ impl Block {
             return;
         }
 
-        // Sweep-line decomposition guarantees strictly disjoint sorted spans.
-        let mut boundaries = Vec::with_capacity(cleaned.len() * 2);
-        for span in &cleaned {
-            boundaries.push(span.range.start);
-            boundaries.push(span.range.end);
+        // O(S log S) event sweep-line with index-ordered BTreeSet so later spans win exactly.
+        let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(cleaned.len() * 2);
+        for (idx, span) in cleaned.iter().enumerate() {
+            events.push((span.range.start, true, idx));
+            events.push((span.range.end, false, idx));
         }
-        boundaries.sort_unstable();
-        boundaries.dedup();
+        events.sort_unstable_by_key(|&(pos, is_start, idx)| (pos, !is_start, idx));
 
+        let mut active = std::collections::BTreeSet::<usize>::new();
         let mut merged: Vec<InlineSpan> = Vec::new();
-        for pair in boundaries.windows(2) {
-            let seg_start = pair[0];
-            let seg_end = pair[1];
-            if seg_start >= seg_end {
+        let mut ev_i = 0;
+        while ev_i < events.len() {
+            let seg_start = events[ev_i].0;
+            while ev_i < events.len() && events[ev_i].0 == seg_start {
+                let (_, is_start, idx) = events[ev_i];
+                if is_start {
+                    active.insert(idx);
+                } else {
+                    active.remove(&idx);
+                }
+                ev_i += 1;
+            }
+            let Some(&(seg_end, _, _)) = events.get(ev_i) else {
+                break;
+            };
+            if active.is_empty() || seg_start >= seg_end {
                 continue;
             }
             let mut marks = InlineMarks::NONE;
             let mut link: Option<String> = None;
-            for span in &cleaned {
-                if span.range.start <= seg_start && span.range.end >= seg_end {
-                    marks = marks.union(span.marks);
-                    if span.link.is_some() {
-                        link = span.link.clone();
+            for &idx in &active {
+                let sp = &cleaned[idx];
+                // Later span wins for CODE and SUBSCRIPT/SUPERSCRIPT conflicts.
+                if sp.marks.contains(InlineMarks::CODE) {
+                    marks = InlineMarks::CODE;
+                    link = None;
+                } else {
+                    marks = marks.difference(InlineMarks::CODE);
+                    if sp.marks.contains(InlineMarks::SUBSCRIPT) {
+                        marks = marks.difference(InlineMarks::SUPERSCRIPT);
+                    } else if sp.marks.contains(InlineMarks::SUPERSCRIPT) {
+                        marks = marks.difference(InlineMarks::SUBSCRIPT);
+                    }
+                    marks = marks.union(sp.marks);
+                    if sp.link.is_some() {
+                        link = sp.link.clone();
                     }
                 }
             }
-            marks = marks.with_code_exclusivity();
+            marks = marks.with_code_exclusivity().with_script_exclusivity();
             if marks.contains(InlineMarks::CODE) {
                 link = None;
             }
@@ -255,6 +338,99 @@ impl Block {
             }
         }
         None
+    }
+
+    pub fn footnote_ref_at(&self, offset: usize) -> Option<&str> {
+        for r in &self.footnote_refs {
+            if offset >= r.range.start && offset <= r.range.end {
+                return Some(r.id.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn footnote_ref_containing_strict(&self, offset: usize) -> Option<&FootnoteRef> {
+        self.footnote_refs
+            .iter()
+            .find(|r| offset > r.range.start && offset < r.range.end)
+    }
+
+    pub fn has_footnote_ref_overlapping(&self, range: Range<usize>) -> bool {
+        self.footnote_refs
+            .iter()
+            .any(|r| r.range.start < range.end && r.range.end > range.start)
+    }
+
+    /// Snaps an offset strictly inside any atomic `FootnoteRef` out to its nearest boundary.
+    pub fn snap_out_of_footnote_ref(&self, offset: usize) -> usize {
+        if let Some(r) = self.footnote_ref_containing_strict(offset) {
+            let d_start = offset - r.range.start;
+            let d_end = r.range.end - offset;
+            if d_start <= d_end {
+                r.range.start
+            } else {
+                r.range.end
+            }
+        } else {
+            offset
+        }
+    }
+
+    /// Expands `range` to cover any atomic `FootnoteRef` that overlaps it (including a caret
+    /// positioned strictly inside a ref).
+    pub fn expand_range_for_footnote_refs(&self, range: Range<usize>) -> Range<usize> {
+        let mut start = range.start;
+        let mut end = range.end;
+        for r in &self.footnote_refs {
+            let overlaps = if start == end {
+                start > r.range.start && start < r.range.end
+            } else {
+                r.range.start < end && r.range.end > start
+            };
+            if overlaps {
+                start = start.min(r.range.start);
+                end = end.max(r.range.end);
+            }
+        }
+        start..end
+    }
+
+    /// Updates atomic `footnote_refs` when `range` is replaced with `inserted_len` bytes.
+    /// Any ref overlapping `range` is removed atomically; subsequent refs shift by delta.
+    pub fn update_footnote_refs_for_replace(&mut self, range: Range<usize>, inserted_len: usize) {
+        if self.footnote_refs.is_empty() {
+            return;
+        }
+        let old_len = range.end - range.start;
+        let delta: isize = inserted_len as isize - old_len as isize;
+        let mut next = Vec::with_capacity(self.footnote_refs.len());
+        for r in self.footnote_refs.drain(..) {
+            if r.range.end <= range.start {
+                next.push(r);
+            } else if r.range.start >= range.end {
+                let s = (r.range.start as isize + delta) as usize;
+                let e = (r.range.end as isize + delta) as usize;
+                next.push(FootnoteRef {
+                    id: r.id,
+                    range: s..e,
+                });
+            }
+            // Overlapping refs are dropped atomically.
+        }
+        self.footnote_refs = next;
+    }
+
+    pub fn slice_footnote_refs(&self, range: Range<usize>) -> Vec<FootnoteRef> {
+        let mut out = Vec::new();
+        for r in &self.footnote_refs {
+            if r.range.start >= range.start && r.range.end <= range.end {
+                out.push(FootnoteRef {
+                    id: r.id.clone(),
+                    range: (r.range.start - range.start)..(r.range.end - range.start),
+                });
+            }
+        }
+        out
     }
 
     /// Shifts and trims spans when replacing `range` with `inserted_len` bytes,
@@ -339,6 +515,12 @@ impl Block {
                 range: (span.range.start + base)..(span.range.end + base),
                 marks: span.marks,
                 link: span.link.clone(),
+            });
+        }
+        for r in &other.footnote_refs {
+            self.footnote_refs.push(FootnoteRef {
+                id: r.id.clone(),
+                range: (r.range.start + base)..(r.range.end + base),
             });
         }
         self.normalize_spans();

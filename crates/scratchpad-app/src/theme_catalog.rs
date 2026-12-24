@@ -496,15 +496,6 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
         &mut log,
     );
 
-    let selection_bg = derive_safe_selection_bg(
-        src.selection_bg.unwrap_or(accent),
-        accent,
-        text_primary,
-        &text_surfaces,
-        dark,
-        &mut log,
-    );
-
     // Reject gray ANSI 11 (e.g. Solarized Dark) and overly dark brown ANSI 3 (e.g. GitHub Light).
     let yellow_base = if dark {
         first_chromatic(&[11, 3])
@@ -512,6 +503,39 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
         first_chromatic(&[3, 11]).filter(|&c| rgb_to_oklch(c).l >= 0.50)
     }
     .unwrap_or_else(|| if dark { rgb(0xfacc15) } else { rgb(0xf59e0b) });
+
+    // Derive inline highlight tokens BEFORE selection_bg so selection alpha/lightness is
+    // jointly constrained against highlight_bg + highlight_text as well as body surfaces.
+    let highlight_bg = if dark {
+        mix_oklab(bg, yellow_base, 0.28)
+    } else {
+        let mut lch = rgb_to_oklch(yellow_base);
+        lch.l = 0.92;
+        lch.c = lch.c.clamp(0.06, 0.12);
+        oklch_to_rgb(lch)
+    };
+    let highlight_text = ensure_contrast_against(
+        pick_ink_on(highlight_bg, text_primary, white),
+        &[highlight_bg],
+        4.5,
+        contrast_ratio(white, highlight_bg) >= contrast_ratio(black, highlight_bg),
+        "highlight_text",
+        &mut log,
+    );
+
+    let selection_surface_inks = [
+        (bg, text_primary),
+        (surface_elevated, text_primary),
+        (code_bg, text_primary),
+        (highlight_bg, highlight_text),
+    ];
+    let selection_bg = derive_safe_selection_bg(
+        src.selection_bg.unwrap_or(accent),
+        accent,
+        &selection_surface_inks,
+        dark,
+        &mut log,
+    );
 
     let find_active_bg =
         ensure_contrast_against(yellow_base, &[bg], 3.0, !dark, "find_active_bg", &mut log);
@@ -596,6 +620,8 @@ pub fn derive_theme(id: ThemeId, src: &PaletteSource) -> DerivedTheme {
             error_text,
             selection_bg,
             code_bg,
+            highlight_bg,
+            highlight_text,
             find_match_bg,
             find_match_text,
             find_active_bg,
@@ -815,13 +841,12 @@ fn derive_composited_border(bg: Rgba, dark: bool) -> Rgba {
     }
 }
 
-/// Ensures translucent `selection_bg`, when alpha-composited over every surface in `surfaces`,
-/// preserves `>= 4.5:1` contrast with `text_primary` and remains perceptually visible over `bg`.
+/// Ensures translucent `selection_bg`, when alpha-composited over every `(surface, ink)` pair
+/// in `surface_inks`, preserves `>= 4.5:1` contrast with `ink` and remains visible over `bg`.
 fn derive_safe_selection_bg(
     raw: Rgba,
     fallback_accent: Rgba,
-    text_primary: Rgba,
-    surfaces: &[Rgba],
+    surface_inks: &[(Rgba, Rgba)],
     dark: bool,
     log: &mut Vec<TokenAdjustment>,
 ) -> Rgba {
@@ -833,15 +858,15 @@ fn derive_safe_selection_bg(
         0.28
     };
     let mut candidate = with_alpha(raw, initial_alpha);
-    if let Some(&bg) = surfaces.first()
+    if let Some(&(bg, _)) = surface_inks.first()
         && delta_e_oklab(composite_over(candidate, bg), bg) < 0.06
     {
         candidate = with_alpha(fallback_accent, if dark { 0.30 } else { 0.22 });
     }
     let min_cr = |sel: Rgba| -> f32 {
-        surfaces
+        surface_inks
             .iter()
-            .map(|&s| contrast_ratio(text_primary, composite_over(sel, s)))
+            .map(|&(s, ink)| contrast_ratio(ink, composite_over(sel, s)))
             .fold(f32::INFINITY, f32::min)
     };
     let raw_cr = min_cr(candidate);
