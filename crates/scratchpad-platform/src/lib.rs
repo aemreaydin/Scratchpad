@@ -574,6 +574,21 @@ pub trait WindowController: Send + Sync {
     fn configure_popup_chrome(&self, raw_handle: isize, exclude_from_capture: bool);
     fn trim_working_set(&self);
     fn is_on_battery(&self) -> bool;
+    fn open_external_url(&self, url: &str) -> bool {
+        crate::current::open_url_safe(url)
+    }
+    fn write_clipboard_text(
+        &self,
+        raw_handle: isize,
+        text: &str,
+        exclude_from_history: bool,
+    ) -> Result<(), PlatformError> {
+        crate::current::write_clipboard_text(
+            (raw_handle != 0).then_some(raw_handle),
+            text,
+            exclude_from_history,
+        )
+    }
 }
 
 /// Pure anchor-aware positioning calculation inside `rcWork` with DPI-scaled margin.
@@ -743,9 +758,19 @@ pub const MAX_EXTERNAL_URL_BYTES: usize = 8192;
 pub fn is_allowed_external_url(url: &str) -> bool {
     if url.is_empty()
         || url.len() > MAX_EXTERNAL_URL_BYTES
-        || url
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+        || url.chars().any(|c| {
+            c == '\0'
+                || c == '\\'
+                || c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
     {
         return false;
     }

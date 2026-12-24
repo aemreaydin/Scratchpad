@@ -1,33 +1,43 @@
 use crate::model::{Block, BlockKind, InlineMarks, InlineSpan};
 use std::ops::Range;
 
-/// Iteratively trims trailing sentence punctuation and unmatched closing parens per GFM §6.9.1.
-pub(crate) fn trim_autolink_trailing_punct(mut s: &str) -> &str {
-    loop {
-        let prev_len = s.len();
-        s = s.trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        while s.ends_with(')') {
-            let opens = s.bytes().filter(|&b| b == b'(').count();
-            let closes = s.bytes().filter(|&b| b == b')').count();
-            if closes > opens {
-                s = &s[..s.len() - 1];
-            } else {
-                break;
+/// Iteratively trims trailing sentence punctuation and unmatched closing parens per GFM §6.9.1 in O(n).
+pub(crate) fn trim_autolink_trailing_punct(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    let opens = bytes.iter().filter(|&&b| b == b'(').count();
+    let mut closes = bytes.iter().filter(|&&b| b == b')').count();
+    while end > 0 {
+        match bytes[end - 1] {
+            b'.' | b',' | b';' | b':' | b'!' | b'?' => {
+                end -= 1;
             }
-        }
-        if s.len() == prev_len {
-            break;
+            b')' if closes > opens => {
+                closes -= 1;
+                end -= 1;
+            }
+            _ => break,
         }
     }
-    s
+    &s[..end]
 }
 
 pub fn is_safe_url(url: &str) -> bool {
     if url.is_empty()
         || url.len() > crate::MAX_URL_BYTES
-        || url
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+        || url.chars().any(|c| {
+            c == '\0'
+                || c == '\\'
+                || c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
     {
         return false;
     }
@@ -145,9 +155,17 @@ pub(super) fn autolink_block_bare_urls(block: &mut Block) {
             ranges_to_link.push((tok_start..url_end, trimmed.to_owned()));
         }
     }
-    for (r, url) in ranges_to_link {
-        apply_link_to_block_range(block, r, &url);
+    if ranges_to_link.is_empty() {
+        return;
     }
+    for (r, url) in ranges_to_link {
+        block.spans.push(InlineSpan {
+            range: r,
+            marks: InlineMarks::NONE,
+            link: Some(url),
+        });
+    }
+    block.normalize_spans();
 }
 
 pub(super) fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {
@@ -258,10 +276,13 @@ pub(super) fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, 
             .spans
             .get(span_ix)
             .filter(|sp| sp.range.start <= s && sp.range.end >= e);
-        let mut marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
+        let marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
-        if s >= range.start && e <= range.end && !block.has_footnote_ref_overlapping(s..e) {
-            marks = marks.difference(InlineMarks::CODE);
+        if s >= range.start
+            && e <= range.end
+            && !marks.contains(InlineMarks::CODE)
+            && !block.has_footnote_ref_overlapping(s..e)
+        {
             link = Some(url.to_owned());
         }
         if !marks.is_empty() || link.is_some() {

@@ -13,6 +13,26 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const MAX_CUSTOM_THEME_BYTES: u64 = 256 * 1024;
+const MAX_CUSTOM_THEMES: usize = 128;
+const MAX_THEME_LABEL_CHARS: usize = 64;
+
+fn sanitize_theme_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .take(MAX_THEME_LABEL_CHARS)
+        .collect();
+    cleaned.trim().to_owned()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeFormat {
@@ -275,9 +295,8 @@ pub fn parse_vscode_json(input: &str) -> Option<PaletteSource> {
         display_name: val
             .get("name")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+            .map(sanitize_theme_label)
+            .filter(|s| !s.is_empty()),
         background: get("editor.background"),
         foreground: get("editor.foreground"),
         cursor_color: get("editorCursor.foreground"),
@@ -1055,6 +1074,9 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
     let mut out = Vec::new();
     let mut seen_ids = HashSet::new();
     for item in rd.flatten() {
+        if out.len() >= MAX_CUSTOM_THEMES {
+            break;
+        }
         let path = item.path();
         let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
             continue;
@@ -1073,6 +1095,11 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
+        let first_seg = stem.split('.').next().unwrap_or(stem);
+        let first_slug = slugify_stem(first_seg);
+        if ThemeId::custom(&first_slug).is_none() {
+            continue;
+        }
         let slug = slugify_stem(stem);
         let Some(id) = ThemeId::custom(&slug) else {
             continue;
@@ -1107,10 +1134,14 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
         let Some(parsed) = parse_theme_source(format, &raw) else {
             continue;
         };
-        let label = parsed
-            .display_name
-            .clone()
-            .unwrap_or_else(|| stem.replace('_', " "));
+        let label = parsed.display_name.clone().unwrap_or_else(|| {
+            let fallback = sanitize_theme_label(&stem.replace('_', " "));
+            if fallback.is_empty() {
+                "Custom theme".to_owned()
+            } else {
+                fallback
+            }
+        });
         let derived = derive_theme(id.clone(), &parsed);
         let polarity = if is_dark_bg(derived.theme.bg) {
             ThemePolarity::Dark

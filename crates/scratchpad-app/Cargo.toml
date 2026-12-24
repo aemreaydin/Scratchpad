@@ -8,6 +8,11 @@ license.workspace = true
 name = "scratchpad"
 path = "src/main.rs"
 
+[[test]]
+name = "e2e_driver"
+path = "tests/e2e_driver.rs"
+required-features = ["driver"]
+
 [features]
 default = []
 driver = ["gpui-kit/driver"]

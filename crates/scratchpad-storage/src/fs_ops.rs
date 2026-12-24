@@ -126,6 +126,20 @@ pub mod posix_fs {
             path.exists()
         }
         fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+            let max_bytes = (crate::format::MAX_DOC_BYTES as u64).saturating_mul(2);
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refusing to read symlink",
+                ));
+            }
+            if meta.len() > max_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "file exceeds bounded read limit",
+                ));
+            }
             std::fs::read(path)
         }
         fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {

@@ -928,7 +928,7 @@ impl Render for SettingsView {
                         .gap_3()
                         .p_3()
                         .rounded(cx.theme().radius)
-                        .border_1()
+                        .border(if is_hc { px(2.0) } else { px(1.0) })
                         .border_color(cx.theme().border)
                         .child(
                             v_flex()
@@ -1185,7 +1185,17 @@ impl Render for SettingsView {
                         }
                         rows.push(row);
                     }
-                    v_flex().w_full().min_w_0().gap_3().children(rows)
+                    v_flex()
+                        .id(SharedString::from(format!(
+                            "theme-group-{}",
+                            pol.heading().to_ascii_lowercase()
+                        )))
+                        .role(accesskit::Role::RadioGroup)
+                        .aria_label(pol.heading())
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .children(rows)
                 }),
             ));
         }
@@ -1335,7 +1345,7 @@ impl Render for SettingsView {
                 .gap_3()
                 .p_3()
                 .rounded(cx.theme().radius)
-                .border_1()
+                .border(if is_hc { px(2.0) } else { px(1.0) })
                 .border_color(if card.is_err {
                     cx.theme().danger
                 } else {
@@ -1344,6 +1354,7 @@ impl Render for SettingsView {
                 .child(
                     v_flex()
                         .id("updates-live-summary")
+                        .test_support()
                         .role(if card.is_err {
                             accesskit::Role::Alert
                         } else {
@@ -1391,6 +1402,7 @@ impl Render for SettingsView {
                     this.child(
                         div()
                             .id("updates-progress-bar")
+                            .test_support()
                             .role(accesskit::Role::ProgressIndicator)
                             .aria_label(progress_lbl)
                             .aria_numeric_value(pct as f64)
@@ -1401,7 +1413,7 @@ impl Render for SettingsView {
                             .h(px(6.0))
                             .rounded_full()
                             .bg(cx.theme().muted)
-                            .border_1()
+                            .border(if is_hc { px(2.0) } else { px(1.0) })
                             .border_color(cx.theme().input)
                             .overflow_hidden()
                             .child(
@@ -1424,6 +1436,7 @@ impl Render for SettingsView {
                         let e = ent_upd_auto.clone();
                         Switch::new("toggle-auto-check-updates")
                             .checked(upd_auto)
+                            .accessibility_label("Check for updates automatically")
                             .on_click(move |checked, _, cx| {
                                 let desired = *checked;
                                 e.update(cx, |v, cx| {
@@ -1443,6 +1456,7 @@ impl Render for SettingsView {
                         let e = ent_upd_pre.clone();
                         Switch::new("toggle-prerelease-updates")
                             .checked(upd_pre)
+                            .accessibility_label("Include prerelease versions")
                             .on_click(move |checked, _, cx| {
                                 let desired = *checked;
                                 e.update(cx, |v, cx| {
@@ -1494,6 +1508,7 @@ impl Render for SettingsView {
         div()
             .id("scratchpad-settings-root")
             .test_support()
+            .role(accesskit::Role::Dialog)
             .aria_label("Scratchpad Settings")
             .key_context("Settings")
             .track_focus(&self.focus_handle)

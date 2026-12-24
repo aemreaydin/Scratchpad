@@ -254,13 +254,14 @@ function Test-UiTokenGuard([string]$RepoRoot) {
     $allowed = @("theme.rs", "theme_catalog.rs", "theme_color.rs")
     $violations = [System.Collections.Generic.List[string]]::new()
     $srcDir = Join-Path $RepoRoot "crates/scratchpad-app/src"
-    foreach ($file in Get-ChildItem -LiteralPath $srcDir -Filter "*.rs") {
+    foreach ($file in Get-ChildItem -LiteralPath $srcDir -Filter "*.rs" -Recurse) {
         if ($allowed -contains $file.Name) { continue }
         $lines = Get-Content -LiteralPath $file.FullName
         for ($i = 0; $i -lt $lines.Count; $i++) {
             $line = $lines[$i]
             if ($line -match '\b(rgb|rgba|hsla)\s*\(' -or $line -match '#[0-9a-fA-F]{3,8}\b') {
-                $violations.Add("$($file.Name):$($i + 1): $line")
+                $rel = $file.FullName.Substring($srcDir.Length).TrimStart('\', '/')
+                $violations.Add("${rel}:$($i + 1): $line")
             }
         }
     }

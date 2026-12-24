@@ -136,6 +136,11 @@ pub fn parse_snapshot(bytes: &[u8]) -> ParsedSnapshot {
                 ),
             };
         }
+        if body.len() > MAX_DOC_BYTES {
+            return ParsedSnapshot::Corrupt {
+                reason: format!("snapshot body exceeds MAX_DOC_BYTES ({})", body.len()),
+            };
+        }
         let actual_crc = format!("{:08x}", crc32c::crc32c(body.as_bytes()));
         if actual_crc != header.crc32c {
             return ParsedSnapshot::Corrupt {
@@ -153,9 +158,13 @@ pub fn parse_snapshot(bytes: &[u8]) -> ParsedSnapshot {
     }
 
     // Plain valid UTF-8 Markdown edited externally without envelope
-    ParsedSnapshot::ExternalMarkdown {
-        body: canonicalize_lf(text),
+    let body = canonicalize_lf(text);
+    if body.len() > MAX_DOC_BYTES {
+        return ParsedSnapshot::Corrupt {
+            reason: format!("external markdown exceeds MAX_DOC_BYTES ({})", body.len()),
+        };
     }
+    ParsedSnapshot::ExternalMarkdown { body }
 }
 
 pub fn encode_wal_frame(seq: u64, ts: u64, body: &str) -> Result<Vec<u8>, usize> {
