@@ -13,6 +13,7 @@ pub enum BlockKind {
     Checklist { indent: u8, checked: bool },
     Blockquote,
     DefinitionDesc,
+    FootnoteDef { id: String },
     CodeBlock { language: Option<String> },
     HorizontalRule,
 }
@@ -47,7 +48,10 @@ impl BlockKind {
             Self::CodeBlock { ref language } => Self::CodeBlock {
                 language: language.clone(),
             },
-            Self::Paragraph | Self::Heading(_) | Self::HorizontalRule => Self::Paragraph,
+            Self::Paragraph
+            | Self::Heading(_)
+            | Self::HorizontalRule
+            | Self::FootnoteDef { .. } => Self::Paragraph,
         }
     }
 }
@@ -139,10 +143,26 @@ impl InlineSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FootnoteRef {
+    pub id: String,
+    pub range: Range<usize>,
+}
+
+pub fn is_valid_footnote_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub kind: BlockKind,
     pub text: String,
     pub spans: Vec<InlineSpan>,
+    #[serde(default)]
+    pub footnote_refs: Vec<FootnoteRef>,
     pub word_count: usize,
     pub char_count: usize,
 }
@@ -153,6 +173,7 @@ impl Block {
             kind,
             text: text.into(),
             spans: Vec::new(),
+            footnote_refs: Vec::new(),
             word_count: 0,
             char_count: 0,
         };
@@ -312,6 +333,99 @@ impl Block {
         None
     }
 
+    pub fn footnote_ref_at(&self, offset: usize) -> Option<&str> {
+        for r in &self.footnote_refs {
+            if offset >= r.range.start && offset <= r.range.end {
+                return Some(r.id.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn footnote_ref_containing_strict(&self, offset: usize) -> Option<&FootnoteRef> {
+        self.footnote_refs
+            .iter()
+            .find(|r| offset > r.range.start && offset < r.range.end)
+    }
+
+    pub fn has_footnote_ref_overlapping(&self, range: Range<usize>) -> bool {
+        self.footnote_refs
+            .iter()
+            .any(|r| r.range.start < range.end && r.range.end > range.start)
+    }
+
+    /// Snaps an offset strictly inside any atomic `FootnoteRef` out to its nearest boundary.
+    pub fn snap_out_of_footnote_ref(&self, offset: usize) -> usize {
+        if let Some(r) = self.footnote_ref_containing_strict(offset) {
+            let d_start = offset - r.range.start;
+            let d_end = r.range.end - offset;
+            if d_start <= d_end {
+                r.range.start
+            } else {
+                r.range.end
+            }
+        } else {
+            offset
+        }
+    }
+
+    /// Expands `range` to cover any atomic `FootnoteRef` that overlaps it (including a caret
+    /// positioned strictly inside a ref).
+    pub fn expand_range_for_footnote_refs(&self, range: Range<usize>) -> Range<usize> {
+        let mut start = range.start;
+        let mut end = range.end;
+        for r in &self.footnote_refs {
+            let overlaps = if start == end {
+                start > r.range.start && start < r.range.end
+            } else {
+                r.range.start < end && r.range.end > start
+            };
+            if overlaps {
+                start = start.min(r.range.start);
+                end = end.max(r.range.end);
+            }
+        }
+        start..end
+    }
+
+    /// Updates atomic `footnote_refs` when `range` is replaced with `inserted_len` bytes.
+    /// Any ref overlapping `range` is removed atomically; subsequent refs shift by delta.
+    pub fn update_footnote_refs_for_replace(&mut self, range: Range<usize>, inserted_len: usize) {
+        if self.footnote_refs.is_empty() {
+            return;
+        }
+        let old_len = range.end - range.start;
+        let delta: isize = inserted_len as isize - old_len as isize;
+        let mut next = Vec::with_capacity(self.footnote_refs.len());
+        for r in self.footnote_refs.drain(..) {
+            if r.range.end <= range.start {
+                next.push(r);
+            } else if r.range.start >= range.end {
+                let s = (r.range.start as isize + delta) as usize;
+                let e = (r.range.end as isize + delta) as usize;
+                next.push(FootnoteRef {
+                    id: r.id,
+                    range: s..e,
+                });
+            }
+            // Overlapping refs are dropped atomically.
+        }
+        self.footnote_refs = next;
+    }
+
+    pub fn slice_footnote_refs(&self, range: Range<usize>) -> Vec<FootnoteRef> {
+        let mut out = Vec::new();
+        for r in &self.footnote_refs {
+            if r.range.start >= range.start && r.range.end <= range.end {
+                out.push(FootnoteRef {
+                    id: r.id.clone(),
+                    range: (r.range.start - range.start)..(r.range.end - range.start),
+                });
+            }
+        }
+        out
+    }
+
     /// Shifts and trims spans when replacing `range` with `inserted_len` bytes,
     /// optionally applying `insert_marks` / `insert_link` to the newly inserted range.
     pub fn update_spans_for_replace(
@@ -394,6 +508,12 @@ impl Block {
                 range: (span.range.start + base)..(span.range.end + base),
                 marks: span.marks,
                 link: span.link.clone(),
+            });
+        }
+        for r in &other.footnote_refs {
+            self.footnote_refs.push(FootnoteRef {
+                id: r.id.clone(),
+                range: (r.range.start + base)..(r.range.end + base),
             });
         }
         self.normalize_spans();

@@ -324,11 +324,6 @@ fn char_inline_marks_and_unimplemented_syntax() {
     assert_eq!(doc.blocks()[0].text, "hi");
     assert!(doc.undo());
     assert_eq!(doc.blocks()[0].text, "**hi**");
-
-    // Footnotes are still deferred to Slice 6.
-    let b = from_markdown("[^1]\n[^1]: note");
-    assert!(b.iter().all(|blk| blk.kind == BlockKind::Paragraph));
-    assert!(b.iter().all(|blk| blk.spans.is_empty()));
 }
 
 #[test]
@@ -368,6 +363,7 @@ fn inline_marks_highlight_subscript_superscript_roundtrip_and_escaping() {
                 marks: InlineMarks::HIGHLIGHT,
                 link: None,
             }],
+            footnote_refs: Vec::new(),
             word_count: 1,
             char_count: 6,
         },
@@ -644,4 +640,185 @@ fn definition_lists_parse_roundtrip_triggers_and_lifecycle() {
     bs.backspace();
     assert_eq!(bs.blocks()[1].kind, BlockKind::Paragraph);
     assert_eq!(bs.blocks()[1].text, "def");
+}
+
+#[test]
+fn footnotes_parse_roundtrip_id_validation_and_escaping() {
+    // Basic inline ref + single-paragraph def + exact-EOL empty def.
+    let md = "See note[^1].\n[^1]: Footnote body\n[^empty]:";
+    let blocks = from_markdown(md);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].text, "See note[1].");
+    assert_eq!(blocks[0].footnote_refs.len(), 1);
+    assert_eq!(blocks[0].footnote_refs[0].id, "1");
+    assert_eq!(
+        &blocks[0].text[blocks[0].footnote_refs[0].range.clone()],
+        "[1]"
+    );
+    assert!(blocks[0].spans.is_empty());
+    assert_eq!(
+        blocks[1].kind,
+        BlockKind::FootnoteDef { id: "1".to_owned() }
+    );
+    assert_eq!(blocks[1].text, "Footnote body");
+    assert_eq!(
+        blocks[2].kind,
+        BlockKind::FootnoteDef {
+            id: "empty".to_owned()
+        }
+    );
+    assert_eq!(blocks[2].text, "");
+    assert_eq!(to_markdown(&blocks), md);
+    assert_eq!(
+        scratchpad_core::to_plain_text(&blocks),
+        "See note[1].\n[1]: Footnote body\n[empty]: "
+    );
+
+    // ID validation: non-empty <= 64 ASCII [A-Za-z0-9_-].
+    let max_ok = format!("a[^{}]b", "a".repeat(64));
+    let ok_blocks = from_markdown(&max_ok);
+    assert_eq!(ok_blocks[0].footnote_refs.len(), 1);
+    let too_long = format!("a[^{}]b", "a".repeat(65));
+    let bad_blocks = from_markdown(&too_long);
+    assert!(bad_blocks[0].footnote_refs.is_empty());
+    for invalid in ["[^]", "[^bad id]", "[^a.b]", "[^café]"] {
+        let b = from_markdown(invalid);
+        assert!(b[0].footnote_refs.is_empty(), "should reject {invalid:?}");
+    }
+
+    // Literal Paragraph("[^1]: body") round-trips without double-escaping.
+    let lit = vec![Block::paragraph("[^1]: body")];
+    let ser = to_markdown(&lit);
+    assert_eq!(ser, r"\[\^1\]: body");
+    assert_eq!(from_markdown(&ser), lit);
+    let ext = from_markdown(r"\[^1]: body");
+    assert_eq!(ext[0].kind, BlockKind::Paragraph);
+    assert_eq!(ext[0].text, "[^1]: body");
+
+    // Mutual exclusivity with Link and CODE.
+    let esc_link_label = from_markdown(r"[foo \[\^1\] bar](https://example.com)");
+    assert!(esc_link_label[0].footnote_refs.is_empty());
+    assert_eq!(esc_link_label[0].link_at(0), Some("https://example.com"));
+    let mut apply_doc = SlotDocument::from_markdown("a [^1] b");
+    apply_doc.select_all();
+    apply_doc.apply_link("https://example.com");
+    assert_eq!(
+        apply_doc.to_markdown(),
+        "[a ](https://example.com)[^1][ b](https://example.com)"
+    );
+    assert_eq!(
+        to_markdown(&from_markdown(&apply_doc.to_markdown())),
+        apply_doc.to_markdown()
+    );
+    let code_with_fn = from_markdown("`[^1]`");
+    assert!(code_with_fn[0].footnote_refs.is_empty());
+    assert_eq!(code_with_fn[0].spans[0].marks, InlineMarks::CODE);
+}
+
+#[test]
+fn footnotes_atomicity_exclusivity_triggers_and_pointer() {
+    use scratchpad_core::{
+        EditorHitRegion, LineAffinity, PointerDownInput, PointerGestureMachine, PointerTarget,
+        Position, Selection,
+    };
+
+    // clear_inline_formatting and normalize_spans never touch footnote_refs.
+    let mut doc = SlotDocument::from_markdown("a [^1] b\n[^1]: note");
+    doc.assert_invariants();
+    doc.select_all();
+    doc.clear_inline_formatting();
+    assert_eq!(doc.blocks()[0].footnote_refs.len(), 1);
+    doc.blocks()[0].clone().normalize_spans();
+    assert_eq!(doc.blocks()[0].footnote_refs.len(), 1);
+
+    // Selected markdown emits [^id].
+    doc.set_selection_range(
+        Position::new(0, 0),
+        Position::new(0, doc.blocks()[0].text.len()),
+        LineAffinity::Downstream,
+    );
+    assert_eq!(doc.selected_markdown().as_deref(), Some("a [^1] b"));
+
+    // find_matches searches visible "[id]" without splitting refs.
+    let matches = doc.find_matches("[1]");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(doc.blocks()[0].footnote_refs.len(), 1);
+
+    // Applying Link or CODE excludes footnote_refs range.
+    doc.apply_link("https://example.com");
+    doc.assert_invariants();
+    // "a [1] b": offset 3 is strictly inside the atomic ref [1] (2..5).
+    assert_eq!(doc.blocks()[0].link_at(3), None);
+    assert_eq!(doc.blocks()[0].footnote_refs.len(), 1);
+    doc.toggle_mark(InlineMarks::CODE);
+    doc.assert_invariants();
+    assert_eq!(doc.blocks()[0].footnote_refs.len(), 1);
+
+    // Backspace at end of ref deletes the entire atomic ref cleanly.
+    let mut bs = SlotDocument::from_markdown("x[^1]y");
+    let ref_end = bs.blocks()[0].footnote_refs[0].range.end;
+    bs.set_cursor(Position::new(0, ref_end), false);
+    bs.backspace();
+    assert_eq!(bs.blocks()[0].text, "xy");
+    assert!(bs.blocks()[0].footnote_refs.is_empty());
+    bs.assert_invariants();
+
+    // Delete at start of ref deletes the entire atomic ref cleanly.
+    let mut del = SlotDocument::from_markdown("x[^1]y");
+    let ref_start = del.blocks()[0].footnote_refs[0].range.start;
+    del.set_cursor(Position::new(0, ref_start), false);
+    del.delete();
+    assert_eq!(del.blocks()[0].text, "xy");
+    assert!(del.blocks()[0].footnote_refs.is_empty());
+    del.assert_invariants();
+
+    // Live [^note]: trigger + 1-step Undo + continuation -> Paragraph.
+    let mut trig = SlotDocument::new();
+    for ch in "[^note]: ".chars() {
+        trig.insert_text(&ch.to_string());
+    }
+    assert_eq!(
+        trig.blocks()[0].kind,
+        BlockKind::FootnoteDef {
+            id: "note".to_owned()
+        }
+    );
+    assert!(trig.undo());
+    assert_eq!(trig.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(trig.blocks()[0].text, "[^note]: ");
+    assert!(trig.redo());
+    trig.insert_text("body");
+    trig.insert_newline();
+    assert_eq!(trig.blocks()[1].kind, BlockKind::Paragraph);
+
+    // PointerEffects::open_footnote on Cmd/Ctrl+Click.
+    let mut gm = PointerGestureMachine::default();
+    let target = PointerTarget {
+        region: EditorHitRegion::FootnoteRef { block: 0 },
+        pos: Position::new(0, 2),
+        affinity: LineAffinity::Downstream,
+        word_range: (Position::new(0, 0), Position::new(0, 3)),
+        line_range: (Position::new(0, 0), Position::new(0, 3)),
+        doc_range: (Position::new(0, 0), Position::new(0, 3)),
+    };
+    let eff = gm.pointer_down(PointerDownInput {
+        target,
+        shift: false,
+        ctrl: true,
+        current_anchor: Position::new(0, 0),
+        x: 10,
+        y: 10,
+        now_ms: 100,
+    });
+    assert_eq!(eff.open_footnote, Some(0));
+    assert!(eff.clear_marked_range);
+
+    // Clamping snaps out of interior of atomic ref.
+    let mut clamp_doc = SlotDocument::from_markdown("a[^12]b");
+    clamp_doc.set_cursor(Position::new(0, 3), false);
+    assert_ne!(
+        clamp_doc.selection(),
+        Selection::collapsed(Position::new(0, 3))
+    );
+    clamp_doc.assert_invariants();
 }

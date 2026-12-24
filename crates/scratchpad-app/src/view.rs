@@ -20,7 +20,8 @@ use gpui_kit::{
 use parking_lot::Mutex;
 use scratchpad_core::{
     BlockKind, CancelReason, InlineMarks, LineAffinity, MatchSpan, PointerDownInput,
-    PointerEffects, PointerGestureMachine, PointerTarget, TabId, WindowDragAction, WorkspaceState,
+    PointerEffects, PointerGestureMachine, PointerTarget, Position, TabId, WindowDragAction,
+    WorkspaceState,
 };
 use scratchpad_platform::{
     APP_BAR_GAP_LOGICAL, APP_BAR_GROUP_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL,
@@ -91,6 +92,7 @@ actions!(
         NumberedList,
         Checklist,
         ToggleChecklistOrOpenLink,
+        JumpBackFootnote,
         Blockquote,
         Indent,
         Outdent,
@@ -183,6 +185,7 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-7", NumberedList, Some("Scratchpad")),
         KeyBinding::new("cmd-l", Checklist, Some("Scratchpad")),
         KeyBinding::new("cmd-enter", ToggleChecklistOrOpenLink, Some("Scratchpad")),
+        KeyBinding::new("cmd-[", JumpBackFootnote, Some("Scratchpad")),
         KeyBinding::new("cmd-shift-.", Blockquote, Some("Scratchpad")),
         KeyBinding::new("tab", Indent, Some("Scratchpad")),
         KeyBinding::new("shift-tab", Outdent, Some("Scratchpad")),
@@ -268,6 +271,7 @@ pub fn bind_scratchpad_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-7", NumberedList, Some("Scratchpad")),
         KeyBinding::new("ctrl-l", Checklist, Some("Scratchpad")),
         KeyBinding::new("ctrl-enter", ToggleChecklistOrOpenLink, Some("Scratchpad")),
+        KeyBinding::new("ctrl-[", JumpBackFootnote, Some("Scratchpad")),
         KeyBinding::new("ctrl-shift-.", Blockquote, Some("Scratchpad")),
         KeyBinding::new("tab", Indent, Some("Scratchpad")),
         KeyBinding::new("shift-tab", Outdent, Some("Scratchpad")),
@@ -414,6 +418,7 @@ pub struct ScratchpadView {
     last_ctrl_held: bool,
     pub pending_scroll_to_caret: bool,
     pub scroll_y: f32,
+    last_footnote_origin: Option<Position>,
     popover: PopoverMode,
     pub find_matches: Vec<MatchSpan>,
     pub active_find_index: usize,
@@ -500,6 +505,7 @@ impl ScratchpadView {
             last_ctrl_held: false,
             pending_scroll_to_caret: false,
             scroll_y: 0.0,
+            last_footnote_origin: None,
             popover: PopoverMode::None,
             find_matches: Vec::new(),
             active_find_index: 0,
@@ -925,6 +931,7 @@ impl ScratchpadView {
         let old_md = self.workspace.active().to_markdown();
         if self.workspace.switch_tab(ix) {
             self.scroll_y = 0.0;
+            self.last_footnote_origin = None;
             self.popover = PopoverMode::None;
             self.find_matches.clear();
             let new_id = self.workspace.active_tab_id().as_str().to_owned();
@@ -968,6 +975,7 @@ impl ScratchpadView {
                         .create_tab(TabId(new_rec.id), new_rec.title, "", true)
                 {
                     self.scroll_y = 0.0;
+                    self.last_footnote_origin = None;
                     self.popover = PopoverMode::None;
                     self.find_matches.clear();
                     self.persist_metadata_bg(cx);
@@ -1011,6 +1019,7 @@ impl ScratchpadView {
                     .unwrap_or_else(|| TabId::from_seq(1));
                 if self.workspace.close_tab(ix, repl_id).is_some() {
                     self.scroll_y = 0.0;
+                    self.last_footnote_origin = None;
                     self.popover = PopoverMode::None;
                     self.find_matches.clear();
                     self.persist_metadata_bg(cx);
@@ -1075,11 +1084,16 @@ impl ScratchpadView {
 
     fn build_pointer_target(&self, pt: Point<Pixels>, ctrl_held: bool) -> PointerTarget {
         let doc = self.workspace.active();
-        let (region, pos, affinity) = self.last_layout.classify_point(pt, ctrl_held, |p| {
-            doc.blocks()
-                .get(p.block)
-                .is_some_and(|b| b.link_at(p.offset).is_some())
-        });
+        let (region, pos, affinity) = self.last_layout.classify_point(
+            pt,
+            ctrl_held,
+            |p| doc.footnote_ref_at(p).is_some(),
+            |p| {
+                doc.blocks()
+                    .get(p.block)
+                    .is_some_and(|b| b.link_at(p.offset).is_some())
+            },
+        );
         let word_range = doc.word_range_at(pos);
         let line_range = doc.block_range(pos.block);
         let doc_range = doc.doc_range();
@@ -1090,6 +1104,19 @@ impl ScratchpadView {
             word_range,
             line_range,
             doc_range,
+        }
+    }
+
+    fn jump_to_footnote(&mut self, id: &str, origin: Position, cx: &mut Context<Self>) {
+        if let Some(def_block) = self.workspace.active().find_footnote_def(id) {
+            self.last_footnote_origin = Some(origin);
+            self.workspace
+                .active_mut()
+                .set_cursor(Position::new(def_block, 0), false);
+            self.pending_scroll_to_caret = true;
+            cx.notify();
+        } else {
+            self.set_status(format!("Footnote [{id}] not found"), cx);
         }
     }
 
@@ -1160,6 +1187,20 @@ impl ScratchpadView {
                 cx.notify();
             } else if had_marked {
                 window.notify_text_input_changed(&self.focus_handle);
+            }
+            return;
+        }
+        if let Some(block_idx) = effects.open_footnote {
+            let ref_info = {
+                let target = self.build_pointer_target(self.last_pointer_pt, true);
+                let doc = self.workspace.active();
+                doc.blocks()
+                    .get(block_idx)
+                    .and_then(|b| b.footnote_ref_at(target.pos.offset).map(str::to_owned))
+                    .map(|id| (id, target.pos))
+            };
+            if let Some((id, origin)) = ref_info {
+                self.jump_to_footnote(&id, origin, cx);
             }
             return;
         }
@@ -2111,6 +2152,12 @@ impl Render for ScratchpadView {
                 v.on_mutated(w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleChecklistOrOpenLink, w, cx| {
+                if let Some(id) = v.workspace.active().footnote_ref_at_caret() {
+                    let id = id.to_owned();
+                    let origin = v.workspace.active().selection().head;
+                    v.jump_to_footnote(&id, origin, cx);
+                    return;
+                }
                 if let Some(url) = v.workspace.active().link_at_caret() {
                     let url = url.to_owned();
                     scratchpad_platform::current::open_url_safe(&url);
@@ -2118,6 +2165,13 @@ impl Render for ScratchpadView {
                 }
                 if v.workspace.active_mut().toggle_checklist_checked() {
                     v.on_mutated(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &JumpBackFootnote, w, cx| {
+                if let Some(origin) = v.last_footnote_origin.take() {
+                    v.workspace.active_mut().set_cursor(origin, false);
+                    v.pending_scroll_to_caret = true;
+                    v.on_selection_changed(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &Blockquote, w, cx| {
@@ -2185,6 +2239,7 @@ impl Render for ScratchpadView {
             }))
             .on_action(cx.listener(move |v, _: &ClearTab, w, cx| {
                 if v.workspace.active_mut().clear_slot() {
+                    v.last_footnote_origin = None;
                     v.on_mutated(w, cx);
                     v.set_status(format!("Cleared — {mod_label}+Z to undo"), cx);
                 }

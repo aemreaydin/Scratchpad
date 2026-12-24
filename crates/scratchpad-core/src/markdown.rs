@@ -1,4 +1,6 @@
-use crate::model::{Block, BlockKind, InlineMarks, InlineSpan, MAX_LIST_INDENT};
+use crate::model::{
+    Block, BlockKind, FootnoteRef, InlineMarks, InlineSpan, MAX_LIST_INDENT, is_valid_footnote_id,
+};
 
 /// Serializes blocks into canonical LF-only CommonMark/GFM Markdown.
 pub fn to_markdown(blocks: &[Block]) -> String {
@@ -60,7 +62,12 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     out.push_str("  ");
                 }
                 out.push_str(&format!("{}. ", list_counters[level]));
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
             BlockKind::BulletList { indent } => {
                 let indent = *indent;
@@ -70,7 +77,12 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     out.push_str("  ");
                 }
                 out.push_str("- ");
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
             BlockKind::Checklist { indent, checked } => {
                 let (indent, checked) = (*indent, *checked);
@@ -84,7 +96,12 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 } else {
                     out.push_str("- [ ] ");
                 }
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
             BlockKind::Heading(level) => {
                 let level = *level;
@@ -94,17 +111,47 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     out.push('#');
                 }
                 out.push(' ');
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
             BlockKind::Blockquote => {
                 list_counters.fill(0);
                 out.push_str("> ");
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
             BlockKind::DefinitionDesc => {
                 list_counters.fill(0);
                 out.push_str(": ");
-                serialize_inline(&block.text, &block.spans, &mut out);
+                serialize_inline_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
+            }
+            BlockKind::FootnoteDef { id } => {
+                list_counters.fill(0);
+                out.push_str("[^");
+                out.push_str(id);
+                out.push_str("]:");
+                if !block.text.is_empty() {
+                    out.push(' ');
+                    serialize_inline_with_footnotes(
+                        &block.text,
+                        &block.spans,
+                        &block.footnote_refs,
+                        &mut out,
+                    );
+                }
             }
             BlockKind::HorizontalRule => {
                 list_counters.fill(0);
@@ -112,7 +159,12 @@ pub fn to_markdown(blocks: &[Block]) -> String {
             }
             BlockKind::Paragraph => {
                 list_counters.fill(0);
-                serialize_paragraph_text(&block.text, &block.spans, &mut out);
+                serialize_paragraph_text_with_footnotes(
+                    &block.text,
+                    &block.spans,
+                    &block.footnote_refs,
+                    &mut out,
+                );
             }
         }
         idx += 1;
@@ -126,10 +178,16 @@ pub fn to_plain_text(blocks: &[Block]) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        match block.kind {
+        match &block.kind {
             BlockKind::HorizontalRule => out.push_str("---"),
             BlockKind::Checklist { checked, .. } => {
-                out.push_str(if checked { "[x] " } else { "[ ] " });
+                out.push_str(if *checked { "[x] " } else { "[ ] " });
+                out.push_str(&block.text);
+            }
+            BlockKind::FootnoteDef { id } => {
+                out.push('[');
+                out.push_str(id);
+                out.push_str("]: ");
                 out.push_str(&block.text);
             }
             _ => out.push_str(&block.text),
@@ -138,10 +196,16 @@ pub fn to_plain_text(blocks: &[Block]) -> String {
     out
 }
 
-fn serialize_paragraph_text(text: &str, spans: &[InlineSpan], out: &mut String) {
+fn serialize_paragraph_text_with_footnotes(
+    text: &str,
+    spans: &[InlineSpan],
+    footnote_refs: &[FootnoteRef],
+    out: &mut String,
+) {
     // Emit a single leading `\` for unclosed opening code fences instead of escaping every
     // fence delimiter, matching `parse_line` and CommonMark while keeping round-trips lossless.
     if spans.is_empty()
+        && footnote_refs.is_empty()
         && let Some((leading_spaces, ch, fence_len, _)) = parse_code_fence_with_offset(text)
     {
         let fence_end = leading_spaces + fence_len;
@@ -154,7 +218,7 @@ fn serialize_paragraph_text(text: &str, spans: &[InlineSpan], out: &mut String) 
         }
     }
     let mut rendered = String::with_capacity(text.len() + 8);
-    serialize_inline(text, spans, &mut rendered);
+    serialize_inline_with_footnotes(text, spans, footnote_refs, &mut rendered);
     // Shift any line matching `\*(block_prefix)` up by one backslash so `parse_line` inverts it bijectively.
     if needs_leading_block_escape(&rendered) {
         out.push('\\');
@@ -267,6 +331,71 @@ fn max_consecutive_char(s: &str, target: char) -> usize {
 }
 
 pub fn serialize_inline(text: &str, spans: &[InlineSpan], out: &mut String) {
+    serialize_inline_with_footnotes(text, spans, &[], out);
+}
+
+pub fn serialize_inline_with_footnotes(
+    text: &str,
+    spans: &[InlineSpan],
+    footnote_refs: &[FootnoteRef],
+    out: &mut String,
+) {
+    if footnote_refs.is_empty() {
+        serialize_inline_plain(text, spans, out);
+        return;
+    }
+    let mut cursor = 0usize;
+    let mut span_ix = 0usize;
+    for r in footnote_refs {
+        if r.range.start > cursor {
+            let sub_text = &text[cursor..r.range.start];
+            let mut sub_spans = Vec::new();
+            while span_ix < spans.len() && spans[span_ix].range.end <= cursor {
+                span_ix += 1;
+            }
+            let mut scan = span_ix;
+            while scan < spans.len() && spans[scan].range.start < r.range.start {
+                let sp = &spans[scan];
+                let s = sp.range.start.max(cursor);
+                let e = sp.range.end.min(r.range.start);
+                if s < e {
+                    sub_spans.push(InlineSpan {
+                        range: (s - cursor)..(e - cursor),
+                        marks: sp.marks,
+                        link: sp.link.clone(),
+                    });
+                }
+                scan += 1;
+            }
+            serialize_inline_plain(sub_text, &sub_spans, out);
+        }
+        out.push_str("[^");
+        out.push_str(&r.id);
+        out.push(']');
+        cursor = r.range.end;
+    }
+    if cursor < text.len() {
+        let sub_text = &text[cursor..];
+        let mut sub_spans = Vec::new();
+        while span_ix < spans.len() && spans[span_ix].range.end <= cursor {
+            span_ix += 1;
+        }
+        for sp in &spans[span_ix..] {
+            let s = sp.range.start.max(cursor);
+            let e = sp.range.end;
+            if s < e {
+                sub_spans.push(InlineSpan {
+                    range: (s - cursor)..(e - cursor),
+                    marks: sp.marks,
+                    link: sp.link.clone(),
+                });
+            }
+        }
+        serialize_inline_plain(sub_text, &sub_spans, out);
+    }
+}
+
+fn serialize_inline_plain(text: &str, spans: &[InlineSpan], out: &mut String) {
     // Expand into contiguous segments covering 0..text.len() so shared marks nest cleanly.
     let mut segs: Vec<(std::ops::Range<usize>, InlineMarks, Option<&str>)> = Vec::new();
     let mut cursor = 0;
@@ -510,6 +639,11 @@ fn parse_line(line: &str) -> Block {
     if let Some(rest) = line.strip_prefix(": ") {
         return build_block(BlockKind::DefinitionDesc, rest);
     }
+    // Check raw `[^id]:` / `[^id]: ` before leading-`\` unescaping (not added to
+    // `looks_like_block_prefix` because `escape_inline_text` already escapes `[`, `]`, `^`).
+    if let Some((id, rest)) = parse_footnote_def_prefix(line) {
+        return build_block(BlockKind::FootnoteDef { id: id.to_owned() }, rest);
+    }
 
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
     let indent = ((leading_spaces / 2) as u8).min(MAX_LIST_INDENT);
@@ -549,12 +683,38 @@ pub fn parse_numbered_prefix(s: &str) -> Option<&str> {
     rest.strip_prefix(". ")
 }
 
+pub fn parse_footnote_def_prefix(s: &str) -> Option<(&str, &str)> {
+    let after_open = s.strip_prefix("[^")?;
+    let close_rel = after_open.find(']')?;
+    let id = &after_open[..close_rel];
+    if !is_valid_footnote_id(id) {
+        return None;
+    }
+    let after_close = &after_open[close_rel + 1..];
+    if after_close == ":" {
+        Some((id, ""))
+    } else {
+        after_close.strip_prefix(": ").map(|rest| (id, rest))
+    }
+}
+
+fn parse_footnote_ref_at(s: &str) -> Option<(&str, usize)> {
+    let after_open = s.strip_prefix("[^")?;
+    let close_rel = after_open.find(']')?;
+    let id = &after_open[..close_rel];
+    if !is_valid_footnote_id(id) {
+        return None;
+    }
+    Some((id, 2 + close_rel + 1))
+}
+
 fn build_block(kind: BlockKind, raw: &str) -> Block {
-    let (text, spans) = parse_inline(raw);
+    let (text, spans, footnote_refs) = parse_inline_with_footnotes(raw);
     let mut block = Block {
         kind,
         text,
         spans,
+        footnote_refs,
         word_count: 0,
         char_count: 0,
     };
@@ -563,11 +723,19 @@ fn build_block(kind: BlockKind, raw: &str) -> Block {
     block
 }
 
-fn parse_inline(raw: &str) -> (String, Vec<InlineSpan>) {
+fn parse_inline_with_footnotes(raw: &str) -> (String, Vec<InlineSpan>, Vec<FootnoteRef>) {
     let mut text = String::with_capacity(raw.len());
     let mut spans = Vec::new();
-    parse_inline_segment(raw, InlineMarks::NONE, None, &mut text, &mut spans);
-    (text, spans)
+    let mut footnote_refs = Vec::new();
+    parse_inline_segment(
+        raw,
+        InlineMarks::NONE,
+        None,
+        &mut text,
+        &mut spans,
+        &mut footnote_refs,
+    );
+    (text, spans, footnote_refs)
 }
 
 fn parse_inline_segment(
@@ -576,6 +744,7 @@ fn parse_inline_segment(
     active_link: Option<&str>,
     out_text: &mut String,
     out_spans: &mut Vec<InlineSpan>,
+    out_footnotes: &mut Vec<FootnoteRef>,
 ) {
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -634,12 +803,37 @@ fn parse_inline_segment(
             }
         }
 
-        // Link: [label](url)
+        // Link: [label](url) (checked before footnote ref so `[^1](url)` parses as a link).
         if bytes[i] == b'['
             && active_link.is_none()
             && let Some((label, url, total_consumed)) = parse_link_at(&src[i..])
         {
-            parse_inline_segment(label, active_marks, Some(&url), out_text, out_spans);
+            parse_inline_segment(
+                label,
+                active_marks,
+                Some(&url),
+                out_text,
+                out_spans,
+                out_footnotes,
+            );
+            i += total_consumed;
+            continue;
+        }
+
+        // Footnote reference: [^id] (mutually exclusive with Link and CODE).
+        if bytes[i] == b'['
+            && active_link.is_none()
+            && !active_marks.contains(InlineMarks::CODE)
+            && let Some((id, total_consumed)) = parse_footnote_ref_at(&src[i..])
+        {
+            let start = out_text.len();
+            out_text.push('[');
+            out_text.push_str(id);
+            out_text.push(']');
+            out_footnotes.push(FootnoteRef {
+                id: id.to_owned(),
+                range: start..out_text.len(),
+            });
             i += total_consumed;
             continue;
         }
@@ -657,6 +851,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 2 + close_rel + 2;
             continue;
@@ -675,6 +870,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 2 + close_rel + 2;
             continue;
@@ -693,6 +889,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 2 + close_rel + 2;
             continue;
@@ -712,6 +909,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 1 + close_rel + 1;
             continue;
@@ -730,6 +928,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 1 + close_rel + 1;
             continue;
@@ -749,6 +948,7 @@ fn parse_inline_segment(
                 active_link,
                 out_text,
                 out_spans,
+                out_footnotes,
             );
             i += 1 + close_rel + 1;
             continue;

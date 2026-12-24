@@ -804,6 +804,7 @@ fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
             marks: InlineMarks::ITALIC,
             link: None,
         }],
+        footnote_refs: Vec::new(),
         word_count: 2,
         char_count: 6,
     }];
@@ -919,7 +920,9 @@ fn hit_region_cursor_mapping_and_multi_click_state_machine() {
             | EditorHitRegion::CodeText
             | EditorHitRegion::GutterOrMargin
             | EditorHitRegion::EmptyCanvas => assert_eq!(cursor, EditorCursor::IBeam),
-            EditorHitRegion::Checkbox { .. } | EditorHitRegion::Link { .. } => {
+            EditorHitRegion::Checkbox { .. }
+            | EditorHitRegion::Link { .. }
+            | EditorHitRegion::FootnoteRef { .. } => {
                 assert_eq!(cursor, EditorCursor::PointingHand)
             }
             EditorHitRegion::HorizontalRule { .. }
@@ -1152,9 +1155,10 @@ proptest! {
             1 => EditorHitRegion::CodeText,
             2 => EditorHitRegion::Checkbox { block: b },
             3 => EditorHitRegion::Link { block: b },
-            4 => EditorHitRegion::HorizontalRule { block: b },
-            5 => EditorHitRegion::GutterOrMargin,
-            6 => EditorHitRegion::EmptyCanvas,
+            4 => EditorHitRegion::FootnoteRef { block: b },
+            5 => EditorHitRegion::HorizontalRule { block: b },
+            6 => EditorHitRegion::GutterOrMargin,
+            7 => EditorHitRegion::EmptyCanvas,
             _ => EditorHitRegion::Scrollbar,
         };
         let target_from = |k: u8, b: usize, raw_off: usize, doc: &SlotDocument| {

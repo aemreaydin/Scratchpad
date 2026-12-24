@@ -9,6 +9,7 @@ pub enum EditorHitRegion {
     CodeText,
     Checkbox { block: usize },
     Link { block: usize },
+    FootnoteRef { block: usize },
     HorizontalRule { block: usize },
     GutterOrMargin,
     EmptyCanvas,
@@ -32,7 +33,9 @@ impl EditorHitRegion {
             Self::Text | Self::CodeText | Self::GutterOrMargin | Self::EmptyCanvas => {
                 EditorCursor::IBeam
             }
-            Self::Checkbox { .. } | Self::Link { .. } => EditorCursor::PointingHand,
+            Self::Checkbox { .. } | Self::Link { .. } | Self::FootnoteRef { .. } => {
+                EditorCursor::PointingHand
+            }
             Self::HorizontalRule { .. } | Self::Scrollbar | Self::Popover | Self::Outside => {
                 EditorCursor::Arrow
             }
@@ -46,6 +49,7 @@ impl EditorHitRegion {
             Self::CodeText,
             Self::Checkbox { block: 0 },
             Self::Link { block: 0 },
+            Self::FootnoteRef { block: 0 },
             Self::HorizontalRule { block: 0 },
             Self::GutterOrMargin,
             Self::EmptyCanvas,
@@ -61,6 +65,7 @@ impl EditorHitRegion {
             Self::Text
             | Self::CodeText
             | Self::Link { .. }
+            | Self::FootnoteRef { .. }
             | Self::GutterOrMargin
             | Self::EmptyCanvas => Some(1),
             Self::HorizontalRule { .. } => Some(2),
@@ -204,6 +209,7 @@ pub struct PointerEffects {
     pub selection: Option<(Position, Position, LineAffinity)>,
     pub toggle_checkbox: Option<usize>,
     pub open_link: Option<usize>,
+    pub open_footnote: Option<usize>,
     pub window_drag: Option<WindowDragAction>,
     pub auto_scroll_dir: i8,
     pub clear_marked_range: bool,
@@ -316,6 +322,12 @@ impl PointerGestureMachine {
                 effects.clear_marked_range = true;
                 return effects;
             }
+            EditorHitRegion::FootnoteRef { block } if ctrl && !shift => {
+                self.last_click = None;
+                effects.open_footnote = Some(block);
+                effects.clear_marked_range = true;
+                return effects;
+            }
             EditorHitRegion::Scrollbar
             | EditorHitRegion::Popover
             | EditorHitRegion::WindowDragChrome
@@ -326,6 +338,7 @@ impl PointerGestureMachine {
             EditorHitRegion::Text
             | EditorHitRegion::CodeText
             | EditorHitRegion::Link { .. }
+            | EditorHitRegion::FootnoteRef { .. }
             | EditorHitRegion::HorizontalRule { .. }
             | EditorHitRegion::GutterOrMargin
             | EditorHitRegion::EmptyCanvas => {}

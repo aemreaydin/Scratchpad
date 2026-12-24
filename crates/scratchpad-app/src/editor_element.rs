@@ -344,6 +344,7 @@ impl EditorLayoutSnapshot {
         &self,
         pt: Point<Pixels>,
         ctrl_held: bool,
+        has_footnote_at: impl Fn(Position) -> bool,
         has_link_at: impl Fn(Position) -> bool,
     ) -> (EditorHitRegion, Position, LineAffinity) {
         let (pos, affinity) = self.hit_test_position_with_affinity(pt);
@@ -393,6 +394,15 @@ impl EditorLayoutSnapshot {
                 rel_x >= px(0.0) && rel_x <= r.width()
             });
         if in_row_glyphs {
+            if ctrl_held && has_footnote_at(pos) {
+                return (
+                    EditorHitRegion::FootnoteRef {
+                        block: target.block_index,
+                    },
+                    pos,
+                    affinity,
+                );
+            }
             if ctrl_held && has_link_at(pos) {
                 return (
                     EditorHitRegion::Link {
@@ -759,7 +769,7 @@ impl Element for WysiwygEditorElement {
             let block_top = cursor_y;
             let mut checkbox_hit_rect = None;
 
-            match block.kind {
+            match &block.kind {
                 BlockKind::HorizontalRule => {
                     let rule_y = block_top + px((line_h * 0.5).floor());
                     quads.push(fill(
@@ -768,6 +778,7 @@ impl Element for WysiwygEditorElement {
                     ));
                 }
                 BlockKind::BulletList { indent } => {
+                    let indent = *indent;
                     let dot_sz = 5.0;
                     let dot_x = content_left + px(indent as f32 * 20.0 + 6.0);
                     let dot_y = block_top + px(((line_h - dot_sz) * 0.5).floor());
@@ -781,6 +792,7 @@ impl Element for WysiwygEditorElement {
                     ));
                 }
                 BlockKind::NumberedList { indent } => {
+                    let indent = *indent;
                     let num_label = format!("{}.", doc.numbered_index_for(idx));
                     let run = TextRun {
                         len: num_label.len(),
@@ -803,7 +815,32 @@ impl Element for WysiwygEditorElement {
                     let mx = content_left + px(indent as f32 * 20.0 + 2.0);
                     markers.push((point(mx, block_top), shaped_num, px(line_h)));
                 }
+                BlockKind::FootnoteDef { id } => {
+                    let label = format!("[{id}]");
+                    let marker_sz = (typo.font_size * 0.85).round().max(10.0);
+                    let run = TextRun {
+                        len: label.len(),
+                        font: base_font.clone(),
+                        color: as_hsla(theme.text_muted),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let shaped_label = window.text_system().shape_line(
+                        SharedString::from(label),
+                        px(marker_sz),
+                        &[run],
+                        None,
+                    );
+                    let min_gutter = f32::from(shaped_label.width) + 8.0;
+                    if min_gutter > left_gutter {
+                        left_gutter = min_gutter.ceil();
+                    }
+                    let mx = content_left + px(2.0);
+                    markers.push((point(mx, block_top), shaped_label, px(line_h)));
+                }
                 BlockKind::Checklist { indent, checked } => {
+                    let (indent, checked) = (*indent, *checked);
                     let box_size = typo.font_size.clamp(13.0, 20.0).round();
                     let box_x = content_left + px(indent as f32 * 20.0 + 2.0);
                     let box_y = block_top + px(((line_h - box_size) * 0.5).floor());
@@ -1150,6 +1187,17 @@ impl Element for WysiwygEditorElement {
                         }
                     }
                 }
+                for fn_ref in &block.footnote_refs {
+                    for r in lob.span_rects(fn_ref.range.start, fn_ref.range.end) {
+                        let clipped = r.intersect(&bounds);
+                        if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
+                            region_hitboxes.push((
+                                EditorHitRegion::FootnoteRef { block: b_idx },
+                                window.insert_hitbox(clipped, HitboxBehavior::Normal),
+                            ));
+                        }
+                    }
+                }
             }
         }
         for lob in &snapshot.blocks {
@@ -1412,6 +1460,7 @@ fn block_metrics(
         }
         BlockKind::Blockquote => (body, body_lh, 2.0, 2.0, bw, 15.0),
         BlockKind::DefinitionDesc => (body, body_lh, 1.0, 4.0, bw, 20.0),
+        BlockKind::FootnoteDef { .. } => (body, body_lh, 1.0, 4.0, bw, 28.0),
         BlockKind::CodeBlock { .. } => {
             let sz = (body * 0.90).round().max(11.0);
             (sz, (sz * 1.45).round(), 10.0, 10.0, bw, 10.0)
@@ -1457,6 +1506,7 @@ fn build_block_runs(
     };
     let mut cuts = Vec::with_capacity(
         2 + block.spans.len() * 2
+            + block.footnote_refs.len() * 2
             + if is_code_block {
                 syntax_tokens.len() * 2
             } else {
@@ -1469,6 +1519,10 @@ fn build_block_runs(
     for s in &block.spans {
         cuts.push(s.range.start);
         cuts.push(s.range.end);
+    }
+    for r in &block.footnote_refs {
+        cuts.push(r.range.start.min(text.len()));
+        cuts.push(r.range.end.min(text.len()));
     }
     if is_code_block {
         for tok in syntax_tokens {
@@ -1490,6 +1544,7 @@ fn build_block_runs(
     let is_checked = matches!(block.kind, BlockKind::Checklist { checked: true, .. });
     let is_quote = block.kind == BlockKind::Blockquote;
     let mut span_ix = 0usize;
+    let mut fn_ix = 0usize;
     let mut tok_ix = 0usize;
     let mut match_ix = 0usize;
 
@@ -1510,6 +1565,17 @@ fn build_block_runs(
                 .spans
                 .get(span_ix)
                 .filter(|sp| sp.range.start <= s && sp.range.end >= e)
+        };
+        let is_footnote_ref = if is_code_block {
+            false
+        } else {
+            while fn_ix < block.footnote_refs.len() && block.footnote_refs[fn_ix].range.end <= s {
+                fn_ix += 1;
+            }
+            block
+                .footnote_refs
+                .get(fn_ix)
+                .is_some_and(|r| r.range.start <= s && r.range.end >= e)
         };
         let marks = span.map_or(InlineMarks::NONE, |sp| sp.marks);
         let has_link = !is_code_block && span.is_some_and(|sp| sp.link.is_some());
@@ -1544,10 +1610,10 @@ fn build_block_runs(
             FontStyle::Normal
         };
         if !is_code_block {
-            if marks.contains(InlineMarks::SUBSCRIPT) {
-                font.features = gpui_kit::FontFeatures(Arc::new(vec![("subs".to_owned(), 1)]));
-            } else if marks.contains(InlineMarks::SUPERSCRIPT) {
+            if is_footnote_ref || marks.contains(InlineMarks::SUPERSCRIPT) {
                 font.features = gpui_kit::FontFeatures(Arc::new(vec![("sups".to_owned(), 1)]));
+            } else if marks.contains(InlineMarks::SUBSCRIPT) {
+                font.features = gpui_kit::FontFeatures(Arc::new(vec![("subs".to_owned(), 1)]));
             }
         }
 
@@ -1560,7 +1626,7 @@ fn build_block_runs(
             theme.highlight_text
         } else if is_checked {
             theme.text_checked
-        } else if has_link {
+        } else if has_link || is_footnote_ref {
             theme.link_color
         } else if is_quote {
             theme.text_muted
@@ -1789,42 +1855,55 @@ mod tests {
         // Off-screen point never toggles checkbox and classifies as Outside.
         assert_eq!(snap.hit_test_checkbox(point(px(10.0), px(-5.0))), None);
         assert_eq!(
-            snap.classify_point(point(px(10.0), px(-5.0)), false, |_| false)
+            snap.classify_point(point(px(10.0), px(-5.0)), false, |_| false, |_| false)
                 .0,
             EditorHitRegion::Outside
         );
 
         // Classify point parity across every editor region.
-        let (r_text, _, _) = snap.classify_point(point(px(40.0), px(18.0)), false, |_| false);
+        let (r_text, _, _) =
+            snap.classify_point(point(px(40.0), px(18.0)), false, |_| false, |_| false);
         assert_eq!(r_text, EditorHitRegion::Text);
         assert_eq!(to_gpui_cursor(r_text.cursor()), CursorStyle::IBeam);
 
-        let (r_link, _, _) = snap.classify_point(point(px(40.0), px(18.0)), true, |_| true);
+        let (r_fn, _, _) =
+            snap.classify_point(point(px(40.0), px(18.0)), true, |_| true, |_| false);
+        assert_eq!(r_fn, EditorHitRegion::FootnoteRef { block: 0 });
+        assert_eq!(to_gpui_cursor(r_fn.cursor()), CursorStyle::PointingHand);
+
+        let (r_link, _, _) =
+            snap.classify_point(point(px(40.0), px(18.0)), true, |_| false, |_| true);
         assert_eq!(r_link, EditorHitRegion::Link { block: 0 });
         assert_eq!(to_gpui_cursor(r_link.cursor()), CursorStyle::PointingHand);
 
         // Ctrl in right margin past glyphs must NOT classify as Link.
-        let (r_margin, _, _) = snap.classify_point(point(px(250.0), px(18.0)), true, |_| true);
+        let (r_margin, _, _) =
+            snap.classify_point(point(px(250.0), px(18.0)), true, |_| false, |_| true);
         assert_eq!(r_margin, EditorHitRegion::GutterOrMargin);
         assert_eq!(to_gpui_cursor(r_margin.cursor()), CursorStyle::IBeam);
 
-        let (r_cb, _, _) = snap.classify_point(point(px(10.0), px(18.0)), false, |_| false);
+        let (r_cb, _, _) =
+            snap.classify_point(point(px(10.0), px(18.0)), false, |_| false, |_| false);
         assert_eq!(r_cb, EditorHitRegion::Checkbox { block: 0 });
         assert_eq!(to_gpui_cursor(r_cb.cursor()), CursorStyle::PointingHand);
 
-        let (r_code, _, _) = snap.classify_point(point(px(40.0), px(58.0)), false, |_| false);
+        let (r_code, _, _) =
+            snap.classify_point(point(px(40.0), px(58.0)), false, |_| false, |_| false);
         assert_eq!(r_code, EditorHitRegion::CodeText);
         assert_eq!(to_gpui_cursor(r_code.cursor()), CursorStyle::IBeam);
 
-        let (r_hr, _, _) = snap.classify_point(point(px(40.0), px(98.0)), false, |_| false);
+        let (r_hr, _, _) =
+            snap.classify_point(point(px(40.0), px(98.0)), false, |_| false, |_| false);
         assert_eq!(r_hr, EditorHitRegion::HorizontalRule { block: 2 });
         assert_eq!(to_gpui_cursor(r_hr.cursor()), CursorStyle::Arrow);
 
-        let (r_sb, _, _) = snap.classify_point(point(px(395.0), px(20.0)), false, |_| false);
+        let (r_sb, _, _) =
+            snap.classify_point(point(px(395.0), px(20.0)), false, |_| false, |_| false);
         assert_eq!(r_sb, EditorHitRegion::Scrollbar);
         assert_eq!(to_gpui_cursor(r_sb.cursor()), CursorStyle::Arrow);
 
-        let (r_empty, _, _) = snap.classify_point(point(px(40.0), px(180.0)), false, |_| false);
+        let (r_empty, _, _) =
+            snap.classify_point(point(px(40.0), px(180.0)), false, |_| false, |_| false);
         assert_eq!(r_empty, EditorHitRegion::EmptyCanvas);
         assert_eq!(to_gpui_cursor(r_empty.cursor()), CursorStyle::IBeam);
     }
@@ -2014,5 +2093,56 @@ mod tests {
             Block::new(BlockKind::DefinitionDesc, "Orphan"),
         ];
         assert!(!is_definition_term(&empty_term, 0));
+    }
+
+    #[test]
+    fn footnote_ref_styling_and_def_metrics() {
+        let theme = Theme::dark();
+        let typo = EditorTypography::from(&AppSettings::default());
+        let (_, _, _, _, _, def_gutter) =
+            block_metrics(&BlockKind::FootnoteDef { id: "1".to_owned() }, &typo);
+        assert!(def_gutter >= 24.0);
+
+        let base_font = Font {
+            family: SharedString::from("System"),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            ..Default::default()
+        };
+        let mono_font = Font {
+            family: SharedString::from("Menlo"),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            ..Default::default()
+        };
+        let mut block = Block::paragraph("See [1].");
+        block.footnote_refs = vec![scratchpad_core::FootnoteRef {
+            id: "1".to_owned(),
+            range: 4..7,
+        }];
+        let (_, runs) = build_block_runs(
+            &block,
+            &base_font,
+            &mono_font,
+            FontWeight::NORMAL,
+            &theme,
+            None,
+            &[],
+            0,
+            0,
+            &[],
+        );
+        let fn_run = runs
+            .iter()
+            .find(|r| r.color == as_hsla(theme.link_color))
+            .expect("footnote ref should use link_color");
+        assert!(
+            fn_run
+                .font
+                .features
+                .0
+                .iter()
+                .any(|(tag, val)| tag == "sups" && *val == 1)
+        );
     }
 }

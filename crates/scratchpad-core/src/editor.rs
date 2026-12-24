@@ -1,11 +1,12 @@
 use crate::markdown::{
     from_markdown, is_closing_code_fence, normalize_line_endings, parse_code_fence,
-    parse_numbered_prefix, serialize_inline, to_markdown, to_plain_text,
+    parse_footnote_def_prefix, parse_numbered_prefix, serialize_inline_with_footnotes, to_markdown,
+    to_plain_text,
 };
 use crate::model::{
     Block, BlockKind, InlineMarks, InlineSpan, MAX_LIST_INDENT, Position, Selection,
-    clamp_to_grapheme_boundary, next_grapheme_boundary, next_word_boundary, prev_grapheme_boundary,
-    prev_word_boundary, utf8_to_utf16, utf16_to_utf8, word_range_at,
+    clamp_to_grapheme_boundary, is_valid_footnote_id, next_grapheme_boundary, next_word_boundary,
+    prev_grapheme_boundary, prev_word_boundary, utf8_to_utf16, utf16_to_utf8, word_range_at,
 };
 use std::ops::Range;
 
@@ -212,6 +213,20 @@ impl SlotDocument {
         self.blocks.get(pos.block)?.link_at(pos.offset)
     }
 
+    pub fn footnote_ref_at(&self, pos: Position) -> Option<&str> {
+        self.blocks.get(pos.block)?.footnote_ref_at(pos.offset)
+    }
+
+    pub fn footnote_ref_at_caret(&self) -> Option<&str> {
+        self.footnote_ref_at(self.selection.head)
+    }
+
+    pub fn find_footnote_def(&self, id: &str) -> Option<usize> {
+        self.blocks
+            .iter()
+            .position(|b| matches!(&b.kind, BlockKind::FootnoteDef { id: def_id } if def_id == id))
+    }
+
     /// Global UTF-16 selection offset across blocks (each block boundary counts as 1 `\n` code unit)
     /// for GPUI `EntityInputHandler` IME interoperability.
     pub fn global_utf16_selection(&self) -> (Range<usize>, bool) {
@@ -388,12 +403,17 @@ impl SlotDocument {
                 self.blocks[b].kind = BlockKind::Paragraph;
             }
             let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+            let replace_range = self.blocks[b].expand_range_for_footnote_refs(off..off);
             let marks = self.active_marks;
             let insert_len = lines[0].len();
-            self.blocks[b].text.insert_str(off, lines[0]);
-            self.blocks[b].update_spans_for_replace(off..off, insert_len, marks, None);
+            self.blocks[b]
+                .text
+                .replace_range(replace_range.clone(), lines[0]);
+            self.blocks[b].update_footnote_refs_for_replace(replace_range.clone(), insert_len);
+            self.blocks[b].update_spans_for_replace(replace_range.clone(), insert_len, marks, None);
             self.recompute_block_counts(b);
-            let new_off = clamp_to_grapheme_boundary(&self.blocks[b].text, off + insert_len);
+            let new_off =
+                clamp_to_grapheme_boundary(&self.blocks[b].text, replace_range.start + insert_len);
             self.selection = Selection::collapsed(Position::new(b, new_off));
             self.dirty = true;
 
@@ -423,16 +443,18 @@ impl SlotDocument {
                 if self.blocks[cur_block].kind == BlockKind::HorizontalRule {
                     self.blocks[cur_block].kind = BlockKind::Paragraph;
                 }
-                self.blocks[cur_block].text.insert_str(cur_off, part);
+                let rr = self.blocks[cur_block].expand_range_for_footnote_refs(cur_off..cur_off);
+                self.blocks[cur_block].text.replace_range(rr.clone(), part);
+                self.blocks[cur_block].update_footnote_refs_for_replace(rr.clone(), part.len());
                 self.blocks[cur_block].update_spans_for_replace(
-                    cur_off..cur_off,
+                    rr.clone(),
                     part.len(),
                     InlineMarks::NONE,
                     None,
                 );
                 self.recompute_block_counts(cur_block);
                 cur_off =
-                    clamp_to_grapheme_boundary(&self.blocks[cur_block].text, cur_off + part.len());
+                    clamp_to_grapheme_boundary(&self.blocks[cur_block].text, rr.start + part.len());
             }
         }
         self.selection = Selection::collapsed(Position::new(cur_block, cur_off));
@@ -617,10 +639,14 @@ impl SlotDocument {
         }
 
         if off > 0 {
-            let prev = prev_grapheme_boundary(&self.blocks[b].text, off);
+            let mut prev = prev_grapheme_boundary(&self.blocks[b].text, off);
+            if let Some(r) = self.blocks[b].footnote_ref_containing_strict(prev) {
+                prev = r.range.start;
+            }
             self.push_undo();
             self.marked_range = None;
             self.blocks[b].text.replace_range(prev..off, "");
+            self.blocks[b].update_footnote_refs_for_replace(prev..off, 0);
             self.blocks[b].update_spans_for_replace(prev..off, 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(Position::new(b, prev));
@@ -716,10 +742,14 @@ impl SlotDocument {
         }
 
         if off < self.blocks[b].text.len() {
-            let next = next_grapheme_boundary(&self.blocks[b].text, off);
+            let mut next = next_grapheme_boundary(&self.blocks[b].text, off);
+            if let Some(r) = self.blocks[b].footnote_ref_containing_strict(next) {
+                next = r.range.end;
+            }
             self.push_undo();
             self.marked_range = None;
             self.blocks[b].text.replace_range(off..next, "");
+            self.blocks[b].update_footnote_refs_for_replace(off..next, 0);
             self.blocks[b].update_spans_for_replace(off..next, 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
             self.dirty = true;
@@ -899,6 +929,7 @@ impl SlotDocument {
                 self.blocks[b].kind = BlockKind::Paragraph;
             }
             self.blocks[b].text.insert_str(off, trimmed);
+            self.blocks[b].update_footnote_refs_for_replace(off..off, trimmed.len());
             self.blocks[b].update_spans_for_replace(
                 off..off,
                 trimmed.len(),
@@ -950,6 +981,7 @@ impl SlotDocument {
                 block.kind = target.clone();
                 if matches!(block.kind, BlockKind::CodeBlock { .. }) {
                     block.spans.clear();
+                    block.footnote_refs.clear();
                 }
             }
         }
@@ -1060,6 +1092,7 @@ impl SlotDocument {
                 _ => {
                     if self.blocks[b].text.starts_with("  ") {
                         self.blocks[b].text.replace_range(0..2, "");
+                        self.blocks[b].update_footnote_refs_for_replace(0..2, 0);
                         self.blocks[b].update_spans_for_replace(0..2, 0, InlineMarks::NONE, None);
                         self.recompute_block_counts(b);
                         if self.selection.anchor.block == b {
@@ -1259,10 +1292,11 @@ impl SlotDocument {
         }
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
-            Position::new(
-                pos.block,
-                prev_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
-            )
+            let mut off = prev_grapheme_boundary(&self.blocks[pos.block].text, pos.offset);
+            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
+                off = r.range.start;
+            }
+            Position::new(pos.block, off)
         } else if pos.block > 0 {
             let prev_b = pos.block - 1;
             Position::new(prev_b, self.blocks[prev_b].text.len())
@@ -1281,10 +1315,11 @@ impl SlotDocument {
         let pos = self.selection.head;
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
-            Position::new(
-                pos.block,
-                next_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
-            )
+            let mut off = next_grapheme_boundary(&self.blocks[pos.block].text, pos.offset);
+            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
+                off = r.range.end;
+            }
+            Position::new(pos.block, off)
         } else if pos.block + 1 < self.blocks.len() {
             Position::new(pos.block + 1, 0)
         } else {
@@ -1296,10 +1331,11 @@ impl SlotDocument {
     pub fn move_word_left(&mut self, extend: bool) {
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
-            Position::new(
-                pos.block,
-                prev_word_boundary(&self.blocks[pos.block].text, pos.offset),
-            )
+            let mut off = prev_word_boundary(&self.blocks[pos.block].text, pos.offset);
+            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
+                off = r.range.start;
+            }
+            Position::new(pos.block, off)
         } else if pos.block > 0 {
             let prev_b = pos.block - 1;
             Position::new(prev_b, self.blocks[prev_b].text.len())
@@ -1313,10 +1349,11 @@ impl SlotDocument {
         let pos = self.selection.head;
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
-            Position::new(
-                pos.block,
-                next_word_boundary(&self.blocks[pos.block].text, pos.offset),
-            )
+            let mut off = next_word_boundary(&self.blocks[pos.block].text, pos.offset);
+            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
+                off = r.range.end;
+            }
+            Position::new(pos.block, off)
         } else if pos.block + 1 < self.blocks.len() {
             Position::new(pos.block + 1, 0)
         } else {
@@ -1414,11 +1451,12 @@ impl SlotDocument {
             let b = &self.blocks[start.block];
             let slice_text = &b.text[start.offset..end.offset];
             let slice_spans = b.slice_spans(start.offset..end.offset);
-            if slice_spans.is_empty() {
+            let slice_fns = b.slice_footnote_refs(start.offset..end.offset);
+            if slice_spans.is_empty() && slice_fns.is_empty() {
                 return Some(slice_text.to_owned());
             }
             let mut out = String::new();
-            serialize_inline(slice_text, &slice_spans, &mut out);
+            serialize_inline_with_footnotes(slice_text, &slice_spans, &slice_fns, &mut out);
             return Some(out);
         }
         let mut sub_blocks = Vec::new();
@@ -1435,6 +1473,7 @@ impl SlotDocument {
             };
             let mut blk = Block::new(block.kind.clone(), &block.text[seg_s..seg_e]);
             blk.spans = block.slice_spans(seg_s..seg_e);
+            blk.footnote_refs = block.slice_footnote_refs(seg_s..seg_e);
             blk.normalize_spans();
             sub_blocks.push(blk);
         }
@@ -1636,9 +1675,17 @@ impl SlotDocument {
                 {
                     Some((BlockKind::DefinitionDesc, 2))
                 }
-                other => parse_numbered_prefix(other)
-                    .filter(|rest| rest.is_empty())
-                    .map(|_| (BlockKind::NumberedList { indent: 0 }, other.len())),
+                other => {
+                    if let Some((id, rest)) = parse_footnote_def_prefix(other)
+                        && rest.is_empty()
+                    {
+                        Some((BlockKind::FootnoteDef { id: id.to_owned() }, other.len()))
+                    } else {
+                        parse_numbered_prefix(other)
+                            .filter(|rest| rest.is_empty())
+                            .map(|_| (BlockKind::NumberedList { indent: 0 }, other.len()))
+                    }
+                }
             }
         };
 
@@ -1650,6 +1697,7 @@ impl SlotDocument {
         self.push_undo();
         self.blocks[block_idx].kind = new_kind;
         self.blocks[block_idx].text.replace_range(0..strip_len, "");
+        self.blocks[block_idx].update_footnote_refs_for_replace(0..strip_len, 0);
         self.blocks[block_idx].update_spans_for_replace(0..strip_len, 0, InlineMarks::NONE, None);
         self.recompute_block_counts(block_idx);
         self.selection = Selection::collapsed(Position::new(block_idx, 0));
@@ -1681,6 +1729,8 @@ impl SlotDocument {
                 self.blocks[block_idx]
                     .text
                     .replace_range(open_bracket..caret, &label_owned);
+                self.blocks[block_idx]
+                    .update_footnote_refs_for_replace(open_bracket..caret, label_owned.len());
                 self.blocks[block_idx].update_spans_for_replace(
                     open_bracket..caret,
                     label_owned.len(),
@@ -1761,6 +1811,8 @@ impl SlotDocument {
             self.blocks[block_idx]
                 .text
                 .replace_range(open_pos..caret, &inner_owned);
+            self.blocks[block_idx]
+                .update_footnote_refs_for_replace(open_pos..caret, inner_owned.len());
             self.blocks[block_idx].update_spans_for_replace(
                 open_pos..caret,
                 inner_owned.len(),
@@ -1792,12 +1844,14 @@ impl SlotDocument {
             return false;
         }
         let url_end = word_start + trimmed.len();
-        // Skip if any span overlapping the URL range carries CODE or an existing link.
-        let blocked = self.blocks[block_idx].spans.iter().any(|sp| {
-            sp.range.start < url_end
-                && sp.range.end > word_start
-                && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
-        });
+        // Skip if any span overlapping the URL range carries CODE or an existing link,
+        // or if it overlaps an atomic footnote reference.
+        let blocked = self.blocks[block_idx].has_footnote_ref_overlapping(word_start..url_end)
+            || self.blocks[block_idx].spans.iter().any(|sp| {
+                sp.range.start < url_end
+                    && sp.range.end > word_start
+                    && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
+            });
         if blocked {
             return false;
         }
@@ -1825,28 +1879,28 @@ impl SlotDocument {
         let (start, end) = self.selection.ordered();
         if start.block == end.block {
             let b = start.block;
-            self.blocks[b]
-                .text
-                .replace_range(start.offset..end.offset, "");
-            self.blocks[b].update_spans_for_replace(
-                start.offset..end.offset,
-                0,
-                InlineMarks::NONE,
-                None,
-            );
+            let range = self.blocks[b].expand_range_for_footnote_refs(start.offset..end.offset);
+            self.blocks[b].text.replace_range(range.clone(), "");
+            self.blocks[b].update_footnote_refs_for_replace(range.clone(), 0);
+            self.blocks[b].update_spans_for_replace(range.clone(), 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
-            self.selection = Selection::collapsed(start);
+            self.selection = Selection::collapsed(Position::new(b, range.start));
             return;
         }
 
         // Preserve right suffix of end block, remove intermediate blocks, merge into start block.
-        let right_tail_text = self.blocks[end.block].text[end.offset..].to_owned();
-        let right_tail_spans =
-            self.blocks[end.block].slice_spans(end.offset..self.blocks[end.block].text.len());
+        let end_off = self.blocks[end.block]
+            .expand_range_for_footnote_refs(0..end.offset)
+            .end;
+        let end_len = self.blocks[end.block].text.len();
+        let right_tail_text = self.blocks[end.block].text[end_off..].to_owned();
+        let right_tail_spans = self.blocks[end.block].slice_spans(end_off..end_len);
+        let right_tail_fns = self.blocks[end.block].slice_footnote_refs(end_off..end_len);
         let tail_block = Block {
             kind: BlockKind::Paragraph,
             text: right_tail_text,
             spans: right_tail_spans,
+            footnote_refs: right_tail_fns,
             word_count: 0,
             char_count: 0,
         };
@@ -1857,23 +1911,32 @@ impl SlotDocument {
 
         let sb = start.block;
         let old_len = self.blocks[sb].text.len();
-        self.blocks[sb].text.truncate(start.offset);
-        self.blocks[sb].update_spans_for_replace(start.offset..old_len, 0, InlineMarks::NONE, None);
+        let start_off = self.blocks[sb]
+            .expand_range_for_footnote_refs(start.offset..old_len)
+            .start;
+        self.blocks[sb].text.truncate(start_off);
+        self.blocks[sb].update_footnote_refs_for_replace(start_off..old_len, 0);
+        self.blocks[sb].update_spans_for_replace(start_off..old_len, 0, InlineMarks::NONE, None);
         if self.blocks[sb].kind == BlockKind::HorizontalRule {
             self.blocks[sb].kind = BlockKind::Paragraph;
         }
         self.blocks[sb].append_from(&tail_block);
         self.recompute_block_counts(sb);
-        self.selection = Selection::collapsed(Position::new(sb, start.offset));
+        self.selection = Selection::collapsed(Position::new(sb, start_off));
     }
 
     fn split_block_at(&mut self, block_idx: usize, offset: usize, next_kind: BlockKind) {
         let len = self.blocks[block_idx].text.len();
-        let off = clamp_to_grapheme_boundary(&self.blocks[block_idx].text, offset);
+        let off = self.blocks[block_idx].snap_out_of_footnote_ref(clamp_to_grapheme_boundary(
+            &self.blocks[block_idx].text,
+            offset,
+        ));
         let right_text = self.blocks[block_idx].text[off..].to_owned();
         let right_spans = self.blocks[block_idx].slice_spans(off..len);
+        let right_fns = self.blocks[block_idx].slice_footnote_refs(off..len);
 
         self.blocks[block_idx].text.truncate(off);
+        self.blocks[block_idx].update_footnote_refs_for_replace(off..len, 0);
         self.blocks[block_idx].update_spans_for_replace(off..len, 0, InlineMarks::NONE, None);
         self.recompute_block_counts(block_idx);
 
@@ -1881,6 +1944,7 @@ impl SlotDocument {
             kind: next_kind,
             text: right_text,
             spans: right_spans,
+            footnote_refs: right_fns,
             word_count: 0,
             char_count: 0,
         };
@@ -2003,7 +2067,8 @@ impl SlotDocument {
 
     fn clamp_position(&self, pos: Position) -> Position {
         let b = pos.block.min(self.blocks.len() - 1);
-        let off = clamp_to_grapheme_boundary(&self.blocks[b].text, pos.offset);
+        let off = self.blocks[b]
+            .snap_out_of_footnote_ref(clamp_to_grapheme_boundary(&self.blocks[b].text, pos.offset));
         Position::new(b, off)
     }
 
@@ -2027,6 +2092,43 @@ impl SlotDocument {
             if block.kind == BlockKind::HorizontalRule {
                 assert!(block.text.is_empty(), "HR block {i} must have empty text");
                 assert!(block.spans.is_empty(), "HR block {i} must have no spans");
+                assert!(
+                    block.footnote_refs.is_empty(),
+                    "HR block {i} must have no footnote refs"
+                );
+            }
+            if let BlockKind::FootnoteDef { ref id } = block.kind {
+                assert!(
+                    is_valid_footnote_id(id),
+                    "invalid FootnoteDef id {id:?} in block {i}"
+                );
+            }
+            let mut prev_fn_end = 0usize;
+            for r in &block.footnote_refs {
+                assert!(
+                    is_valid_footnote_id(&r.id),
+                    "invalid FootnoteRef id {:?} in block {i}",
+                    r.id
+                );
+                assert!(
+                    r.range.start < r.range.end && r.range.end <= block.text.len(),
+                    "footnote ref range OOB in block {i}"
+                );
+                assert!(
+                    block.text.is_char_boundary(r.range.start)
+                        && block.text.is_char_boundary(r.range.end),
+                    "footnote ref not on UTF-8 boundary in block {i}"
+                );
+                assert!(
+                    r.range.start >= prev_fn_end,
+                    "overlapping/unsorted footnote refs in block {i}"
+                );
+                assert_eq!(
+                    &block.text[r.range.clone()],
+                    format!("[{}]", r.id),
+                    "footnote ref text mismatch in block {i}"
+                );
+                prev_fn_end = r.range.end;
             }
             let mut prev_end = 0usize;
             for span in &block.spans {
@@ -2045,6 +2147,16 @@ impl SlotDocument {
                 if span.marks.contains(InlineMarks::CODE) {
                     assert_eq!(span.marks, InlineMarks::CODE);
                     assert!(span.link.is_none());
+                    assert!(
+                        !block.has_footnote_ref_overlapping(span.range.clone()),
+                        "CODE overlaps FootnoteRef in block {i}"
+                    );
+                }
+                if span.link.is_some() {
+                    assert!(
+                        !block.has_footnote_ref_overlapping(span.range.clone()),
+                        "Link overlaps FootnoteRef in block {i}"
+                    );
                 }
                 assert!(
                     !(span.marks.contains(InlineMarks::SUBSCRIPT)
@@ -2074,6 +2186,12 @@ impl SlotDocument {
                 clamp_to_grapheme_boundary(&self.blocks[pos.block].text, pos.offset),
                 pos.offset,
                 "selection offset not on grapheme boundary"
+            );
+            assert!(
+                self.blocks[pos.block]
+                    .footnote_ref_containing_strict(pos.offset)
+                    .is_none(),
+                "selection offset inside atomic FootnoteRef"
             );
         }
         if let Some((b_idx, ref mr)) = self.marked_range {
@@ -2138,6 +2256,7 @@ fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {
         | (BlockKind::NumberedList { .. }, BlockKind::NumberedList { .. })
         | (BlockKind::Checklist { .. }, BlockKind::Checklist { .. }) => true,
         (BlockKind::Heading(x), BlockKind::Heading(y)) => x == y,
+        (BlockKind::FootnoteDef { id: x }, BlockKind::FootnoteDef { id: y }) => x == y,
         (BlockKind::CodeBlock { .. }, BlockKind::CodeBlock { .. }) => true,
         _ => false,
     }
@@ -2153,6 +2272,12 @@ fn apply_mark_to_block_range(
     for s in &block.spans {
         boundaries.push(s.range.start);
         boundaries.push(s.range.end);
+    }
+    if enable && mark == InlineMarks::CODE {
+        for r in &block.footnote_refs {
+            boundaries.push(r.range.start);
+            boundaries.push(r.range.end);
+        }
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -2178,8 +2303,10 @@ fn apply_mark_to_block_range(
         if s >= range.start && e <= range.end {
             if enable {
                 if mark == InlineMarks::CODE {
-                    marks = InlineMarks::CODE;
-                    link = None;
+                    if !block.has_footnote_ref_overlapping(s..e) {
+                        marks = InlineMarks::CODE;
+                        link = None;
+                    }
                 } else {
                     marks = marks.insert_exclusive(mark);
                 }
@@ -2205,6 +2332,10 @@ fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, url: &str) 
         boundaries.push(s.range.start);
         boundaries.push(s.range.end);
     }
+    for r in &block.footnote_refs {
+        boundaries.push(r.range.start);
+        boundaries.push(r.range.end);
+    }
     boundaries.sort_unstable();
     boundaries.dedup();
 
@@ -2225,7 +2356,7 @@ fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, url: &str) 
             .filter(|sp| sp.range.start <= s && sp.range.end >= e);
         let mut marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
-        if s >= range.start && e <= range.end {
+        if s >= range.start && e <= range.end && !block.has_footnote_ref_overlapping(s..e) {
             marks = marks.difference(InlineMarks::CODE);
             link = Some(url.to_owned());
         }
