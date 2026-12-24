@@ -1449,17 +1449,26 @@ impl ScratchpadView {
         }
     }
 
+    fn handle_edit_outcome(
+        &mut self,
+        outcome: scratchpad_core::EditOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome.mutated {
+            self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
+        }
+    }
+
     fn handle_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_open_popover() {
             self.commit_popover(window, cx);
             return;
         }
         let outcome = self.workspace.active_mut().insert_newline();
-        if outcome.mutated {
-            self.on_mutated(window, cx);
-        } else if outcome.limit_exceeded {
-            self.set_status("Tab reached the 16 MB limit.", cx);
-        }
+        self.handle_edit_outcome(outcome, window, cx);
     }
 
     fn handle_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
@@ -1508,11 +1517,7 @@ impl ScratchpadView {
             return;
         }
         let outcome = self.workspace.active_mut().paste_plain_text(&text);
-        if outcome.mutated {
-            self.on_mutated(window, cx);
-        } else if outcome.limit_exceeded {
-            self.set_status("Tab reached the 16 MB limit.", cx);
-        }
+        self.handle_edit_outcome(outcome, window, cx);
     }
 
     fn handle_paste_raw(&mut self, _: &PasteRaw, window: &mut Window, cx: &mut Context<Self>) {
@@ -1523,11 +1528,7 @@ impl ScratchpadView {
             return;
         }
         let outcome = self.workspace.active_mut().paste_raw_text(&text);
-        if outcome.mutated {
-            self.on_mutated(window, cx);
-        } else if outcome.limit_exceeded {
-            self.set_status("Tab reached the 16 MB limit.", cx);
-        }
+        self.handle_edit_outcome(outcome, window, cx);
     }
 
     fn write_clipboard(&self, text: &str, cx: &mut Context<Self>) {
@@ -1719,11 +1720,7 @@ impl EntityInputHandler for ScratchpadView {
             .workspace
             .active_mut()
             .replace_global_utf16_range(range_utf16, new_text);
-        if outcome.mutated {
-            self.on_mutated(window, cx);
-        } else if outcome.limit_exceeded {
-            self.set_status("Tab reached the 16 MB limit.", cx);
-        }
+        self.handle_edit_outcome(outcome, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1741,11 +1738,7 @@ impl EntityInputHandler for ScratchpadView {
             .workspace
             .active_mut()
             .replace_and_mark_global_utf16_range(range_utf16, new_text, new_selected_range_utf16);
-        if outcome.mutated {
-            self.on_mutated(window, cx);
-        } else if outcome.limit_exceeded {
-            self.set_status("Tab reached the 16 MB limit.", cx);
-        }
+        self.handle_edit_outcome(outcome, window, cx);
     }
 
     fn bounds_for_range(
@@ -2026,9 +2019,8 @@ impl Render for ScratchpadView {
             }))
             .on_action(cx.listener(Self::handle_enter))
             .on_action(cx.listener(|v, _: &SoftBreak, w, cx| {
-                if v.workspace.active_mut().insert_soft_break().mutated {
-                    v.on_mutated(w, cx);
-                }
+                let outcome = v.workspace.active_mut().insert_soft_break();
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &MoveLeft, w, cx| {
                 v.cancel_pointer_gesture(CancelReason::KeyboardNav { extend: false });
@@ -2133,32 +2125,53 @@ impl Render for ScratchpadView {
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleBold, w, cx| {
-                if v.workspace.active_mut().toggle_mark(InlineMarks::BOLD) {
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_mark_checked(InlineMarks::BOLD);
+                if outcome.mutated {
                     v.on_mutated(w, cx);
+                } else if outcome.limit_exceeded {
+                    v.set_status("Tab reached the 16 MB limit.", cx);
                 } else {
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleItalic, w, cx| {
-                if v.workspace.active_mut().toggle_mark(InlineMarks::ITALIC) {
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_mark_checked(InlineMarks::ITALIC);
+                if outcome.mutated {
                     v.on_mutated(w, cx);
+                } else if outcome.limit_exceeded {
+                    v.set_status("Tab reached the 16 MB limit.", cx);
                 } else {
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleStrike, w, cx| {
-                if v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_mark(InlineMarks::STRIKETHROUGH)
-                {
+                    .toggle_mark_checked(InlineMarks::STRIKETHROUGH);
+                if outcome.mutated {
                     v.on_mutated(w, cx);
+                } else if outcome.limit_exceeded {
+                    v.set_status("Tab reached the 16 MB limit.", cx);
                 } else {
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleCode, w, cx| {
-                if v.workspace.active_mut().toggle_mark(InlineMarks::CODE) {
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_mark_checked(InlineMarks::CODE);
+                if outcome.mutated {
                     v.on_mutated(w, cx);
+                } else if outcome.limit_exceeded {
+                    v.set_status("Tab reached the 16 MB limit.", cx);
                 } else {
                     cx.notify();
                 }
@@ -2169,49 +2182,56 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Heading1, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::Heading(1));
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::Heading(1));
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading2, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::Heading(2));
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::Heading(2));
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading3, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::Heading(3));
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::Heading(3));
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Paragraph, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::Paragraph);
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::Paragraph);
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &BulletList, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::BulletList { indent: 0 });
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::BulletList { indent: 0 });
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &NumberedList, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::NumberedList { indent: 0 });
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::NumberedList { indent: 0 });
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Checklist, w, cx| {
-                v.workspace
-                    .active_mut()
-                    .toggle_block_kind(BlockKind::Checklist {
-                        indent: 0,
-                        checked: false,
-                    });
-                v.on_mutated(w, cx);
+                let outcome =
+                    v.workspace
+                        .active_mut()
+                        .toggle_block_kind_checked(BlockKind::Checklist {
+                            indent: 0,
+                            checked: false,
+                        });
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleChecklistOrOpenLink, w, cx| {
                 if let Some(id) = v.workspace.active().footnote_ref_at_caret() {
@@ -2237,21 +2257,22 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Blockquote, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::Blockquote);
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::Blockquote);
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleCodeBlock, w, cx| {
-                v.workspace
+                let outcome = v
+                    .workspace
                     .active_mut()
-                    .toggle_block_kind(BlockKind::CodeBlock { language: None });
-                v.on_mutated(w, cx);
+                    .toggle_block_kind_checked(BlockKind::CodeBlock { language: None });
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Indent, w, cx| {
-                if v.workspace.active_mut().indent() {
-                    v.on_mutated(w, cx);
-                }
+                let outcome = v.workspace.active_mut().indent_checked();
+                v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Outdent, w, cx| {
                 if v.workspace.active_mut().outdent() {

@@ -219,6 +219,10 @@ fn serialize_paragraph_text_with_footnotes(
     }
     let mut rendered = String::with_capacity(text.len() + 8);
     serialize_inline_with_footnotes(text, spans, footnote_refs, &mut rendered);
+    if let Some((id, _)) = parse_footnote_def_prefix(&rendered) {
+        let colon_pos = 2 + id.len() + 1;
+        rendered.insert(colon_pos, '\\');
+    }
     // Shift any line matching `\*(block_prefix)` up by one backslash so `parse_line` inverts it bijectively.
     if needs_leading_block_escape(&rendered) {
         out.push('\\');
@@ -685,7 +689,11 @@ pub fn parse_numbered_prefix(s: &str) -> Option<&str> {
 
 pub fn parse_footnote_def_prefix(s: &str) -> Option<(&str, &str)> {
     let after_open = s.strip_prefix("[^")?;
-    let close_rel = after_open.find(']')?;
+    let close_rel = after_open
+        .as_bytes()
+        .iter()
+        .take(65)
+        .position(|&b| b == b']')?;
     let id = &after_open[..close_rel];
     if !is_valid_footnote_id(id) {
         return None;
@@ -746,6 +754,7 @@ fn parse_inline_with_footnotes(raw: &str) -> (String, Vec<InlineSpan>, Vec<Footn
 struct InlineScanCache {
     angle_fail_until: usize,
     link_skip_until: usize,
+    next_url_breaker: usize,
     no_close_bold: bool,
     no_close_strike: bool,
     no_close_eq: bool,
@@ -760,6 +769,7 @@ impl InlineScanCache {
         Self {
             angle_fail_until: 0,
             link_skip_until: 0,
+            next_url_breaker: 0,
             no_close_bold: false,
             no_close_strike: false,
             no_close_eq: false,
@@ -768,6 +778,31 @@ impl InlineScanCache {
             no_close_tilde: false,
             tick_runs: None,
         }
+    }
+
+    fn next_url_breaker(&mut self, src: &str, from: usize) -> usize {
+        if self.next_url_breaker >= from {
+            return self.next_url_breaker;
+        }
+        let bytes = src.as_bytes();
+        let mut k = from;
+        while k < bytes.len() {
+            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                let esc = src[k + 1..].chars().next().unwrap();
+                if esc == '\0' || esc.is_control() || esc.is_whitespace() {
+                    break;
+                }
+                k += 1 + esc.len_utf8();
+                continue;
+            }
+            let ch = src[k..].chars().next().unwrap();
+            if ch == ')' || ch == '\0' || ch.is_control() || ch.is_whitespace() {
+                break;
+            }
+            k += ch.len_utf8();
+        }
+        self.next_url_breaker = k;
+        k
     }
 
     fn ensure_tick_runs(&mut self, bytes: &[u8]) -> &std::collections::HashMap<usize, Vec<usize>> {
@@ -808,7 +843,7 @@ fn parse_inline_segment(
             let next_ch = src[i + 1..].chars().next().unwrap();
             if matches!(
                 next_ch,
-                '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')' | '<' | '=' | '^'
+                '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')' | '<' | '=' | '^' | ':'
             ) {
                 let start = out_text.len();
                 out_text.push(next_ch);
@@ -876,7 +911,7 @@ fn parse_inline_segment(
 
         // Link: [label](url) (checked before footnote ref so `[^1](url)` parses as a link).
         if bytes[i] == b'[' && active_link.is_none() && i >= cache.link_skip_until {
-            match parse_link_at_bounded(&src[i..]) {
+            match parse_link_at_bounded(src, i, &mut cache) {
                 Ok((label, url, total_consumed)) => {
                     parse_inline_segment(
                         label,
@@ -1204,8 +1239,13 @@ fn parse_angle_autolink_at_bounded(s: &str) -> Result<(&str, String, usize), usi
             if crate::editor::is_safe_url(inner) {
                 return Ok((inner, inner.to_owned(), i + 1));
             }
-            if is_valid_autolink_email(inner) {
-                return Ok((inner, format!("mailto:{inner}"), i + 1));
+            if inner.len().saturating_add("mailto:".len()) <= crate::MAX_URL_BYTES
+                && is_valid_autolink_email(inner)
+            {
+                let mailto = format!("mailto:{inner}");
+                if crate::editor::is_safe_url(&mailto) {
+                    return Ok((inner, mailto, i + 1));
+                }
             }
             return Err(i + 1);
         }
@@ -1217,7 +1257,12 @@ fn parse_angle_autolink_at_bounded(s: &str) -> Result<(&str, String, usize), usi
     Err(bytes.len())
 }
 
-fn parse_link_at_bounded(s: &str) -> Result<(&str, String, usize), usize> {
+fn parse_link_at_bounded<'a>(
+    src: &'a str,
+    start: usize,
+    cache: &mut InlineScanCache,
+) -> Result<(&'a str, String, usize), usize> {
+    let s = &src[start..];
     debug_assert!(s.starts_with('['));
     let bytes = s.as_bytes();
     let mut i = 1;
@@ -1239,28 +1284,69 @@ fn parse_link_at_bounded(s: &str) -> Result<(&str, String, usize), usize> {
     if cb == 1 || bytes.get(cb + 1) != Some(&b'(') {
         return Err(cb + 1);
     }
-    let mut j = cb + 2;
-    let mut url = String::new();
-    while j < bytes.len() {
-        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-            let Some(ch) = s[j + 1..].chars().next() else {
-                return Err(bytes.len());
+    let url_start = start + cb + 2;
+    let breaker = cache.next_url_breaker(src, url_start);
+    if breaker >= src.len() {
+        return Err(s.len());
+    }
+    if src.as_bytes()[breaker] != b')' {
+        return Err(cb + 1);
+    }
+    let raw_url = &src[url_start..breaker];
+    if raw_url.is_empty() || raw_url.len() > crate::MAX_URL_BYTES {
+        return Err(cb + 1);
+    }
+    // Check scheme prefix on stack buffer before allocating unescaped URL string.
+    let mut prefix = [0u8; 9];
+    let mut p_len = 0usize;
+    let mut j = 0usize;
+    let raw_bytes = raw_url.as_bytes();
+    while j < raw_bytes.len() && p_len < prefix.len() {
+        if raw_bytes[j] == b'\\' && j + 1 < raw_bytes.len() {
+            let Some(ch) = raw_url[j + 1..].chars().next() else {
+                return Err(cb + 1);
             };
-            url.push(ch);
+            let mut buf = [0u8; 4];
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                if p_len < prefix.len() {
+                    prefix[p_len] = b;
+                    p_len += 1;
+                }
+            }
             j += 1 + ch.len_utf8();
             continue;
         }
-        if bytes[j] == b')' {
-            if url.is_empty() || !crate::editor::is_safe_url(&url) {
+        prefix[p_len] = raw_bytes[j];
+        p_len += 1;
+        j += 1;
+    }
+    let prefix_slice = &prefix[..p_len];
+    let has_scheme = (prefix_slice.starts_with(b"https://") && p_len > 8)
+        || (prefix_slice.starts_with(b"http://") && p_len > 7)
+        || (prefix_slice.starts_with(b"mailto:") && p_len > 7);
+    if !has_scheme {
+        return Err(cb + 1);
+    }
+
+    let mut url = String::with_capacity(raw_url.len());
+    let mut k = 0usize;
+    while k < raw_bytes.len() {
+        if raw_bytes[k] == b'\\' && k + 1 < raw_bytes.len() {
+            let Some(ch) = raw_url[k + 1..].chars().next() else {
                 return Err(cb + 1);
-            }
-            return Ok((&s[1..cb], url, j + 1));
+            };
+            url.push(ch);
+            k += 1 + ch.len_utf8();
+            continue;
         }
-        let Some(ch) = s[j..].chars().next() else {
-            return Err(bytes.len());
+        let Some(ch) = raw_url[k..].chars().next() else {
+            return Err(cb + 1);
         };
         url.push(ch);
-        j += ch.len_utf8();
+        k += ch.len_utf8();
     }
-    Err(bytes.len())
+    if !crate::editor::is_safe_url(&url) {
+        return Err(cb + 1);
+    }
+    Ok((&s[1..cb], url, (breaker - start) + 1))
 }

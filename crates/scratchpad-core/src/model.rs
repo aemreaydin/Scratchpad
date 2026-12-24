@@ -209,6 +209,7 @@ impl Block {
             || len == 0
         {
             self.spans.clear();
+            self.footnote_refs.clear();
             return;
         }
 

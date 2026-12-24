@@ -988,6 +988,10 @@ fn parser_dos_linear_scanners_and_max_doc_bytes() {
     let _ = from_markdown(&"<".repeat(200_000));
     // Finding 1: 500 KiB of unclosed "[^" must stay O(n), never O(n^2).
     let _ = from_markdown(&"[^".repeat(250_000));
+    // Review #2 Finding 1: 400 KiB of "[a](" + ")" must stay O(n) with zero churn.
+    let mut bad_links = "[a](".repeat(100_000);
+    bad_links.push(')');
+    let _ = from_markdown(&bad_links);
     assert!(
         start.elapsed().as_secs_f32() < 5.0,
         "pathological parser inputs too slow: {:?}",
@@ -1102,4 +1106,166 @@ fn review_fixes_code_fence_footnote_multiblock_link_and_url_cap() {
     assert!(scratchpad_core::editor::is_safe_url(&ok_url));
     let long_url = format!("https://example.com/{}", "a".repeat(8192));
     assert!(!scratchpad_core::editor::is_safe_url(&long_url));
+}
+
+#[test]
+fn review2_undo_limits_live_triggers_footnotes_and_email_cap() {
+    use scratchpad_core::{LineAffinity, MAX_DOC_BYTES, MAX_URL_BYTES, Position};
+
+    // Finding 2a: CheckedEdit + secondary undo on >8 MiB doc with undo_stack.len() < 256.
+    let mut big = SlotDocument::new();
+    let nine_mib = "x".repeat(9 * 1024 * 1024);
+    assert!(big.paste_raw_text(&nine_mib).mutated);
+    assert!(big.insert_newline().mutated);
+    assert!(big.paste_raw_text("---foo").mutated);
+    big.set_selection_range(
+        Position::new(1, 3),
+        Position::new(1, 6),
+        LineAffinity::Downstream,
+    );
+    let hr = big.insert_newline();
+    assert!(hr.mutated && hr.trigger_fired);
+    assert_eq!(big.blocks()[1].kind, BlockKind::HorizontalRule);
+    assert!(big.undo());
+    assert_eq!(big.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(big.blocks()[1].text, "---");
+    assert!(big.undo());
+    assert_eq!(big.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(big.blocks()[1].text, "---foo");
+    big.assert_invariants();
+
+    // Finding 2b: Same when undo_stack is at MAX_UNDO_ENTRIES (256) — no order inversion.
+    let mut full_undo = SlotDocument::new();
+    for _ in 0..260 {
+        assert!(full_undo.insert_text("a").mutated);
+    }
+    assert!(full_undo.insert_newline().mutated);
+    assert!(full_undo.paste_raw_text(&nine_mib).mutated);
+    assert!(full_undo.insert_newline().mutated);
+    assert!(full_undo.paste_raw_text("---foo").mutated);
+    full_undo.set_selection_range(
+        Position::new(2, 3),
+        Position::new(2, 6),
+        LineAffinity::Downstream,
+    );
+    let hr2 = full_undo.insert_newline();
+    assert!(hr2.mutated && hr2.trigger_fired);
+    assert_eq!(full_undo.blocks()[2].kind, BlockKind::HorizontalRule);
+    assert!(full_undo.undo());
+    assert_eq!(full_undo.blocks()[2].kind, BlockKind::Paragraph);
+    assert_eq!(full_undo.blocks()[2].text, "---");
+    assert!(full_undo.undo());
+    assert_eq!(full_undo.blocks()[2].kind, BlockKind::Paragraph);
+    assert_eq!(full_undo.blocks()[2].text, "---foo");
+    full_undo.assert_invariants();
+
+    // Finding 2c: Rejected insert_newline (triggering secondary undo branch) at MAX_DOC_BYTES
+    // with 256 undo entries must not leak an intermediate snapshot onto undo_stack.
+    let mut cap_undo = SlotDocument::new();
+    for _ in 0..260 {
+        assert!(cap_undo.insert_text("a").mutated);
+    }
+    let filler_len = MAX_DOC_BYTES - cap_undo.to_markdown().len() - 6; // "z" + "\n" + "\\```"
+    assert!(cap_undo.paste_raw_text(&"b".repeat(filler_len)).mutated);
+    assert!(cap_undo.insert_text("z").mutated);
+    assert!(cap_undo.insert_newline().mutated);
+    let pre_fence_len = cap_undo.to_markdown().len();
+    assert!(cap_undo.paste_raw_text("```").mutated);
+    let at_cap_len = cap_undo.to_markdown().len();
+    assert_eq!(at_cap_len, MAX_DOC_BYTES);
+    let rejected_nl = cap_undo.insert_newline();
+    assert!(!rejected_nl.mutated && rejected_nl.limit_exceeded);
+    assert_eq!(cap_undo.to_markdown().len(), MAX_DOC_BYTES);
+    assert!(cap_undo.undo());
+    assert_eq!(cap_undo.to_markdown().len(), pre_fence_len);
+    cap_undo.assert_invariants();
+
+    // Finding 3: Live block trigger at MAX_DOC_BYTES (serialized "\[\] ") must not overflow
+    // via Checklist conversion ("- [ ] " is +1 byte).
+    let mut live_cap = SlotDocument::new();
+    let pad = "a".repeat(MAX_DOC_BYTES - 5);
+    assert!(live_cap.paste_raw_text(&pad).mutated);
+    live_cap.set_cursor(Position::new(0, 0), false);
+    assert!(live_cap.insert_text("[").mutated);
+    assert!(live_cap.insert_text("]").mutated);
+    let sp = live_cap.insert_text(" ");
+    assert!(sp.mutated);
+    assert_eq!(live_cap.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(live_cap.to_markdown().len(), MAX_DOC_BYTES);
+    live_cap.assert_invariants();
+
+    // Finding 4: paste_plain_text URL-wrap LimitExceeded preserves selected prose.
+    let mut wrap_cap = SlotDocument::new();
+    let prose = "selected prose phrase ".repeat(10); // > 200 bytes
+    let wrap_pad = "p".repeat(MAX_DOC_BYTES - prose.len());
+    assert!(wrap_cap.paste_raw_text(&wrap_pad).mutated);
+    assert!(wrap_cap.paste_raw_text(&prose).mutated);
+    wrap_cap.set_selection_range(
+        Position::new(0, wrap_pad.len()),
+        Position::new(0, wrap_pad.len() + prose.len()),
+        LineAffinity::Downstream,
+    );
+    let wrap_res = wrap_cap.paste_plain_text("https://example.com/wrap");
+    assert!(!wrap_res.mutated && wrap_res.limit_exceeded);
+    assert!(wrap_cap.blocks()[0].text.ends_with(&prose));
+    wrap_cap.assert_invariants();
+
+    // Finding 4: checked helpers report limit_exceeded at cap.
+    wrap_cap.select_all();
+    let tb = wrap_cap.toggle_block_kind_checked(BlockKind::Checklist {
+        indent: 0,
+        checked: false,
+    });
+    assert!(!tb.mutated && tb.limit_exceeded);
+    let tm = wrap_cap.toggle_mark_checked(InlineMarks::BOLD);
+    assert!(!tm.mutated && tm.limit_exceeded);
+    wrap_cap.set_cursor(Position::new(0, 0), false);
+    let ti = wrap_cap.indent_checked();
+    assert!(!ti.mutated && ti.limit_exceeded);
+
+    // Finding 5a: Merging a Paragraph with FootnoteRef into a CodeBlock clears footnote_refs.
+    let mut merge_bs = SlotDocument::from_markdown("```rs\ncode\n```\n[^1] ref");
+    merge_bs.set_cursor(Position::new(1, 0), false);
+    assert!(merge_bs.backspace().mutated);
+    assert!(matches!(
+        merge_bs.blocks()[0].kind,
+        BlockKind::CodeBlock { .. }
+    ));
+    assert!(merge_bs.blocks()[0].footnote_refs.is_empty());
+    merge_bs.assert_invariants();
+
+    let mut merge_del = SlotDocument::from_markdown("```rs\ncode\n```\n[^1] ref");
+    merge_del.set_cursor(Position::new(0, merge_del.blocks()[0].text.len()), false);
+    assert!(merge_del.delete().mutated);
+    assert!(matches!(
+        merge_del.blocks()[0].kind,
+        BlockKind::CodeBlock { .. }
+    ));
+    assert!(merge_del.blocks()[0].footnote_refs.is_empty());
+    merge_del.assert_invariants();
+
+    // Finding 5b: Paragraph starting with atomic FootnoteRef followed by `: hello` or `:`
+    // round-trips as Paragraph (never coerced to FootnoteDef).
+    for sample in ["[^1]: hello", "[^1]:"] {
+        let mut p = SlotDocument::from_markdown("[^1]");
+        p.set_cursor(Position::new(0, p.blocks()[0].text.len()), false);
+        let tail = sample.strip_prefix("[^1]").unwrap();
+        assert!(p.paste_raw_text(tail).mutated);
+        assert_eq!(p.blocks()[0].kind, BlockKind::Paragraph);
+        assert_eq!(p.blocks()[0].footnote_refs.len(), 1);
+        let md = p.to_markdown();
+        let reloaded = from_markdown(&md);
+        assert_eq!(reloaded[0].kind, BlockKind::Paragraph, "md={md:?}");
+        assert_eq!(reloaded[0].footnote_refs.len(), 1, "md={md:?}");
+        assert_eq!(reloaded[0].text, p.blocks()[0].text, "md={md:?}");
+    }
+
+    // Finding 6: Oversized angle-bracket email autolink (> MAX_URL_BYTES with mailto:) is rejected.
+    let long_local = "a".repeat(MAX_URL_BYTES);
+    let email_md = format!("<{long_local}@example.com>");
+    let email_blocks = from_markdown(&email_md);
+    assert!(
+        email_blocks[0].spans.iter().all(|s| s.link.is_none()),
+        "oversized email autolink must not become a link span"
+    );
 }
