@@ -86,7 +86,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => any::<bool>().prop_map(Op::DocStart),
         1 => any::<bool>().prop_map(Op::DocEnd),
         1 => Just(Op::SelectAll),
-        3 => (0u8..4).prop_map(Op::ToggleMark),
+        3 => (0u8..7).prop_map(Op::ToggleMark),
         1 => Just(Op::ClearFormatting),
         1 => Just(Op::ApplyLink("https://example.org/a(b)".to_owned())),
         2 => (0u8..6).prop_map(Op::ToggleBlock),
@@ -146,7 +146,10 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                 0 => InlineMarks::BOLD,
                 1 => InlineMarks::ITALIC,
                 2 => InlineMarks::STRIKETHROUGH,
-                _ => InlineMarks::CODE,
+                3 => InlineMarks::CODE,
+                4 => InlineMarks::HIGHLIGHT,
+                5 => InlineMarks::SUBSCRIPT,
+                _ => InlineMarks::SUPERSCRIPT,
             };
             doc.toggle_mark(m);
         }

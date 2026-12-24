@@ -325,18 +325,226 @@ fn char_inline_marks_and_unimplemented_syntax() {
     assert!(doc.undo());
     assert_eq!(doc.blocks()[0].text, "**hi**");
 
-    // Extended syntax items not yet implemented parse as plain paragraphs.
-    for sample in [
-        "==highlight==",
-        "H~2~O",
-        "X^2^",
-        "term\n: def",
-        "[^1]\n[^1]: note",
-    ] {
+    // Definition lists and footnotes are still deferred to Slices 5 & 6.
+    for sample in ["term\n: def", "[^1]\n[^1]: note"] {
         let b = from_markdown(sample);
         assert!(b.iter().all(|blk| blk.kind == BlockKind::Paragraph));
         assert!(b.iter().all(|blk| blk.spans.is_empty()));
     }
+}
+
+#[test]
+fn inline_marks_highlight_subscript_superscript_roundtrip_and_escaping() {
+    use scratchpad_core::InlineSpan;
+
+    // Basic parse + serialize round-trip.
+    let md = "==highlight== H~2~O X^2^";
+    let blocks = from_markdown(md);
+    assert_eq!(blocks[0].text, "highlight H2O X2");
+    assert_eq!(blocks[0].spans[0].marks, InlineMarks::HIGHLIGHT);
+    assert_eq!(blocks[0].spans[1].marks, InlineMarks::SUBSCRIPT);
+    assert_eq!(blocks[0].spans[2].marks, InlineMarks::SUPERSCRIPT);
+    assert_eq!(to_markdown(&blocks), md);
+
+    // STRIKETHROUGH | SUBSCRIPT ("~~~x~~~") round-trips cleanly.
+    let mut combo = Block::paragraph("x");
+    combo.spans = vec![InlineSpan {
+        range: 0..1,
+        marks: InlineMarks::STRIKETHROUGH.union(InlineMarks::SUBSCRIPT),
+        link: None,
+    }];
+    let combo_md = to_markdown(&[combo.clone()]);
+    assert_eq!(from_markdown(&combo_md), vec![combo]);
+
+    // Existing tilde-fence paragraph still round-trips.
+    let tilde_fence = vec![Block::paragraph("~~~cpp")];
+    assert_eq!(from_markdown(&to_markdown(&tilde_fence)), tilde_fence);
+
+    // Interior/boundary `=` escaping cases.
+    let cases = [
+        Block {
+            kind: BlockKind::Paragraph,
+            text: "foobar".to_owned(),
+            spans: vec![InlineSpan {
+                range: 0..4,
+                marks: InlineMarks::HIGHLIGHT,
+                link: None,
+            }],
+            word_count: 1,
+            char_count: 6,
+        },
+        {
+            let mut b = Block::paragraph("foo=bar");
+            b.spans = vec![InlineSpan {
+                range: 0..4,
+                marks: InlineMarks::HIGHLIGHT,
+                link: None,
+            }];
+            b
+        },
+        {
+            let mut b = Block::paragraph("=");
+            b.spans = vec![InlineSpan {
+                range: 0..1,
+                marks: InlineMarks::HIGHLIGHT,
+                link: None,
+            }];
+            b
+        },
+        {
+            let mut b = Block::paragraph("a=foo");
+            b.spans = vec![InlineSpan {
+                range: 2..5,
+                marks: InlineMarks::HIGHLIGHT,
+                link: None,
+            }];
+            b
+        },
+        {
+            let mut b = Block::paragraph("a=b");
+            b.spans = vec![
+                InlineSpan {
+                    range: 0..2,
+                    marks: InlineMarks::BOLD.union(InlineMarks::HIGHLIGHT),
+                    link: None,
+                },
+                InlineSpan {
+                    range: 2..3,
+                    marks: InlineMarks::HIGHLIGHT,
+                    link: None,
+                },
+            ];
+            b
+        },
+    ];
+    for c in cases {
+        let ser = to_markdown(std::slice::from_ref(&c));
+        assert_eq!(from_markdown(&ser), vec![c], "ser={ser:?}");
+    }
+
+    // Plain "a = b" stays unescaped on disk.
+    let plain_eq = vec![Block::paragraph("a = b")];
+    assert_eq!(to_markdown(&plain_eq), "a = b");
+
+    // \= and \^ unescape cleanly.
+    let escaped = from_markdown(r"a \= b \^ c");
+    assert_eq!(escaped[0].text, "a = b ^ c");
+    assert!(escaped[0].spans.is_empty());
+
+    // SUBSCRIPT/SUPERSCRIPT mutual exclusivity in parse_inline_segment, normalize_spans, toggle_mark.
+    let nested_sub = from_markdown("~H^2^O~");
+    assert!(nested_sub[0].spans.iter().all(|s| {
+        !(s.marks.contains(InlineMarks::SUBSCRIPT) && s.marks.contains(InlineMarks::SUPERSCRIPT))
+    }));
+    let nested_sup = from_markdown("^x~1~^");
+    assert!(nested_sup[0].spans.iter().all(|s| {
+        !(s.marks.contains(InlineMarks::SUBSCRIPT) && s.marks.contains(InlineMarks::SUPERSCRIPT))
+    }));
+
+    let mut both = Block::paragraph("x");
+    both.spans = vec![InlineSpan {
+        range: 0..1,
+        marks: InlineMarks::SUBSCRIPT.union(InlineMarks::SUPERSCRIPT),
+        link: None,
+    }];
+    both.normalize_spans();
+    assert_eq!(both.spans[0].marks, InlineMarks::SUBSCRIPT);
+
+    let mut doc_excl = SlotDocument::from_markdown("abc");
+    doc_excl.select_all();
+    doc_excl.toggle_mark(InlineMarks::SUBSCRIPT);
+    assert_eq!(doc_excl.blocks()[0].spans[0].marks, InlineMarks::SUBSCRIPT);
+    doc_excl.toggle_mark(InlineMarks::SUPERSCRIPT);
+    assert_eq!(
+        doc_excl.blocks()[0].spans[0].marks,
+        InlineMarks::SUPERSCRIPT
+    );
+    doc_excl.assert_invariants();
+}
+
+#[test]
+fn inline_marks_live_triggers_and_guards() {
+    // ==hi==, H~2~O, X^2^ with 1-step Undo.
+    for (input, expected_text, expected_mark) in [
+        ("==hi==", "hi", InlineMarks::HIGHLIGHT),
+        ("H~2~O", "H2O", InlineMarks::SUBSCRIPT),
+        ("X^2^", "X2", InlineMarks::SUPERSCRIPT),
+    ] {
+        let mut doc = SlotDocument::new();
+        for ch in input.chars() {
+            doc.insert_text(&ch.to_string());
+        }
+        assert_eq!(doc.blocks()[0].text, expected_text, "input={input:?}");
+        assert!(
+            doc.blocks()[0]
+                .spans
+                .iter()
+                .any(|s| s.marks.contains(expected_mark)),
+            "input={input:?}"
+        );
+        assert!(doc.undo());
+        assert_ne!(doc.blocks()[0].text, expected_text);
+    }
+
+    // Typing ~~strike~~ keystroke-by-keystroke must NOT hijack at ~~strike~ into subscript.
+    let mut strike = SlotDocument::new();
+    for ch in "~~strike~~".chars() {
+        strike.insert_text(&ch.to_string());
+    }
+    assert_eq!(strike.blocks()[0].text, "strike");
+    assert_eq!(
+        strike.blocks()[0].spans[0].marks,
+        InlineMarks::STRIKETHROUGH
+    );
+
+    // Inline CODE mode suppresses ==, ~, ^ live triggers.
+    let mut in_code = SlotDocument::new();
+    in_code.toggle_mark(InlineMarks::CODE);
+    for ch in "a == b == c ~x~ y^2^".chars() {
+        in_code.insert_text(&ch.to_string());
+    }
+    assert_eq!(in_code.blocks()[0].text, "a == b == c ~x~ y^2^");
+    assert_eq!(in_code.blocks()[0].spans[0].marks, InlineMarks::CODE);
+
+    // URL-contains guard skips triggers inside parenthesized or angle-bracketed URLs.
+    let mut url_paren = SlotDocument::new();
+    for ch in "(https://example.com/~alice/~bob)".chars() {
+        url_paren.insert_text(&ch.to_string());
+    }
+    assert_eq!(
+        url_paren.blocks()[0].text,
+        "(https://example.com/~alice/~bob)"
+    );
+    assert!(url_paren.blocks()[0].spans.is_empty());
+}
+
+#[test]
+fn inline_marks_dos_bounds_normalize_and_delimiters() {
+    use scratchpad_core::InlineSpan;
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let stars = "*".repeat(200_000);
+    let _ = from_markdown(&stars);
+    let tildes = "~".repeat(200_000);
+    let _ = from_markdown(&tildes);
+
+    // 50,000 disjoint spans through normalize_spans().
+    let mut big = Block::paragraph("a".repeat(100_000));
+    big.spans = (0..50_000)
+        .map(|i| InlineSpan {
+            range: (i * 2)..(i * 2 + 1),
+            marks: InlineMarks::BOLD,
+            link: None,
+        })
+        .collect();
+    big.normalize_spans();
+    assert_eq!(big.spans.len(), 50_000);
+    assert!(
+        start.elapsed().as_secs_f32() < 3.0,
+        "normalization/delimiter scan too slow: {:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

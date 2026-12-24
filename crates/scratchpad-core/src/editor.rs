@@ -819,8 +819,10 @@ impl SlotDocument {
                 } else {
                     InlineMarks::CODE
                 };
+            } else if self.active_marks.contains(mark) {
+                self.active_marks = self.active_marks.difference(mark);
             } else {
-                self.active_marks = self.active_marks.difference(InlineMarks::CODE).toggle(mark);
+                self.active_marks = self.active_marks.insert_exclusive(mark);
             }
             return false;
         }
@@ -1651,6 +1653,9 @@ impl SlotDocument {
         if caret == 0 || caret > text.len() {
             return false;
         }
+        if self.active_marks.contains(InlineMarks::CODE) {
+            return false;
+        }
         let before = &text[..caret];
 
         // Link trigger: [label](url)
@@ -1683,19 +1688,37 @@ impl SlotDocument {
             }
         }
 
-        // Delimited inline marks: **bold**, ~~strike~~, `code`, *italic*
-        let rules: [(&str, InlineMarks); 4] = [
+        // Skip inline mark triggers inside any whitespace-delimited token containing a URL scheme.
+        let tok_start = before.rfind(char::is_whitespace).map_or(0, |i| {
+            i + before[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let active_token = &before[tok_start..];
+        let in_url_token = active_token.contains("https://")
+            || active_token.contains("http://")
+            || active_token.contains("mailto:");
+
+        // Delimited inline marks: **bold**, ~~strike~~, ==highlight==, `code`, *italic*, ~sub~, ^sup^
+        let rules: [(&str, InlineMarks); 7] = [
             ("**", InlineMarks::BOLD),
             ("~~", InlineMarks::STRIKETHROUGH),
+            ("==", InlineMarks::HIGHLIGHT),
             ("`", InlineMarks::CODE),
             ("*", InlineMarks::ITALIC),
+            ("~", InlineMarks::SUBSCRIPT),
+            ("^", InlineMarks::SUPERSCRIPT),
         ];
 
         for (delim, mark) in rules {
+            if in_url_token && delim != "`" {
+                continue;
+            }
             if !before.ends_with(delim) || before.len() <= delim.len() * 2 {
                 continue;
             }
             if delim == "*" && before.ends_with("**") {
+                continue;
+            }
+            if delim == "~" && before.ends_with("~~") {
                 continue;
             }
             let search_end = before.len() - delim.len();
@@ -1705,9 +1728,22 @@ impl SlotDocument {
             if delim == "*" && open_pos > 0 && before.as_bytes()[open_pos - 1] == b'*' {
                 continue;
             }
+            if delim == "~" && open_pos > 0 && before.as_bytes()[open_pos - 1] == b'~' {
+                continue;
+            }
+            let overlaps_code = self.blocks[block_idx].spans.iter().any(|sp| {
+                sp.range.start < caret
+                    && sp.range.end > open_pos
+                    && sp.marks.contains(InlineMarks::CODE)
+            });
+            if overlaps_code {
+                continue;
+            }
             let inner = &before[open_pos + delim.len()..search_end];
             if inner.is_empty()
-                || (delim == "*" && (inner.starts_with(' ') || inner.ends_with(' ')))
+                || (matches!(delim, "*" | "==" | "~" | "^")
+                    && (inner.starts_with(char::is_whitespace)
+                        || inner.ends_with(char::is_whitespace)))
             {
                 continue;
             }
@@ -2001,6 +2037,11 @@ impl SlotDocument {
                     assert_eq!(span.marks, InlineMarks::CODE);
                     assert!(span.link.is_none());
                 }
+                assert!(
+                    !(span.marks.contains(InlineMarks::SUBSCRIPT)
+                        && span.marks.contains(InlineMarks::SUPERSCRIPT)),
+                    "mutually exclusive sub/sup marks both set in block {i}"
+                );
                 prev_end = span.range.end;
             }
             let w = block.text.split_whitespace().count();
@@ -2107,16 +2148,20 @@ fn apply_mark_to_block_range(
     boundaries.dedup();
 
     let mut rebuilt = Vec::new();
+    let mut span_ix = 0usize;
     for pair in boundaries.windows(2) {
         let s = pair[0];
         let e = pair[1];
         if s >= e {
             continue;
         }
+        while span_ix < block.spans.len() && block.spans[span_ix].range.end <= s {
+            span_ix += 1;
+        }
         let existing = block
             .spans
-            .iter()
-            .find(|sp| sp.range.start <= s && sp.range.end >= e);
+            .get(span_ix)
+            .filter(|sp| sp.range.start <= s && sp.range.end >= e);
         let mut marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
 
@@ -2126,7 +2171,7 @@ fn apply_mark_to_block_range(
                     marks = InlineMarks::CODE;
                     link = None;
                 } else {
-                    marks = marks.difference(InlineMarks::CODE).union(mark);
+                    marks = marks.insert_exclusive(mark);
                 }
             } else {
                 marks = marks.difference(mark);
@@ -2154,16 +2199,20 @@ fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, url: &str) 
     boundaries.dedup();
 
     let mut rebuilt = Vec::new();
+    let mut span_ix = 0usize;
     for pair in boundaries.windows(2) {
         let s = pair[0];
         let e = pair[1];
         if s >= e {
             continue;
         }
+        while span_ix < block.spans.len() && block.spans[span_ix].range.end <= s {
+            span_ix += 1;
+        }
         let existing = block
             .spans
-            .iter()
-            .find(|sp| sp.range.start <= s && sp.range.end >= e);
+            .get(span_ix)
+            .filter(|sp| sp.range.start <= s && sp.range.end >= e);
         let mut marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
         if s >= range.start && e <= range.end {

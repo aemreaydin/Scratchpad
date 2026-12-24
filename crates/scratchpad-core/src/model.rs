@@ -59,6 +59,9 @@ impl InlineMarks {
     pub const ITALIC: Self = Self(1 << 1);
     pub const STRIKETHROUGH: Self = Self(1 << 2);
     pub const CODE: Self = Self(1 << 3);
+    pub const HIGHLIGHT: Self = Self(1 << 4);
+    pub const SUBSCRIPT: Self = Self(1 << 5);
+    pub const SUPERSCRIPT: Self = Self(1 << 6);
 
     pub const fn is_empty(self) -> bool {
         self.0 == 0
@@ -89,6 +92,33 @@ impl InlineMarks {
             Self::CODE
         } else {
             self
+        }
+    }
+
+    /// Canonicalizes mutually exclusive `SUBSCRIPT`/`SUPERSCRIPT` bits within a single mark set.
+    /// Deterministic tie-break: `SUBSCRIPT` wins over `SUPERSCRIPT`.
+    pub fn with_script_exclusivity(self) -> Self {
+        if self.contains(Self::SUBSCRIPT) && self.contains(Self::SUPERSCRIPT) {
+            self.difference(Self::SUPERSCRIPT)
+        } else {
+            self
+        }
+    }
+
+    /// Inserts `mark` while clearing mutually exclusive counterpart bits (`CODE` or `SUB`/`SUP`).
+    pub fn insert_exclusive(self, mark: Self) -> Self {
+        if mark == Self::CODE {
+            Self::CODE
+        } else if mark == Self::SUBSCRIPT {
+            self.difference(Self::CODE)
+                .difference(Self::SUPERSCRIPT)
+                .union(Self::SUBSCRIPT)
+        } else if mark == Self::SUPERSCRIPT {
+            self.difference(Self::CODE)
+                .difference(Self::SUBSCRIPT)
+                .union(Self::SUPERSCRIPT)
+        } else {
+            self.difference(Self::CODE).union(mark)
         }
     }
 }
@@ -161,7 +191,7 @@ impl Block {
                 continue;
             }
             span.range = start..end;
-            span.marks = span.marks.with_code_exclusivity();
+            span.marks = span.marks.with_code_exclusivity().with_script_exclusivity();
             if span.marks.contains(InlineMarks::CODE) {
                 span.link = None;
             }
@@ -179,33 +209,56 @@ impl Block {
             return;
         }
 
-        // Sweep-line decomposition guarantees strictly disjoint sorted spans.
-        let mut boundaries = Vec::with_capacity(cleaned.len() * 2);
-        for span in &cleaned {
-            boundaries.push(span.range.start);
-            boundaries.push(span.range.end);
+        // O(S log S) event sweep-line with index-ordered BTreeSet so later spans win exactly.
+        let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(cleaned.len() * 2);
+        for (idx, span) in cleaned.iter().enumerate() {
+            events.push((span.range.start, true, idx));
+            events.push((span.range.end, false, idx));
         }
-        boundaries.sort_unstable();
-        boundaries.dedup();
+        events.sort_unstable_by_key(|&(pos, is_start, idx)| (pos, !is_start, idx));
 
+        let mut active = std::collections::BTreeSet::<usize>::new();
         let mut merged: Vec<InlineSpan> = Vec::new();
-        for pair in boundaries.windows(2) {
-            let seg_start = pair[0];
-            let seg_end = pair[1];
-            if seg_start >= seg_end {
+        let mut ev_i = 0;
+        while ev_i < events.len() {
+            let seg_start = events[ev_i].0;
+            while ev_i < events.len() && events[ev_i].0 == seg_start {
+                let (_, is_start, idx) = events[ev_i];
+                if is_start {
+                    active.insert(idx);
+                } else {
+                    active.remove(&idx);
+                }
+                ev_i += 1;
+            }
+            let Some(&(seg_end, _, _)) = events.get(ev_i) else {
+                break;
+            };
+            if active.is_empty() || seg_start >= seg_end {
                 continue;
             }
             let mut marks = InlineMarks::NONE;
             let mut link: Option<String> = None;
-            for span in &cleaned {
-                if span.range.start <= seg_start && span.range.end >= seg_end {
-                    marks = marks.union(span.marks);
-                    if span.link.is_some() {
-                        link = span.link.clone();
+            for &idx in &active {
+                let sp = &cleaned[idx];
+                // Later span wins for CODE and SUBSCRIPT/SUPERSCRIPT conflicts.
+                if sp.marks.contains(InlineMarks::CODE) {
+                    marks = InlineMarks::CODE;
+                    link = None;
+                } else {
+                    marks = marks.difference(InlineMarks::CODE);
+                    if sp.marks.contains(InlineMarks::SUBSCRIPT) {
+                        marks = marks.difference(InlineMarks::SUPERSCRIPT);
+                    } else if sp.marks.contains(InlineMarks::SUPERSCRIPT) {
+                        marks = marks.difference(InlineMarks::SUBSCRIPT);
+                    }
+                    marks = marks.union(sp.marks);
+                    if sp.link.is_some() {
+                        link = sp.link.clone();
                     }
                 }
             }
-            marks = marks.with_code_exclusivity();
+            marks = marks.with_code_exclusivity().with_script_exclusivity();
             if marks.contains(InlineMarks::CODE) {
                 link = None;
             }

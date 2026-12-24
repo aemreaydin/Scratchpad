@@ -309,10 +309,13 @@ fn serialize_marks_layer(
     layer: usize,
     out: &mut String,
 ) {
-    const LAYERS: [(InlineMarks, &str); 3] = [
+    const LAYERS: [(InlineMarks, &str); 6] = [
         (InlineMarks::BOLD, "**"),
         (InlineMarks::ITALIC, "*"),
         (InlineMarks::STRIKETHROUGH, "~~"),
+        (InlineMarks::HIGHLIGHT, "=="),
+        (InlineMarks::SUBSCRIPT, "~"),
+        (InlineMarks::SUPERSCRIPT, "^"),
     ];
     if layer >= LAYERS.len() {
         for (range, _, _) in segs {
@@ -372,14 +375,30 @@ fn write_code_span(seg: &str, out: &mut String) {
 }
 
 fn escape_inline_text(s: &str, out: &mut String) {
-    for ch in s.chars() {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().unwrap();
+        let next_pos = i + ch.len_utf8();
         match ch {
-            '\\' | '*' | '~' | '`' | '[' | ']' | '<' => {
+            '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '^' => {
                 out.push('\\');
                 out.push(ch);
             }
+            '=' => {
+                // Escape '=' if part of a "==" run OR at the start/end of a segment,
+                // keeping interior single "a = b" unescaped while preventing delimiter merging.
+                let is_boundary = i == 0 || next_pos == bytes.len();
+                let is_double = (i > 0 && bytes[i - 1] == b'=')
+                    || (next_pos < bytes.len() && bytes[next_pos] == b'=');
+                if is_boundary || is_double {
+                    out.push('\\');
+                }
+                out.push('=');
+            }
             _ => out.push(ch),
         }
+        i = next_pos;
     }
 }
 
@@ -557,7 +576,7 @@ fn parse_inline_segment(
             let next_ch = src[i + 1..].chars().next().unwrap();
             if matches!(
                 next_ch,
-                '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')' | '<'
+                '\\' | '*' | '~' | '`' | '[' | ']' | '(' | ')' | '<' | '=' | '^'
             ) {
                 let start = out_text.len();
                 out_text.push(next_ch);
@@ -651,6 +670,61 @@ fn parse_inline_segment(
             continue;
         }
 
+        // Highlight ==...==
+        if src[i..].starts_with("==")
+            && !active_marks.contains(InlineMarks::HIGHLIGHT)
+            && let Some(close_rel) = find_unescaped(&src[i + 2..], "==")
+            && close_rel > 0
+        {
+            let inner = &src[i + 2..i + 2 + close_rel];
+            parse_inline_segment(
+                inner,
+                active_marks.union(InlineMarks::HIGHLIGHT),
+                active_link,
+                out_text,
+                out_spans,
+            );
+            i += 2 + close_rel + 2;
+            continue;
+        }
+
+        // Subscript ~...~ (must not start a ~~ run; mutually exclusive with SUPERSCRIPT).
+        if bytes[i] == b'~'
+            && !src[i..].starts_with("~~")
+            && !active_marks.contains(InlineMarks::SUBSCRIPT)
+            && let Some(close_rel) = find_unescaped_single_tilde(&src[i + 1..])
+            && close_rel > 0
+        {
+            let inner = &src[i + 1..i + 1 + close_rel];
+            parse_inline_segment(
+                inner,
+                active_marks.insert_exclusive(InlineMarks::SUBSCRIPT),
+                active_link,
+                out_text,
+                out_spans,
+            );
+            i += 1 + close_rel + 1;
+            continue;
+        }
+
+        // Superscript ^...^ (mutually exclusive with SUBSCRIPT).
+        if bytes[i] == b'^'
+            && !active_marks.contains(InlineMarks::SUPERSCRIPT)
+            && let Some(close_rel) = find_unescaped(&src[i + 1..], "^")
+            && close_rel > 0
+        {
+            let inner = &src[i + 1..i + 1 + close_rel];
+            parse_inline_segment(
+                inner,
+                active_marks.insert_exclusive(InlineMarks::SUPERSCRIPT),
+                active_link,
+                out_text,
+                out_spans,
+            );
+            i += 1 + close_rel + 1;
+            continue;
+        }
+
         // Italic *...*
         if bytes[i] == b'*'
             && !src[i..].starts_with("**")
@@ -721,7 +795,10 @@ fn find_closing_ticks(s: &str, count: usize) -> Option<usize> {
 
 fn find_unescaped(s: &str, needle: &str) -> Option<usize> {
     if needle == "**" {
-        return find_unescaped_bold_close(s);
+        return find_unescaped_pair_close(s, b'*');
+    }
+    if needle == "~~" {
+        return find_unescaped_pair_close(s, b'~');
     }
     let bytes = s.as_bytes();
     let mut i = 0;
@@ -738,33 +815,38 @@ fn find_unescaped(s: &str, needle: &str) -> Option<usize> {
     None
 }
 
-fn find_unescaped_bold_close(s: &str) -> Option<usize> {
+/// Finds the closing double delimiter (`**` or `~~`) without O(n^2) `take_while` rescans.
+fn find_unescaped_pair_close(s: &str, ch: u8) -> Option<usize> {
     let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == ch && bytes[1] == ch {
+        return None;
+    }
     let mut i = 0;
-    let mut in_italic = false;
+    let mut in_single = false;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
-        if bytes[i] == b'*' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
-            if run == 1 {
-                in_italic = !in_italic;
+        if bytes[i] == ch {
+            let b1 = bytes.get(i + 1).copied();
+            if b1 != Some(ch) {
+                in_single = !in_single;
                 i += 1;
                 continue;
             }
-            if run == 2 {
+            let b2 = bytes.get(i + 2).copied();
+            if b2 != Some(ch) {
                 return Some(i);
             }
-            return Some(if in_italic { i + 1 } else { i });
+            return Some(if in_single { i + 1 } else { i });
         }
         i += s[i..].chars().next().map_or(1, char::len_utf8);
     }
     None
 }
 
-fn find_unescaped_single_star(s: &str) -> Option<usize> {
+fn find_unescaped_single_char(s: &str, ch: u8) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -772,9 +854,8 @@ fn find_unescaped_single_star(s: &str) -> Option<usize> {
             i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
             continue;
         }
-        if bytes[i] == b'*' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'*').count();
-            if run == 2 {
+        if bytes[i] == ch {
+            if bytes.get(i + 1).copied() == Some(ch) && bytes.get(i + 2).copied() != Some(ch) {
                 i += 2;
                 continue;
             }
@@ -783,6 +864,14 @@ fn find_unescaped_single_star(s: &str) -> Option<usize> {
         i += s[i..].chars().next().map_or(1, char::len_utf8);
     }
     None
+}
+
+fn find_unescaped_single_star(s: &str) -> Option<usize> {
+    find_unescaped_single_char(s, b'*')
+}
+
+fn find_unescaped_single_tilde(s: &str) -> Option<usize> {
+    find_unescaped_single_char(s, b'~')
 }
 
 fn is_valid_autolink_email(s: &str) -> bool {
