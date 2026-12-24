@@ -16,13 +16,12 @@ use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBitmapFormat, NSBitmapImageRep,
-    NSCalibratedRGBColorSpace, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSFloatingWindowLevel, NSImage, NSMenu, NSMenuItem, NSNormalWindowLevel, NSPasteboard,
-    NSPasteboardTypeString, NSRunningApplication, NSScreen, NSStatusBar, NSStatusItem,
-    NSVariableStatusItemLength, NSView, NSWindow, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowDidEndLiveResizeNotification, NSWindowOcclusionState, NSWindowSharingType,
-    NSWindowStyleMask, NSWindowTitleVisibility, NSWindowWillCloseNotification,
+    NSApplication, NSApplicationActivationOptions, NSBitmapImageRep, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFloatingWindowLevel, NSImage, NSMenu, NSMenuItem,
+    NSNormalWindowLevel, NSPasteboard, NSPasteboardTypeString, NSRunningApplication, NSScreen,
+    NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSView, NSWindow, NSWindowButton,
+    NSWindowCollectionBehavior, NSWindowDidEndLiveResizeNotification, NSWindowOcclusionState,
+    NSWindowSharingType, NSWindowStyleMask, NSWindowTitleVisibility, NSWindowWillCloseNotification,
     NSWindowWillStartLiveResizeNotification, NSWorkspace,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
@@ -974,99 +973,30 @@ impl StatusBarTarget {
     }
 }
 
-/// Renders a crisp 18x18pt (`36x36px` @2x) monochrome template icon matching the Scratchpad
-/// folded-page silhouette so macOS automatically tints it for light/dark menu bars.
-fn build_status_bar_template_icon() -> Option<Retained<NSImage>> {
-    const W: usize = 36;
-    const H: usize = 36;
-    let mut rgba = vec![0u8; W * H * 4];
+const STATUS_BAR_ICON_1X: &[u8] = include_bytes!("../../assets/macos-tray-template@1x.png");
+const STATUS_BAR_ICON_2X: &[u8] = include_bytes!("../../assets/macos-tray-template@2x.png");
+const STATUS_BAR_ICON_3X: &[u8] = include_bytes!("../../assets/macos-tray-template@3x.png");
 
-    let mut set_px = |x: usize, y: usize, alpha: u8| {
-        if x < W && y < H {
-            let idx = (y * W + x) * 4;
-            rgba[idx] = 0;
-            rgba[idx + 1] = 0;
-            rgba[idx + 2] = 0;
-            rgba[idx + 3] = alpha;
-        }
-    };
+/// Builds the 18×18pt monochrome Magnetic Tri-Fold template icon (`@1x`/`@2x`/`@3x` backing reps)
+/// so macOS automatically adapts tinting across light/dark menu bars and Retina displays.
+pub fn build_status_bar_template_icon() -> Option<Retained<NSImage>> {
+    let pt_size = CGSize::new(18.0, 18.0);
+    let img = NSImage::initWithSize(NSImage::alloc(), pt_size);
+    let mut added = 0usize;
 
-    // Draw rounded notepad page outline (x: 6..30, y: 4..32) with folded top-right corner.
-    let left = 6usize;
-    let right = 29usize;
-    let top = 4usize;
-    let bottom = 31usize;
-    let fold = 8usize;
-
-    for y in top..=bottom {
-        for x in left..=right {
-            // Cut out the top-right triangle above the fold diagonal.
-            let in_cutout = x > right - fold && y < top + fold && (x - (right - fold)) > (y - top);
-            if in_cutout {
-                continue;
-            }
-            // Slight rounding on the 3 outer corners.
-            let corner_cut =
-                (x == left && (y == top || y == bottom)) || (x == right && y == bottom);
-            if corner_cut {
-                continue;
-            }
-
-            let on_left = x == left || x == left + 1;
-            let on_right = (x == right || x == right - 1) && y >= top + fold;
-            let on_top = (y == top || y == top + 1) && x <= right - fold;
-            let on_bottom = y == bottom || y == bottom - 1;
-            let on_fold_diag = x >= right - fold
-                && y <= top + fold
-                && ((x as isize - (right - fold) as isize) - (y as isize - top as isize)).abs()
-                    <= 1;
-            let on_fold_inner = (x == right - fold && y >= top && y <= top + fold)
-                || (y == top + fold && x >= right - fold && x <= right);
-
-            if on_left || on_right || on_top || on_bottom || on_fold_diag {
-                set_px(x, y, 255);
-            } else if on_fold_inner {
-                set_px(x, y, 180);
-            }
+    for png_bytes in [STATUS_BAR_ICON_1X, STATUS_BAR_ICON_2X, STATUS_BAR_ICON_3X] {
+        let data = NSData::with_bytes(png_bytes);
+        if let Some(rep) = NSBitmapImageRep::imageRepWithData(&data) {
+            rep.setSize(pt_size);
+            img.addRepresentation(&rep);
+            added += 1;
         }
     }
 
-    // Three clean horizontal note lines inside the page.
-    for &(ly, x_end) in &[(13usize, 18usize), (19usize, 24usize), (25usize, 21usize)] {
-        for dy in 0..2 {
-            for x in 11..=x_end {
-                set_px(x, ly + dy, 235);
-            }
-        }
+    if added == 0 {
+        return None;
     }
 
-    let rep = unsafe {
-        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
-            NSBitmapImageRep::alloc(),
-            ptr::null_mut(),
-            W as isize,
-            H as isize,
-            8,
-            4,
-            true,
-            false,
-            NSCalibratedRGBColorSpace,
-            NSBitmapFormat::empty(),
-            (W * 4) as isize,
-            32,
-        )
-    }?;
-
-    unsafe {
-        let dst = rep.bitmapData();
-        if dst.is_null() {
-            return None;
-        }
-        ptr::copy_nonoverlapping(rgba.as_ptr(), dst, rgba.len());
-    }
-
-    let img = NSImage::initWithSize(NSImage::alloc(), CGSize::new(18.0, 18.0));
-    img.addRepresentation(&rep);
     img.setTemplate(true);
     Some(img)
 }

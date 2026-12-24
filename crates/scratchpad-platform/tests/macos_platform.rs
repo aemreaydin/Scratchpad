@@ -2,10 +2,10 @@
 
 use scratchpad_platform::macos::{
     MacStartupRegistrar, SingleInstanceGuard, SingleInstanceOutcome, appkit_rect_to_top_left,
-    double_click_metrics_for_dpi, init_process_macos, process_cpu_ms, process_memory_snapshot,
-    qpc_elapsed_ms, qpc_now, query_accessibility_settings, query_system_integration,
-    render_launch_agent_plist, request_instance_quit_at, system_settings_url,
-    top_left_rect_to_appkit, vk_to_macos_keycode,
+    build_status_bar_template_icon, double_click_metrics_for_dpi, init_process_macos,
+    process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
+    query_system_integration, render_launch_agent_plist, request_instance_quit_at,
+    system_settings_url, top_left_rect_to_appkit, vk_to_macos_keycode,
 };
 use scratchpad_platform::{
     HotkeyModifiers, HotkeySpec, IntegrationCheckState, LogicalSize, PhysicalRect,
@@ -195,4 +195,19 @@ fn double_click_metrics_scale_with_dpi() {
     assert!(m192.width_px >= m144.width_px);
     assert!(m144.height_px >= m96.height_px);
     assert!(m192.height_px >= m144.height_px);
+}
+
+#[test]
+fn macos_status_bar_template_icon_loads_multiscale_reps() {
+    let img = build_status_bar_template_icon()
+        .expect("embedded Ceramic Tri-Fold macOS menu bar template icon must decode");
+    let size = img.size();
+    assert!((size.width - 18.0).abs() < f64::EPSILON);
+    assert!((size.height - 18.0).abs() < f64::EPSILON);
+    assert!(img.isTemplate(), "menu bar icon must be a template image");
+    assert_eq!(
+        img.representations().count(),
+        3,
+        "expected @1x, @2x, and @3x backing representations"
+    );
 }

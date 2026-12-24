@@ -108,6 +108,8 @@ fn main() {
     bundle_themes();
 
     println!("cargo:rerun-if-changed=assets/scratchpad.ico");
+    println!("cargo:rerun-if-changed=assets/tray/windows-tray-dark.ico");
+    println!("cargo:rerun-if-changed=assets/tray/windows-tray-light.ico");
     println!("cargo:rerun-if-changed=assets/scratchpad.rc");
     println!("cargo:rerun-if-changed=../../Cargo.toml");
     println!("cargo:rerun-if-env-changed=GITHUB_SHA");
