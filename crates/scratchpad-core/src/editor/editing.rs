@@ -661,12 +661,19 @@ impl SlotDocument {
         }
         if self.selection.is_collapsed() {
             let b = self.selection.head.block;
+            let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+            let inside_inline_code = self.active_marks.contains(InlineMarks::CODE)
+                || self.blocks[b].spans.iter().any(|sp| {
+                    sp.marks.contains(InlineMarks::CODE)
+                        && off > sp.range.start
+                        && off < sp.range.end
+                });
             if matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
                 || self.blocks[b].kind == BlockKind::HorizontalRule
+                || inside_inline_code
             {
                 return ApplyLinkOutcome::NotAllowedInContext;
             }
-            let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
             if let Some(link_range) = enclosing_link_range(&self.blocks[b], off) {
                 let edit = self.begin_checked_edit(trimmed.len().saturating_add(8));
                 self.marked_range = None;

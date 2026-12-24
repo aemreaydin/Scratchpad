@@ -1304,3 +1304,35 @@ fn space_keystroke_at_full_undo_stack_does_not_evict_or_shrink() {
     assert_eq!(url_doc.blocks()[0].text, "https://example.com");
     url_doc.assert_invariants();
 }
+
+#[test]
+fn apply_link_collapsed_inside_inline_code_is_rejected() {
+    use scratchpad_core::{ApplyLinkOutcome, Position};
+
+    let mut doc = SlotDocument::from_markdown("`inline code` plain");
+    doc.set_cursor(Position::new(0, 4), false);
+    assert_eq!(
+        doc.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::NotAllowedInContext
+    );
+    assert_eq!(doc.blocks()[0].text, "inline code plain");
+
+    // Even if active_marks has CODE toggled off while caret is strictly inside the span,
+    // inserting a link must not split the inline code span.
+    doc.toggle_mark(InlineMarks::CODE);
+    assert_eq!(
+        doc.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::NotAllowedInContext
+    );
+    assert_eq!(doc.blocks()[0].text, "inline code plain");
+
+    // Outside the inline code span, inserting a link succeeds.
+    doc.set_cursor(Position::new(0, 0), false);
+    doc.toggle_mark(InlineMarks::CODE);
+    assert_eq!(
+        doc.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::Applied
+    );
+    assert_eq!(doc.blocks()[0].link_at(0), Some("https://example.com"));
+    doc.assert_invariants();
+}
