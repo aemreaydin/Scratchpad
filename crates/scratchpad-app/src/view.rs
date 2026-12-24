@@ -23,7 +23,7 @@ use scratchpad_core::{
     PointerEffects, PointerGestureMachine, PointerTarget, TabId, WindowDragAction, WorkspaceState,
 };
 use scratchpad_platform::{
-    APP_BAR_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL, DRAG_GRIP_MARGIN_LEFT_LOGICAL,
+    APP_BAR_GAP_LOGICAL, APP_BAR_GROUP_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL,
     DRAG_GRIP_WIDTH_LOGICAL, EDITOR_PAD_BOTTOM_LOGICAL, EDITOR_PAD_TOP_LOGICAL, LogicalSize,
     MICRO_FOOTER_HEIGHT_LOGICAL, WindowController,
 };
@@ -1440,7 +1440,11 @@ impl ScratchpadView {
         cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
     }
 
-    fn render_popover(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+    fn render_popover(
+        &self,
+        border_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
         let (id, icon, aria_label, suffix_text) = match self.popover {
             PopoverMode::None => return None,
             PopoverMode::Find => {
@@ -1495,7 +1499,7 @@ impl ScratchpadView {
                 .px_2()
                 .py_1()
                 .bg(cx.theme().popover)
-                .border_1()
+                .border(border_width)
                 .border_color(cx.theme().ring)
                 .rounded(cx.theme().radius)
                 .shadow_sm()
@@ -1699,7 +1703,13 @@ impl Render for ScratchpadView {
             .last_render_qpc
             .store(scratchpad_platform::current::qpc_now(), Ordering::SeqCst);
 
-        let is_focused = self.focus_handle.is_focused(window);
+        let popover_focused = self.has_open_popover()
+            && self
+                .popover_input_state
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window);
+        let is_focused = self.focus_handle.contains_focused(window, cx) || popover_focused;
         let is_hc = self.high_contrast || self.theme.id.is_high_contrast();
         let border_color = if is_focused {
             cx.theme().ring
@@ -1731,7 +1741,7 @@ impl Render for ScratchpadView {
             .xsmall()
             .selected_index(active_ix)
             .track_scroll(&self.tab_strip_scroll)
-            .flex_1()
+            .flex_initial()
             .min_w_0()
             .h_full()
             .max_width(rems(8.5).to_pixels(window.rem_size()));
@@ -1831,7 +1841,6 @@ impl Render for ScratchpadView {
             .id("window-drag-handle")
             .aria_label("Move window")
             .flex_none()
-            .ml(px(DRAG_GRIP_MARGIN_LEFT_LOGICAL))
             .w(px(DRAG_GRIP_WIDTH_LOGICAL))
             .h_full()
             .flex()
@@ -1867,7 +1876,7 @@ impl Render for ScratchpadView {
                     ),
             );
 
-        let popover_el = self.render_popover(cx);
+        let popover_el = self.render_popover(border_width, cx);
 
         div()
             .id("scratchpad-root")
@@ -2245,17 +2254,41 @@ impl Render for ScratchpadView {
                     .id("scratchpad-app-bar")
                     .h(px(DRAG_BAR_HEIGHT_LOGICAL))
                     .w_full()
-                    .px(px(spacing.app_bar_pad_x))
                     .items_center()
-                    .gap(px(APP_BAR_GAP_LOGICAL))
                     .bg(cx.theme().background)
-                    .border_b_1()
-                    .border_color(cx.theme().border)
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_start_window_drag))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(spacing.app_bar_pad_x))
+                            .h_full()
+                            .border_b_1()
+                            .border_color(cx.theme().border),
+                    )
                     .child(tab_bar)
-                    .child(new_tab_btn)
-                    .child(settings_btn)
-                    .child(drag_handle),
+                    .child(
+                        h_flex()
+                            .flex_grow(1.0)
+                            .flex_shrink_0()
+                            .h_full()
+                            .items_center()
+                            .justify_between()
+                            .pl(px(APP_BAR_GAP_LOGICAL))
+                            .pr(px(spacing.app_bar_pad_x))
+                            .gap(px(APP_BAR_GROUP_GAP_LOGICAL))
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .child(new_tab_btn)
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .h_full()
+                                    .items_center()
+                                    .gap(px(APP_BAR_GAP_LOGICAL))
+                                    .child(settings_btn)
+                                    .child(drag_handle),
+                            ),
+                    ),
             )
             // Non-blocking setup/conflict banner when global shortcut needs attention
             .when_some(

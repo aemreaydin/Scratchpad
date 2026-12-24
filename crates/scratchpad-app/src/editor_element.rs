@@ -4,9 +4,10 @@ use crate::view::ScratchpadView;
 use gpui_kit::{
     App, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, LayoutId, Modifiers, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, WrappedLine, WrappedLineLayout, fill, point, px, quad, relative, size,
+    HitboxBehavior, Hsla, LayoutId, LineCap, LineJoin, Modifiers, MouseMoveEvent, MouseUpEvent,
+    PaintQuad, Path, PathBuilder, PathStyle, Pixels, Point, ShapedLine, SharedString,
+    StrikethroughStyle, StrokeOptions, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    WrappedLine, WrappedLineLayout, fill, point, px, quad, relative, size,
 };
 use scratchpad_core::{
     Block, BlockKind, EditorCursor, EditorHitRegion, InlineMarks, LineAffinity, MatchSpan,
@@ -561,6 +562,7 @@ struct PaintedBlockLine {
 pub struct EditorPrepaint {
     layout: EditorLayoutSnapshot,
     quads: Vec<PaintQuad>,
+    paths: Vec<(Path, Hsla)>,
     markers: Vec<(Point<Pixels>, ShapedLine, Pixels)>,
     painted_lines: Vec<PaintedBlockLine>,
     scrollbar: Option<PaintQuad>,
@@ -626,6 +628,7 @@ impl Element for WysiwygEditorElement {
 
         let mut code_bg_quads: Vec<PaintQuad> = Vec::new();
         let mut quads: Vec<PaintQuad> = Vec::new();
+        let mut paths: Vec<(Path, Hsla)> = Vec::new();
         let mut markers: Vec<(Point<Pixels>, ShapedLine, Pixels)> = Vec::new();
         let mut painted_lines: Vec<PaintedBlockLine> = Vec::with_capacity(doc.blocks().len());
         let mut laid_out: Vec<LaidOutBlock> = Vec::with_capacity(doc.blocks().len());
@@ -706,8 +709,14 @@ impl Element for WysiwygEditorElement {
                     bottom_margin = 0.0;
                 }
             }
+            let is_quote = block.kind == BlockKind::Blockquote;
+            let is_quote_first =
+                is_quote && (idx == 0 || blocks[idx - 1].kind != BlockKind::Blockquote);
+            let is_quote_last = is_quote
+                && (idx + 1 >= blocks.len() || blocks[idx + 1].kind != BlockKind::Blockquote);
             if idx > 0 {
-                cursor_y += px(top_margin);
+                cursor_y +=
+                    px(top_margin + block_transition_gap(&blocks[idx - 1].kind, &block.kind));
             }
 
             let block_top = cursor_y;
@@ -774,16 +783,28 @@ impl Element for WysiwygEditorElement {
                             gpui_kit::transparent_black(),
                             gpui_kit::BorderStyle::Solid,
                         ));
-                        quads.push(fill(
-                            Bounds::new(
-                                point(
-                                    box_x + px(3.0),
-                                    box_y + px(((box_size - 2.0) * 0.5).floor()),
-                                ),
-                                size(px(box_size - 6.0), px(2.0)),
-                            ),
-                            theme.accent_text,
+                        let mut builder =
+                            PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+                                line_width: (box_size * 0.14).clamp(1.6, 2.4),
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Default::default()
+                            }));
+                        builder.move_to(point(
+                            box_x + px(box_size * 0.22),
+                            box_y + px(box_size * 0.52),
                         ));
+                        builder.line_to(point(
+                            box_x + px(box_size * 0.42),
+                            box_y + px(box_size * 0.72),
+                        ));
+                        builder.line_to(point(
+                            box_x + px(box_size * 0.78),
+                            box_y + px(box_size * 0.30),
+                        ));
+                        if let Ok(path) = builder.build() {
+                            paths.push((path, as_hsla(theme.accent_text)));
+                        }
                     } else {
                         quads.push(quad(
                             Bounds::new(point(box_x, box_y), size(px(box_size), px(box_size))),
@@ -876,11 +897,21 @@ impl Element for WysiwygEditorElement {
             let row_count = rows.len().max(1);
             let block_h = px(line_h) * row_count as f32;
 
-            if block.kind == BlockKind::Blockquote {
+            if is_quote {
+                let bar_top = if is_quote_first {
+                    block_top + px(2.0)
+                } else {
+                    block_top - px(2.0)
+                };
+                let bar_bottom = if is_quote_last {
+                    block_top + block_h - px(2.0)
+                } else {
+                    block_top + block_h + px(2.0)
+                };
                 quads.push(fill(
                     Bounds::new(
-                        point(content_left + px(2.0), block_top + px(2.0)),
-                        size(px(3.0), (block_h - px(4.0)).max(px(4.0))),
+                        point(content_left + px(2.0), bar_top),
+                        size(px(3.0), (bar_bottom - bar_top).max(px(4.0))),
                     ),
                     theme.quote_bar,
                 ));
@@ -1084,6 +1115,7 @@ impl Element for WysiwygEditorElement {
         EditorPrepaint {
             layout: snapshot,
             quads,
+            paths,
             markers,
             painted_lines,
             scrollbar,
@@ -1138,6 +1170,10 @@ impl Element for WysiwygEditorElement {
         window.with_content_mask(Some(mask), |window| {
             for quad in prepaint.quads.drain(..) {
                 window.paint_quad(quad);
+            }
+
+            for (path, color) in prepaint.paths.drain(..) {
+                window.paint_path(path, color);
             }
 
             for (origin, shaped_marker, lh) in &prepaint.markers {
@@ -1237,6 +1273,35 @@ impl Element for WysiwygEditorElement {
     }
 }
 
+fn is_list_block(kind: &BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::BulletList { .. } | BlockKind::NumberedList { .. } | BlockKind::Checklist { .. }
+    )
+}
+
+fn block_transition_gap(prev: &BlockKind, curr: &BlockKind) -> f32 {
+    if matches!(prev, BlockKind::Heading(_)) || matches!(curr, BlockKind::Heading(_)) {
+        return 0.0;
+    }
+    let prev_list = is_list_block(prev);
+    let curr_list = is_list_block(curr);
+    let prev_quote = *prev == BlockKind::Blockquote;
+    let curr_quote = *curr == BlockKind::Blockquote;
+    if (prev_list && curr_list) || (prev_quote && curr_quote) {
+        return 0.0;
+    }
+    if prev_quote {
+        8.0
+    } else if prev_list {
+        6.0
+    } else if curr_list || curr_quote {
+        4.0
+    } else {
+        0.0
+    }
+}
+
 fn block_metrics(
     kind: &BlockKind,
     typo: &EditorTypography,
@@ -1267,7 +1332,7 @@ fn block_metrics(
         BlockKind::Checklist { indent, .. } => {
             (body, body_lh, 1.0, 3.0, bw, indent as f32 * 20.0 + 24.0)
         }
-        BlockKind::Blockquote => (body, body_lh, 4.0, 4.0, bw, 15.0),
+        BlockKind::Blockquote => (body, body_lh, 2.0, 2.0, bw, 15.0),
         BlockKind::CodeBlock { .. } => {
             let sz = (body * 0.90).round().max(11.0);
             (sz, (sz * 1.45).round(), 10.0, 10.0, bw, 10.0)
