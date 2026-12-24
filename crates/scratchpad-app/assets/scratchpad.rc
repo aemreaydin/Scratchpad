@@ -1,6 +1,8 @@
 #include "version_macros.h"
 
 1 ICON "scratchpad.ico"
+2 ICON "tray/windows-tray-dark.ico"
+3 ICON "tray/windows-tray-light.ico"
 
 1 VERSIONINFO
 FILEVERSION     SP_VER_MAJOR,SP_VER_MINOR,SP_VER_PATCH,SP_VER_BUILD

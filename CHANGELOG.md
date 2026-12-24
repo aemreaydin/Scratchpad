@@ -3,6 +3,15 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-23
+
+### Added
+- **Ceramic Tri-Fold brand identity & cross-platform icon pack:** reproducible generator (`scripts/generate-icons.py`), 16-bit zero-banding app icons (`scratchpad.svg`, `scratchpad.icns`, multi-DPI `scratchpad.ico`), Linux Freedesktop `hicolor` app icons (`scalable` + `16–512 px` wired into `Packager.toml`), and refreshed `design/exports/` brand sheets + primary-source iconography research (`design/exports/logo-icon-research.md`).
+- **Cross-platform system tray icons:**
+  - **macOS:** embedded `@1x`/`@2x`/`@3x` `18×18pt` monochrome template PNGs (`NSImage.setTemplate(true)`) with unit test coverage (`macos_status_bar_template_icon_loads_multiscale_reps`).
+  - **Windows 11:** theme-aware Fluent monochrome tray icons (Resource ID `2` white for dark taskbar, ID `3` obsidian for light taskbar, with fallback to ID `1` and live `WM_SETTINGCHANGE` refresh).
+  - **Linux:** Freedesktop/GNOME/KDE auto-recoloring symbolic tray SVG (`scratchpad-tray-symbolic.svg`) plus pre-tinted dark/light PNGs (`16–44 px`).
+
 ## [0.6.0] - 2026-12-23
 
 ### Changed

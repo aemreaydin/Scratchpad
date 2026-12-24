@@ -5,7 +5,7 @@
 name = "scratchpad"
 productName = "Scratchpad"
 identifier = "com.scratchpad.app"
-version = "0.6.0"
+version = "0.7.0"
 description = "Scratchpad - Instant Markdown Scratchpad"
 publisher = "Scratchpad"
 copyright = "MIT OR Apache-2.0"
@@ -20,6 +20,10 @@ binaries = [
 icons = [
     "crates/scratchpad-app/assets/scratchpad.ico",
     "crates/scratchpad-app/assets/scratchpad.icns",
+    "crates/scratchpad-app/assets/linux/hicolor/32x32/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/128x128/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/256x256/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/512x512/apps/com.scratchpad.app.png",
 ]
 
 [windows]
