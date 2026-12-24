@@ -339,6 +339,42 @@ impl EditorLayoutSnapshot {
         self.hit_test_position_with_affinity(pt).0
     }
 
+    /// Modifier-independent link URL query for hover preview in the micro-footer.
+    pub fn link_at_point<'a>(
+        &self,
+        pt: Point<Pixels>,
+        get_link: impl Fn(Position) -> Option<&'a str>,
+    ) -> Option<String> {
+        if !self.canvas_bounds.contains(&pt) {
+            return None;
+        }
+        if let Some(sb) = self.scrollbar_rect
+            && sb.contains(&pt)
+        {
+            return None;
+        }
+        if self.hit_test_checkbox(pt).is_some() {
+            return None;
+        }
+        let (target, edge) = self.resolve_target_block(pt.y)?;
+        if edge != 0 || target.is_hr || target.is_code || target.is_placeholder {
+            return None;
+        }
+        let lh = f32::from(target.line_height).max(1.0);
+        let rel_y = f32::from(pt.y - target.text_origin.y);
+        if rel_y < 0.0 {
+            return None;
+        }
+        let row_ix = (rel_y / lh).floor() as usize;
+        let row = target.rows.get(row_ix)?;
+        let rel_x = pt.x - target.text_origin.x;
+        if rel_x < px(0.0) || rel_x > row.width() {
+            return None;
+        }
+        let (idx, _) = target.closest_offset_on_row(row_ix, rel_x);
+        get_link(Position::new(target.block_index, idx)).map(str::to_owned)
+    }
+
     /// Single source of truth classifying a point into its hit region and text position.
     pub fn classify_point(
         &self,
@@ -2144,5 +2180,41 @@ mod tests {
                 .iter()
                 .any(|(tag, val)| tag == "sups" && *val == 1)
         );
+    }
+
+    #[test]
+    fn link_at_point_is_ctrl_independent_and_50k_links_fast() {
+        use std::time::Instant;
+
+        let positions: Vec<(usize, f32)> = (0..10).map(|i| (i, i as f32 * 8.0)).collect();
+        let lob = synthetic_wrapped_block(0, 10, &positions, &[], 300.0, (20.0, 10.0), 20.0);
+        let snap = EditorLayoutSnapshot {
+            canvas_bounds: Bounds::new(point(px(0.0), px(0.0)), size(px(400.0), px(200.0))),
+            total_content_height: 20.0,
+            blocks: vec![lob],
+            scrollbar_rect: None,
+        };
+        assert_eq!(
+            snap.link_at_point(point(px(40.0), px(18.0)), |_| Some("https://example.com"))
+                .as_deref(),
+            Some("https://example.com")
+        );
+        // Past glyph width in right margin returns None.
+        assert_eq!(
+            snap.link_at_point(point(px(250.0), px(18.0)), |_| Some("https://example.com")),
+            None
+        );
+
+        // Viewport-culled span_rects handles 50k links swiftly.
+        let mut many_pos = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            many_pos.push((i, (i % 100) as f32 * 8.0));
+        }
+        let wide_lob = synthetic_wrapped_block(0, 1000, &many_pos, &[], 800.0, (20.0, 10.0), 20.0);
+        let t0 = Instant::now();
+        for _ in 0..50_000 {
+            let _ = wide_lob.span_rects(10, 14);
+        }
+        assert!(t0.elapsed().as_secs_f32() < 2.0);
     }
 }

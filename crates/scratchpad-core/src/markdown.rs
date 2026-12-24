@@ -738,6 +738,53 @@ fn parse_inline_with_footnotes(raw: &str) -> (String, Vec<InlineSpan>, Vec<Footn
     (text, spans, footnote_refs)
 }
 
+struct InlineScanCache {
+    angle_fail_until: usize,
+    link_skip_until: usize,
+    no_close_bold: bool,
+    no_close_strike: bool,
+    no_close_eq: bool,
+    no_close_caret: bool,
+    no_close_star: bool,
+    no_close_tilde: bool,
+    tick_runs: Option<std::collections::HashMap<usize, Vec<usize>>>,
+}
+
+impl InlineScanCache {
+    fn new() -> Self {
+        Self {
+            angle_fail_until: 0,
+            link_skip_until: 0,
+            no_close_bold: false,
+            no_close_strike: false,
+            no_close_eq: false,
+            no_close_caret: false,
+            no_close_star: false,
+            no_close_tilde: false,
+            tick_runs: None,
+        }
+    }
+
+    fn ensure_tick_runs(&mut self, bytes: &[u8]) -> &std::collections::HashMap<usize, Vec<usize>> {
+        self.tick_runs.get_or_insert_with(|| {
+            let mut map = std::collections::HashMap::<usize, Vec<usize>>::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i] == b'`' {
+                    let start = i;
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    map.entry(i - start).or_default().push(start);
+                } else {
+                    i += 1;
+                }
+            }
+            map
+        })
+    }
+}
+
 fn parse_inline_segment(
     src: &str,
     active_marks: InlineMarks,
@@ -748,6 +795,7 @@ fn parse_inline_segment(
 ) {
     let bytes = src.as_bytes();
     let mut i = 0;
+    let mut cache = InlineScanCache::new();
 
     while i < bytes.len() {
         // Backslash escape
@@ -766,22 +814,34 @@ fn parse_inline_segment(
         }
 
         // Angle-bracket autolink: <https://...>, <http://...>, <mailto:...>, <user@example.com>
-        if bytes[i] == b'<'
-            && active_link.is_none()
-            && let Some((display, url, consumed)) = parse_angle_autolink_at(&src[i..])
-        {
-            let start = out_text.len();
-            out_text.push_str(display);
-            push_styled(out_spans, start..out_text.len(), active_marks, Some(&url));
-            i += consumed;
-            continue;
+        if bytes[i] == b'<' && active_link.is_none() && i >= cache.angle_fail_until {
+            match parse_angle_autolink_at_bounded(&src[i..]) {
+                Ok((display, url, consumed)) => {
+                    let start = out_text.len();
+                    out_text.push_str(display);
+                    push_styled(out_spans, start..out_text.len(), active_marks, Some(&url));
+                    i += consumed;
+                    continue;
+                }
+                Err(fail_at) => {
+                    cache.angle_fail_until = cache.angle_fail_until.max(i + fail_at);
+                }
+            }
         }
 
-        // Inline code span (ticks)
+        // Inline code span (ticks) — O(log n) lookup via pre-indexed run lengths.
         if bytes[i] == b'`' && active_link.is_none() {
             let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if let Some(close_rel) = find_closing_ticks(&src[i + tick_count..], tick_count) {
-                let mut inner = &src[i + tick_count..i + tick_count + close_rel];
+            let search_from = i + tick_count;
+            let close_abs = cache
+                .ensure_tick_runs(bytes)
+                .get(&tick_count)
+                .and_then(|positions| {
+                    let idx = positions.partition_point(|&p| p < search_from);
+                    positions.get(idx).copied()
+                });
+            if let Some(close_pos) = close_abs {
+                let mut inner = &src[search_from..close_pos];
                 if inner.len() >= 2
                     && inner.starts_with(' ')
                     && inner.ends_with(' ')
@@ -798,26 +858,36 @@ fn parse_inline_segment(
                         link: None,
                     });
                 }
-                i += tick_count + close_rel + tick_count;
+                i = close_pos + tick_count;
                 continue;
             }
+            // No matching closing run of length `tick_count`; emit literal run in O(tick_count).
+            let start = out_text.len();
+            out_text.push_str(&src[i..search_from]);
+            push_styled(out_spans, start..out_text.len(), active_marks, active_link);
+            i = search_from;
+            continue;
         }
 
         // Link: [label](url) (checked before footnote ref so `[^1](url)` parses as a link).
-        if bytes[i] == b'['
-            && active_link.is_none()
-            && let Some((label, url, total_consumed)) = parse_link_at(&src[i..])
-        {
-            parse_inline_segment(
-                label,
-                active_marks,
-                Some(&url),
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += total_consumed;
-            continue;
+        if bytes[i] == b'[' && active_link.is_none() && i >= cache.link_skip_until {
+            match parse_link_at_bounded(&src[i..]) {
+                Ok((label, url, total_consumed)) => {
+                    parse_inline_segment(
+                        label,
+                        active_marks,
+                        Some(&url),
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += total_consumed;
+                    continue;
+                }
+                Err(skip_rel) => {
+                    cache.link_skip_until = cache.link_skip_until.max(i + skip_rel);
+                }
+            }
         }
 
         // Footnote reference: [^id] (mutually exclusive with Link and CODE).
@@ -841,117 +911,147 @@ fn parse_inline_segment(
         // Bold **...**
         if src[i..].starts_with("**")
             && !active_marks.contains(InlineMarks::BOLD)
-            && let Some(close_rel) = find_unescaped(&src[i + 2..], "**")
-            && close_rel > 0
+            && !cache.no_close_bold
         {
-            let inner = &src[i + 2..i + 2 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.union(InlineMarks::BOLD),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 2 + close_rel + 2;
-            continue;
+            match find_unescaped(&src[i + 2..], "**") {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 2..i + 2 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.union(InlineMarks::BOLD),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 2 + close_rel + 2;
+                    continue;
+                }
+                None => cache.no_close_bold = true,
+                _ => {}
+            }
         }
 
         // Strikethrough ~~...~~
         if src[i..].starts_with("~~")
             && !active_marks.contains(InlineMarks::STRIKETHROUGH)
-            && let Some(close_rel) = find_unescaped(&src[i + 2..], "~~")
-            && close_rel > 0
+            && !cache.no_close_strike
         {
-            let inner = &src[i + 2..i + 2 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.union(InlineMarks::STRIKETHROUGH),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 2 + close_rel + 2;
-            continue;
+            match find_unescaped(&src[i + 2..], "~~") {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 2..i + 2 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.union(InlineMarks::STRIKETHROUGH),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 2 + close_rel + 2;
+                    continue;
+                }
+                None => cache.no_close_strike = true,
+                _ => {}
+            }
         }
 
         // Highlight ==...==
         if src[i..].starts_with("==")
             && !active_marks.contains(InlineMarks::HIGHLIGHT)
-            && let Some(close_rel) = find_unescaped(&src[i + 2..], "==")
-            && close_rel > 0
+            && !cache.no_close_eq
         {
-            let inner = &src[i + 2..i + 2 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.union(InlineMarks::HIGHLIGHT),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 2 + close_rel + 2;
-            continue;
+            match find_unescaped(&src[i + 2..], "==") {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 2..i + 2 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.union(InlineMarks::HIGHLIGHT),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 2 + close_rel + 2;
+                    continue;
+                }
+                None => cache.no_close_eq = true,
+                _ => {}
+            }
         }
 
         // Subscript ~...~ (must not start a ~~ run; mutually exclusive with SUPERSCRIPT).
         if bytes[i] == b'~'
             && !src[i..].starts_with("~~")
             && !active_marks.contains(InlineMarks::SUBSCRIPT)
-            && let Some(close_rel) = find_unescaped_single_tilde(&src[i + 1..])
-            && close_rel > 0
+            && !cache.no_close_tilde
         {
-            let inner = &src[i + 1..i + 1 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.insert_exclusive(InlineMarks::SUBSCRIPT),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 1 + close_rel + 1;
-            continue;
+            match find_unescaped_single_tilde(&src[i + 1..]) {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 1..i + 1 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.insert_exclusive(InlineMarks::SUBSCRIPT),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+                None => cache.no_close_tilde = true,
+                _ => {}
+            }
         }
 
         // Superscript ^...^ (mutually exclusive with SUBSCRIPT).
         if bytes[i] == b'^'
             && !active_marks.contains(InlineMarks::SUPERSCRIPT)
-            && let Some(close_rel) = find_unescaped(&src[i + 1..], "^")
-            && close_rel > 0
+            && !cache.no_close_caret
         {
-            let inner = &src[i + 1..i + 1 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.insert_exclusive(InlineMarks::SUPERSCRIPT),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 1 + close_rel + 1;
-            continue;
+            match find_unescaped(&src[i + 1..], "^") {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 1..i + 1 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.insert_exclusive(InlineMarks::SUPERSCRIPT),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+                None => cache.no_close_caret = true,
+                _ => {}
+            }
         }
 
         // Italic *...*
         if bytes[i] == b'*'
             && !src[i..].starts_with("**")
             && !active_marks.contains(InlineMarks::ITALIC)
-            && let Some(close_rel) = find_unescaped_single_star(&src[i + 1..])
-            && close_rel > 0
+            && !cache.no_close_star
         {
-            let inner = &src[i + 1..i + 1 + close_rel];
-            parse_inline_segment(
-                inner,
-                active_marks.union(InlineMarks::ITALIC),
-                active_link,
-                out_text,
-                out_spans,
-                out_footnotes,
-            );
-            i += 1 + close_rel + 1;
-            continue;
+            match find_unescaped_single_star(&src[i + 1..]) {
+                Some(close_rel) if close_rel > 0 => {
+                    let inner = &src[i + 1..i + 1 + close_rel];
+                    parse_inline_segment(
+                        inner,
+                        active_marks.union(InlineMarks::ITALIC),
+                        active_link,
+                        out_text,
+                        out_spans,
+                        out_footnotes,
+                    );
+                    i += 1 + close_rel + 1;
+                    continue;
+                }
+                None => cache.no_close_star = true,
+                _ => {}
+            }
         }
 
         let ch = src[i..].chars().next().unwrap();
@@ -984,23 +1084,6 @@ fn push_styled(
         marks,
         link: link.map(str::to_owned),
     });
-}
-
-fn find_closing_ticks(s: &str, count: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if run == count {
-                return Some(i);
-            }
-            i += run;
-        } else {
-            i += 1;
-        }
-    }
-    None
 }
 
 fn find_unescaped(s: &str, needle: &str) -> Option<usize> {
@@ -1105,7 +1188,7 @@ fn is_valid_autolink_email(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
-fn parse_angle_autolink_at(s: &str) -> Option<(&str, String, usize)> {
+fn parse_angle_autolink_at_bounded(s: &str) -> Result<(&str, String, usize), usize> {
     debug_assert!(s.starts_with('<'));
     let bytes = s.as_bytes();
     let mut i = 1;
@@ -1114,22 +1197,22 @@ fn parse_angle_autolink_at(s: &str) -> Option<(&str, String, usize)> {
         if b == b'>' {
             let inner = &s[1..i];
             if crate::editor::is_safe_url(inner) {
-                return Some((inner, inner.to_owned(), i + 1));
+                return Ok((inner, inner.to_owned(), i + 1));
             }
             if is_valid_autolink_email(inner) {
-                return Some((inner, format!("mailto:{inner}"), i + 1));
+                return Ok((inner, format!("mailto:{inner}"), i + 1));
             }
-            return None;
+            return Err(i + 1);
         }
         if b == b'<' || b.is_ascii_control() || b.is_ascii_whitespace() {
-            return None;
+            return Err(i);
         }
         i += 1;
     }
-    None
+    Err(bytes.len())
 }
 
-fn parse_link_at(s: &str) -> Option<(&str, String, usize)> {
+fn parse_link_at_bounded(s: &str) -> Result<(&str, String, usize), usize> {
     debug_assert!(s.starts_with('['));
     let bytes = s.as_bytes();
     let mut i = 1;
@@ -1145,28 +1228,34 @@ fn parse_link_at(s: &str) -> Option<(&str, String, usize)> {
         }
         i += 1;
     }
-    let cb = close_bracket?;
+    let Some(cb) = close_bracket else {
+        return Err(bytes.len());
+    };
     if cb == 1 || bytes.get(cb + 1) != Some(&b'(') {
-        return None;
+        return Err(cb + 1);
     }
     let mut j = cb + 2;
     let mut url = String::new();
     while j < bytes.len() {
         if bytes[j] == b'\\' && j + 1 < bytes.len() {
-            let ch = s[j + 1..].chars().next()?;
+            let Some(ch) = s[j + 1..].chars().next() else {
+                return Err(bytes.len());
+            };
             url.push(ch);
             j += 1 + ch.len_utf8();
             continue;
         }
         if bytes[j] == b')' {
             if url.is_empty() || !crate::editor::is_safe_url(&url) {
-                return None;
+                return Err(cb + 1);
             }
-            return Some((&s[1..cb], url, j + 1));
+            return Ok((&s[1..cb], url, j + 1));
         }
-        let ch = s[j..].chars().next()?;
+        let Some(ch) = s[j..].chars().next() else {
+            return Err(bytes.len());
+        };
         url.push(ch);
         j += ch.len_utf8();
     }
-    None
+    Err(bytes.len())
 }

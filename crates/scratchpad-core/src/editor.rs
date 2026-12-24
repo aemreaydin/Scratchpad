@@ -334,6 +334,12 @@ impl SlotDocument {
         new_text: &str,
         mark_after: Option<Option<Range<usize>>>,
     ) -> EditOutcome {
+        if !self.can_accept_text_insert(new_text, 64) {
+            return EditOutcome {
+                mutated: false,
+                trigger_fired: false,
+            };
+        }
         if let Some(r) = range_utf16 {
             self.set_selection_from_global_utf16(r, false);
         } else if let Some((block, ref mrange)) = self.marked_range.clone() {
@@ -347,7 +353,7 @@ impl SlotDocument {
         let is_marking = mark_after.is_some();
         let start_pos = self.selection.ordered().0;
         let outcome = if is_marking {
-            self.insert_text_internal(new_text, false)
+            self.insert_text_internal(new_text, false, true)
         } else {
             self.insert_text(new_text)
         };
@@ -380,12 +386,23 @@ impl SlotDocument {
     }
 
     pub fn insert_text(&mut self, raw: &str) -> EditOutcome {
-        self.insert_text_internal(raw, true)
+        self.insert_text_internal(raw, true, true)
     }
 
-    fn insert_text_internal(&mut self, raw: &str, run_triggers: bool) -> EditOutcome {
+    fn insert_text_internal(
+        &mut self,
+        raw: &str,
+        run_triggers: bool,
+        preserve_active_marks: bool,
+    ) -> EditOutcome {
         let text = normalize_line_endings(raw);
         if text.is_empty() && self.selection.is_collapsed() {
+            return EditOutcome {
+                mutated: false,
+                trigger_fired: false,
+            };
+        }
+        if !self.can_accept_text_insert(&text, 64) {
             return EditOutcome {
                 mutated: false,
                 trigger_fired: false,
@@ -404,7 +421,11 @@ impl SlotDocument {
             }
             let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
             let replace_range = self.blocks[b].expand_range_for_footnote_refs(off..off);
-            let marks = self.active_marks;
+            let marks = if preserve_active_marks {
+                self.active_marks
+            } else {
+                InlineMarks::NONE
+            };
             let insert_len = lines[0].len();
             self.blocks[b]
                 .text
@@ -429,13 +450,19 @@ impl SlotDocument {
             };
         }
 
-        // Multi-line insertion
+        // Multi-line insertion: preserve CodeBlock language on continuation lines 2..N.
         let mut cur_block = self.selection.head.block;
         let mut cur_off =
             clamp_to_grapheme_boundary(&self.blocks[cur_block].text, self.selection.head.offset);
+        let cont_kind = match &self.blocks[cur_block].kind {
+            BlockKind::CodeBlock { language } => BlockKind::CodeBlock {
+                language: language.clone(),
+            },
+            _ => BlockKind::Paragraph,
+        };
         for (i, part) in lines.iter().enumerate() {
             if i > 0 {
-                self.split_block_at(cur_block, cur_off, BlockKind::Paragraph);
+                self.split_block_at(cur_block, cur_off, cont_kind.clone());
                 cur_block += 1;
                 cur_off = 0;
             }
@@ -466,28 +493,143 @@ impl SlotDocument {
         }
     }
 
-    /// Plain-text paste: strips rich formatting, normalizes line endings, and wraps selected text
-    /// as a link if clipboard holds an `http://` or `https://` URL.
+    /// Plain-text paste: wraps non-code selections with pasted URLs, parses Markdown (`<= 512 KiB`)
+    /// outside code contexts with safe left/right block splicing, or falls back to literal paste.
     pub fn paste_plain_text(&mut self, clipboard: &str) -> EditOutcome {
         let trimmed = clipboard.trim();
         if !self.selection.is_collapsed()
             && is_safe_url(trimmed)
             && !trimmed.contains(char::is_whitespace)
+            && !self.is_selection_in_code_or_hr_only()
+            && self.apply_link(trimmed)
         {
-            let applied = self.apply_link(trimmed);
             return EditOutcome {
-                mutated: applied,
-                trigger_fired: applied,
+                mutated: true,
+                trigger_fired: true,
             };
         }
-        self.insert_text_internal(clipboard, false)
+
+        let normalized = normalize_line_endings(clipboard);
+        if normalized.is_empty() {
+            return self.insert_text_internal(clipboard, false, true);
+        }
+        if normalized.len() > crate::MAX_MARKDOWN_PASTE_BYTES || self.is_in_code_for_paste() {
+            return self.insert_text_internal(clipboard, false, true);
+        }
+
+        let mut parsed = from_markdown(&normalized);
+        if parsed.is_empty() {
+            return self.insert_text_internal(clipboard, false, true);
+        }
+        for block in &mut parsed {
+            autolink_block_bare_urls(block);
+        }
+
+        // Check cumulative serialized MAX_DOC_BYTES before mutating.
+        let pasted_md = to_markdown(&parsed);
+        if !self.can_accept_serialized_extra(pasted_md.len()) {
+            return EditOutcome {
+                mutated: false,
+                trigger_fired: false,
+            };
+        }
+
+        self.push_undo();
+        self.marked_range = None;
+        self.delete_selection_no_undo();
+
+        let b = self.selection.head.block;
+        let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+        let len = self.blocks[b].text.len();
+        let left_non_empty = off > 0;
+        let right_non_empty = off < len;
+
+        let right_part = if right_non_empty {
+            let mut rt = Block::new(BlockKind::Paragraph, &self.blocks[b].text[off..]);
+            rt.spans = self.blocks[b].slice_spans(off..len);
+            rt.footnote_refs = self.blocks[b].slice_footnote_refs(off..len);
+            rt.normalize_spans();
+            self.blocks[b].text.truncate(off);
+            self.blocks[b].update_footnote_refs_for_replace(off..len, 0);
+            self.blocks[b].update_spans_for_replace(off..len, 0, InlineMarks::NONE, None);
+            self.recompute_block_counts(b);
+            Some(rt)
+        } else {
+            None
+        };
+
+        let first_is_para = parsed[0].kind == BlockKind::Paragraph;
+        let mut last_idx = b;
+
+        if left_non_empty && !first_is_para {
+            // Keep left prefix in its current block and insert pasted blocks after it.
+            let insert_count = parsed.len();
+            for (k, mut blk) in parsed.into_iter().enumerate() {
+                blk.normalize_spans();
+                blk.recompute_counts();
+                self.total_words += blk.word_count;
+                self.total_chars += blk.char_count;
+                self.blocks.insert(b + 1 + k, blk);
+            }
+            last_idx = b + insert_count;
+        } else {
+            let mut iter = parsed.into_iter();
+            let first = iter.next().unwrap();
+            if !left_non_empty
+                && (first.kind != BlockKind::Paragraph
+                    || self.blocks[b].kind == BlockKind::HorizontalRule)
+            {
+                self.blocks[b].kind = first.kind.clone();
+            }
+            self.blocks[b].append_from(&first);
+            self.recompute_block_counts(b);
+
+            for (k, mut blk) in iter.enumerate() {
+                blk.normalize_spans();
+                blk.recompute_counts();
+                self.total_words += blk.word_count;
+                self.total_chars += blk.char_count;
+                self.blocks.insert(b + 1 + k, blk);
+                last_idx = b + 1 + k;
+            }
+        }
+
+        let caret_pos = Position::new(last_idx, self.blocks[last_idx].text.len());
+        if let Some(rt) = right_part {
+            if self.blocks[last_idx].kind == BlockKind::HorizontalRule
+                || matches!(self.blocks[last_idx].kind, BlockKind::CodeBlock { .. })
+            {
+                let mut trailing = rt;
+                trailing.recompute_counts();
+                self.total_words += trailing.word_count;
+                self.total_chars += trailing.char_count;
+                self.blocks.insert(last_idx + 1, trailing);
+            } else {
+                self.blocks[last_idx].append_from(&rt);
+                self.recompute_block_counts(last_idx);
+            }
+        }
+
+        self.selection = Selection::collapsed(caret_pos);
+        self.dirty = true;
+        self.sync_active_marks();
+        EditOutcome {
+            mutated: true,
+            trigger_fired: true,
+        }
     }
 
     pub fn paste_raw_text(&mut self, clipboard: &str) -> EditOutcome {
-        self.insert_text_internal(clipboard, false)
+        self.insert_text_internal(clipboard, false, false)
     }
 
     pub fn insert_newline(&mut self) -> EditOutcome {
+        if !self.can_accept_serialized_extra(16) {
+            return EditOutcome {
+                mutated: false,
+                trigger_fired: false,
+            };
+        }
         self.push_undo();
         self.marked_range = None;
         self.delete_selection_no_undo();
@@ -920,14 +1062,29 @@ impl SlotDocument {
         if !is_safe_url(trimmed) {
             return false;
         }
-        self.push_undo();
-        self.marked_range = None;
         if self.selection.is_collapsed() {
             let b = self.selection.head.block;
-            let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
-            if self.blocks[b].kind == BlockKind::HorizontalRule {
-                self.blocks[b].kind = BlockKind::Paragraph;
+            if matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
+                || self.blocks[b].kind == BlockKind::HorizontalRule
+            {
+                return false;
             }
+            let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+            if let Some(link_range) = enclosing_link_range(&self.blocks[b], off) {
+                if !self.can_accept_serialized_extra(trimmed.len() + 8) {
+                    return false;
+                }
+                self.push_undo();
+                self.marked_range = None;
+                apply_link_to_block_range(&mut self.blocks[b], link_range, trimmed);
+                self.dirty = true;
+                return true;
+            }
+            if !self.can_accept_text_insert(trimmed, trimmed.len() + 16) {
+                return false;
+            }
+            self.push_undo();
+            self.marked_range = None;
             self.blocks[b].text.insert_str(off, trimmed);
             self.blocks[b].update_footnote_refs_for_replace(off..off, trimmed.len());
             self.blocks[b].update_spans_for_replace(
@@ -942,13 +1099,25 @@ impl SlotDocument {
             return true;
         }
 
+        if self.is_selection_in_code_or_hr_only() {
+            return false;
+        }
         let (start, end) = self.selection.ordered();
+        let extra = (end.block - start.block + 1).saturating_mul(trimmed.len() + 8);
+        if !self.can_accept_serialized_extra(extra) {
+            return false;
+        }
+        let mut any_applied = false;
+        self.push_undo();
+        self.marked_range = None;
         for (b, block) in self.blocks[start.block..=end.block]
             .iter_mut()
             .enumerate()
             .map(|(i, blk)| (start.block + i, blk))
         {
-            if block.kind == BlockKind::HorizontalRule {
+            if block.kind == BlockKind::HorizontalRule
+                || matches!(block.kind, BlockKind::CodeBlock { .. })
+            {
                 continue;
             }
             let seg_start = if b == start.block { start.offset } else { 0 };
@@ -959,7 +1128,12 @@ impl SlotDocument {
             };
             if seg_start < seg_end {
                 apply_link_to_block_range(block, seg_start..seg_end, trimmed);
+                any_applied = true;
             }
+        }
+        if !any_applied {
+            self.undo_stack.pop();
+            return false;
         }
         self.dirty = true;
         true
@@ -1038,7 +1212,7 @@ impl SlotDocument {
         });
         let any_list = (start.block..=end.block).any(|b| self.blocks[b].kind.is_list());
         if any_list {
-            if !can_indent {
+            if !can_indent || !self.can_accept_serialized_extra((end.block - start.block + 1) * 4) {
                 return false;
             }
             self.push_undo();
@@ -1062,7 +1236,7 @@ impl SlotDocument {
             self.dirty = true;
             return true;
         }
-        self.insert_text_internal("  ", false).mutated
+        self.insert_text_internal("  ", false, true).mutated
     }
 
     pub fn outdent(&mut self) -> bool {
@@ -1863,6 +2037,96 @@ impl SlotDocument {
 
     // --- Internal helpers ---
 
+    fn estimated_serialized_bytes(&self) -> usize {
+        let mut total = self.blocks.len().saturating_mul(12);
+        for b in &self.blocks {
+            total = total.saturating_add(b.text.len().saturating_mul(2));
+            for sp in &b.spans {
+                total = total.saturating_add(16 + sp.link.as_ref().map_or(0, String::len));
+            }
+            for r in &b.footnote_refs {
+                total = total.saturating_add(r.id.len() + 4);
+            }
+        }
+        total
+    }
+
+    fn can_accept_serialized_extra(&self, extra_bytes: usize) -> bool {
+        if self
+            .estimated_serialized_bytes()
+            .saturating_add(extra_bytes)
+            <= crate::MAX_DOC_BYTES
+        {
+            return true;
+        }
+        self.to_markdown().len().saturating_add(extra_bytes) <= crate::MAX_DOC_BYTES
+    }
+
+    fn can_accept_text_insert(&self, raw_text: &str, overhead: usize) -> bool {
+        let worst_extra = raw_text.len().saturating_mul(2).saturating_add(overhead);
+        if self
+            .estimated_serialized_bytes()
+            .saturating_add(worst_extra)
+            <= crate::MAX_DOC_BYTES
+        {
+            return true;
+        }
+        let mut escaped_extra = 0usize;
+        for ch in raw_text.chars() {
+            escaped_extra = escaped_extra.saturating_add(match ch {
+                '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '^' | '=' => 2,
+                _ => ch.len_utf8(),
+            });
+        }
+        self.to_markdown().len().saturating_add(escaped_extra) <= crate::MAX_DOC_BYTES
+    }
+
+    fn is_in_code_for_paste(&self) -> bool {
+        if self.selection.is_collapsed() {
+            let b = self.selection.head.block;
+            return matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
+                || self.active_marks.contains(InlineMarks::CODE);
+        }
+        let (start, end) = self.selection.ordered();
+        matches!(self.blocks[start.block].kind, BlockKind::CodeBlock { .. })
+            || matches!(self.blocks[end.block].kind, BlockKind::CodeBlock { .. })
+            || self.selection_fully_has_mark(start, end, InlineMarks::CODE)
+    }
+
+    fn is_selection_in_code_or_hr_only(&self) -> bool {
+        let (start, end) = self.selection.ordered();
+        let mut any_editable = false;
+        for (b, blk) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .take(end.block + 1)
+            .skip(start.block)
+        {
+            if matches!(blk.kind, BlockKind::CodeBlock { .. })
+                || blk.kind == BlockKind::HorizontalRule
+            {
+                continue;
+            }
+            let s = if b == start.block { start.offset } else { 0 };
+            let e = if b == end.block {
+                end.offset
+            } else {
+                blk.text.len()
+            };
+            if s < e {
+                any_editable = true;
+                let all_code = blk.spans.iter().any(|sp| {
+                    sp.marks.contains(InlineMarks::CODE) && sp.range.start <= s && sp.range.end >= e
+                });
+                if all_code {
+                    return true;
+                }
+            }
+        }
+        !any_editable
+    }
+
     fn selection_covers_entire_doc(&self) -> bool {
         if self.selection.is_collapsed() {
             return false;
@@ -2244,6 +2508,92 @@ pub fn is_safe_url(url: &str) -> bool {
         }
     }
     false
+}
+
+fn enclosing_link_range(block: &Block, offset: usize) -> Option<Range<usize>> {
+    let seed_idx = block
+        .spans
+        .iter()
+        .position(|sp| sp.link.is_some() && offset > sp.range.start && offset < sp.range.end)
+        .or_else(|| {
+            block.spans.iter().position(|sp| {
+                sp.link.is_some() && offset >= sp.range.start && offset < sp.range.end
+            })
+        })
+        .or_else(|| {
+            block
+                .spans
+                .iter()
+                .position(|sp| sp.link.is_some() && sp.range.end == offset)
+        })?;
+    let url = block.spans[seed_idx].link.as_deref()?;
+    let mut start = block.spans[seed_idx].range.start;
+    let mut end = block.spans[seed_idx].range.end;
+
+    let mut left = seed_idx;
+    while left > 0 {
+        let prev = &block.spans[left - 1];
+        if prev.range.end == start && prev.link.as_deref() == Some(url) {
+            start = prev.range.start;
+            left -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut right = seed_idx + 1;
+    while right < block.spans.len() {
+        let next = &block.spans[right];
+        if next.range.start == end && next.link.as_deref() == Some(url) {
+            end = next.range.end;
+            right += 1;
+        } else {
+            break;
+        }
+    }
+    Some(start..end)
+}
+
+fn autolink_block_bare_urls(block: &mut Block) {
+    if matches!(block.kind, BlockKind::CodeBlock { .. }) || block.kind == BlockKind::HorizontalRule
+    {
+        return;
+    }
+    let mut ranges_to_link: Vec<(Range<usize>, String)> = Vec::new();
+    let mut idx = 0usize;
+    let bytes = block.text.as_bytes();
+    while idx < bytes.len() {
+        let ch = block.text[idx..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            idx += ch.len_utf8();
+            continue;
+        }
+        let tok_start = idx;
+        while idx < bytes.len() {
+            let c = block.text[idx..].chars().next().unwrap();
+            if c.is_whitespace() {
+                break;
+            }
+            idx += c.len_utf8();
+        }
+        let raw_token = &block.text[tok_start..idx];
+        let trimmed = trim_autolink_trailing_punct(raw_token);
+        if trimmed.is_empty() || !is_safe_url(trimmed) {
+            continue;
+        }
+        let url_end = tok_start + trimmed.len();
+        let blocked = block.has_footnote_ref_overlapping(tok_start..url_end)
+            || block.spans.iter().any(|sp| {
+                sp.range.start < url_end
+                    && sp.range.end > tok_start
+                    && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
+            });
+        if !blocked {
+            ranges_to_link.push((tok_start..url_end, trimmed.to_owned()));
+        }
+    }
+    for (r, url) in ranges_to_link {
+        apply_link_to_block_range(block, r, &url);
+    }
 }
 
 fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {

@@ -416,6 +416,7 @@ pub struct ScratchpadView {
     auto_scroll_active: bool,
     last_pointer_pt: Point<Pixels>,
     last_ctrl_held: bool,
+    pub hovered_link_url: Option<String>,
     pub pending_scroll_to_caret: bool,
     pub scroll_y: f32,
     last_footnote_origin: Option<Position>,
@@ -503,6 +504,7 @@ impl ScratchpadView {
             auto_scroll_active: false,
             last_pointer_pt: Point::default(),
             last_ctrl_held: false,
+            hovered_link_url: None,
             pending_scroll_to_caret: false,
             scroll_y: 0.0,
             last_footnote_origin: None,
@@ -524,6 +526,23 @@ impl ScratchpadView {
 
     pub fn status_text(&self) -> Option<&str> {
         self.status_pill.as_ref().map(|(s, _)| s.as_str())
+    }
+
+    /// Footer text precedence at all widths (including 332px):
+    /// hovered URL > caret URL > status_pill > word/char count.
+    pub fn effective_footer_text(&self) -> String {
+        if let Some(ref url) = self.hovered_link_url {
+            return url.clone();
+        }
+        if let Some(url) = self.workspace.active().link_at_caret() {
+            return url.to_owned();
+        }
+        if let Some((ref status, _)) = self.status_pill {
+            return status.clone();
+        }
+        let words = self.workspace.active().word_count();
+        let chars = self.workspace.active().char_count();
+        format!("{words}w · {chars}c")
     }
 
     pub fn popover_input_entity(&self) -> &Entity<InputState> {
@@ -1135,6 +1154,12 @@ impl ScratchpadView {
     }
 
     pub fn cancel_pointer_gesture(&mut self, reason: CancelReason) {
+        if matches!(
+            reason,
+            CancelReason::Blur | CancelReason::TabChange | CancelReason::DocMutated
+        ) {
+            self.hovered_link_url = None;
+        }
         let effects = self.gesture.cancel(reason);
         if let Some(WindowDragAction::End) = effects.window_drag {
             self.finish_window_drag();
@@ -1305,8 +1330,18 @@ impl ScratchpadView {
         let ctrl_changed = self.last_ctrl_held != link_mod;
         self.last_pointer_pt = event.position;
         self.last_ctrl_held = link_mod;
+        let next_hover = {
+            let doc = self.workspace.active();
+            self.last_layout.link_at_point(event.position, |p| {
+                doc.blocks().get(p.block).and_then(|b| b.link_at(p.offset))
+            })
+        };
+        let hover_changed = self.hovered_link_url != next_hover;
+        if hover_changed {
+            self.hovered_link_url = next_hover;
+        }
         if self.gesture.is_idle() {
-            if ctrl_changed {
+            if ctrl_changed || hover_changed {
                 cx.notify();
             }
             return;
@@ -1462,6 +1497,9 @@ impl ScratchpadView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        if self.has_open_popover() {
+            return;
+        }
         if self.workspace.active_mut().paste_raw_text(&text).mutated {
             self.on_mutated(window, cx);
         }
@@ -1767,15 +1805,12 @@ impl Render for ScratchpadView {
 
         let active_ix = self.workspace.active_tab_index();
         let tab_count = self.workspace.tab_count();
-        let words = self.workspace.active().word_count();
-        let chars = self.workspace.active().char_count();
         let pinned = self.pinned;
-        let show_pinned_pill = pinned && self.status_pill.is_none();
-        let status_text = self
-            .status_pill
-            .as_ref()
-            .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| format!("{words}w · {chars}c"));
+        let show_pinned_pill = pinned
+            && self.hovered_link_url.is_none()
+            && self.workspace.active().link_at_caret().is_none()
+            && self.status_pill.is_none();
+        let status_text = self.effective_footer_text();
 
         let mut tab_bar = TabBar::new("workspace-tab-list")
             .underline()
@@ -2248,7 +2283,13 @@ impl Render for ScratchpadView {
                 v.open_popover(PopoverMode::Find, String::new(), "Find in tab…", w, cx);
             }))
             .on_action(cx.listener(|v, _: &OpenLinkPill, w, cx| {
-                v.open_popover(PopoverMode::Link, String::new(), "https://…", w, cx);
+                let initial = v
+                    .workspace
+                    .active()
+                    .link_at_caret()
+                    .unwrap_or("")
+                    .to_owned();
+                v.open_popover(PopoverMode::Link, initial, "https://…", w, cx);
             }))
             .on_action(cx.listener(|v, _: &OpenSettings, _, _cx| {
                 let _ = v.shared.open_settings_tx.try_send(None);
@@ -2417,6 +2458,7 @@ impl Render for ScratchpadView {
             // Main distraction-free writing canvas (custom Element preserving flat-block WYSIWYG + IME).
             .child(
                 div()
+                    .id("scratchpad-editor-canvas")
                     .flex_1()
                     .min_h_0()
                     .relative()
@@ -2425,6 +2467,11 @@ impl Render for ScratchpadView {
                     .pb(px(EDITOR_PAD_BOTTOM_LOGICAL))
                     .overflow_hidden()
                     .cursor_text()
+                    .on_hover(cx.listener(|v, hovered, _, cx| {
+                        if !hovered && v.hovered_link_url.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
                     .on_scroll(cx.listener(Self::on_scroll_wheel))
                     .child(WysiwygEditorElement {

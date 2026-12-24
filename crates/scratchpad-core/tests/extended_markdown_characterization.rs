@@ -543,13 +543,20 @@ fn inline_marks_dos_bounds_normalize_and_delimiters() {
 
 #[test]
 fn char_paste_current_behavior() {
-    // paste_plain_text currently skips triggers and inserts literal Markdown.
+    // paste_plain_text parses Markdown outside code contexts (see Slice 7 tests).
     let mut doc = SlotDocument::new();
     doc.paste_plain_text("- [ ] item\n**bold**");
-    assert_eq!(doc.blocks()[0].kind, BlockKind::Paragraph);
-    assert_eq!(doc.blocks()[0].text, "- [ ] item");
+    assert_eq!(
+        doc.blocks()[0].kind,
+        BlockKind::Checklist {
+            indent: 0,
+            checked: false
+        }
+    );
+    assert_eq!(doc.blocks()[0].text, "item");
     assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
-    assert_eq!(doc.blocks()[1].text, "**bold**");
+    assert_eq!(doc.blocks()[1].text, "bold");
+    assert!(doc.blocks()[1].spans[0].marks.contains(InlineMarks::BOLD));
 
     // URL paste over non-empty selection wraps as link.
     let mut wrapped = SlotDocument::new();
@@ -821,4 +828,185 @@ fn footnotes_atomicity_exclusivity_triggers_and_pointer() {
         Selection::collapsed(Position::new(0, 3))
     );
     clamp_doc.assert_invariants();
+}
+
+#[test]
+fn paste_markdown_splicing_code_guards_and_raw_fixes() {
+    use scratchpad_core::{MAX_MARKDOWN_PASTE_BYTES, Position, Selection};
+
+    // Outside code, paste_plain_text parses Markdown <= 512 KiB with guarded bare URL pass.
+    let mut doc = SlotDocument::new();
+    doc.paste_plain_text("- [ ] item\n**bold** https://example.com");
+    assert_eq!(
+        doc.blocks()[0].kind,
+        BlockKind::Checklist {
+            indent: 0,
+            checked: false
+        }
+    );
+    assert_eq!(doc.blocks()[0].text, "item");
+    assert!(doc.blocks()[1].spans[0].marks.contains(InlineMarks::BOLD));
+    assert_eq!(
+        doc.blocks()[1].link_at(doc.blocks()[1].text.len() - 1),
+        Some("https://example.com")
+    );
+    doc.assert_invariants();
+
+    // Left-prefix splice: non-empty left prefix + non-Paragraph first pasted block keeps left prefix.
+    let mut left = SlotDocument::from_markdown("hello");
+    left.paste_plain_text("# Heading\nnext");
+    assert_eq!(left.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(left.blocks()[0].text, "hello");
+    assert_eq!(left.blocks()[1].kind, BlockKind::Heading(1));
+    assert_eq!(left.blocks()[1].text, "Heading");
+    assert_eq!(left.blocks()[2].text, "next");
+    left.assert_invariants();
+
+    // Right-tail splice: non-empty right tail after HR or CodeBlock goes into new trailing Paragraph.
+    let mut right_hr = SlotDocument::from_markdown("ab");
+    right_hr.set_cursor(Position::new(0, 1), false);
+    right_hr.paste_plain_text("top\n---");
+    assert_eq!(right_hr.blocks()[0].text, "atop");
+    assert_eq!(right_hr.blocks()[1].kind, BlockKind::HorizontalRule);
+    assert_eq!(right_hr.blocks()[2].kind, BlockKind::Paragraph);
+    assert_eq!(right_hr.blocks()[2].text, "b");
+    right_hr.assert_invariants();
+
+    // Paste inside CodeBlock skips Markdown parsing AND preserves language on lines 2..N.
+    let mut cb = SlotDocument::from_markdown("```rust\nfn main() {}\n```");
+    cb.set_cursor(Position::new(0, 12), false);
+    cb.paste_plain_text("\n**not bold**\n- [ ] nope");
+    assert!(
+        cb.blocks().iter().all(|b| {
+            matches!(&b.kind, BlockKind::CodeBlock { language: Some(l) } if l == "rust")
+        })
+    );
+    assert!(cb.blocks().iter().all(|b| b.spans.is_empty()));
+    cb.assert_invariants();
+
+    // Paste URL over selection inside CodeBlock or inline CODE falls through to literal insert.
+    let mut cb_url = SlotDocument::from_markdown("```rust\nfoo\n```");
+    cb_url.select_all();
+    let out = cb_url.paste_plain_text("https://example.com");
+    assert!(out.mutated);
+    assert!(!out.trigger_fired);
+    assert_eq!(cb_url.blocks()[0].text, "https://example.com");
+    assert!(cb_url.blocks()[0].spans.is_empty());
+
+    let mut code_url = SlotDocument::from_markdown("`foo`");
+    code_url.select_all();
+    let out2 = code_url.paste_plain_text("https://example.com");
+    assert!(out2.mutated);
+    assert!(!out2.trigger_fired);
+    assert_eq!(code_url.blocks()[0].text, "https://example.com");
+    assert_eq!(code_url.blocks()[0].spans[0].marks, InlineMarks::CODE);
+
+    // Inline CODE active_marks skips Markdown parsing on collapsed paste.
+    let mut in_code = SlotDocument::new();
+    in_code.toggle_mark(InlineMarks::CODE);
+    in_code.paste_plain_text("**lit**");
+    assert_eq!(in_code.blocks()[0].text, "**lit**");
+    assert_eq!(in_code.blocks()[0].spans[0].marks, InlineMarks::CODE);
+
+    // Single-line paste_raw_text inserts with InlineMarks::NONE even if bold active.
+    let mut raw = SlotDocument::new();
+    raw.toggle_mark(InlineMarks::BOLD);
+    raw.paste_raw_text("**raw**");
+    assert_eq!(raw.blocks()[0].text, "**raw**");
+    assert!(raw.blocks()[0].spans.is_empty());
+
+    // > 512 KiB falls back to literal plain paste.
+    let huge = format!("**a**{}", "x".repeat(MAX_MARKDOWN_PASTE_BYTES));
+    let mut huge_doc = SlotDocument::new();
+    huge_doc.paste_plain_text(&huge);
+    assert!(huge_doc.blocks()[0].text.starts_with("**a**"));
+    assert!(huge_doc.blocks()[0].spans.is_empty());
+    huge_doc.assert_invariants();
+
+    // Non-collapsed selection wholly CODE skips Markdown parsing.
+    let mut sel_code = SlotDocument::from_markdown("`hello`");
+    sel_code.set_selection_range(
+        Position::new(0, 0),
+        Position::new(0, 5),
+        scratchpad_core::LineAffinity::Downstream,
+    );
+    assert_eq!(
+        sel_code.selection(),
+        Selection {
+            anchor: Position::new(0, 0),
+            head: Position::new(0, 5),
+        }
+    );
+    sel_code.paste_plain_text("**lit**");
+    assert_eq!(sel_code.blocks()[0].text, "**lit**");
+    assert_eq!(sel_code.blocks()[0].spans[0].marks, InlineMarks::CODE);
+}
+
+#[test]
+fn apply_link_multispan_collapsed_and_code_hr_noop() {
+    use scratchpad_core::Position;
+
+    // Pure no-op inside CodeBlock (no undo push, no dirty).
+    let mut cb = SlotDocument::from_markdown("```rs\nlet x = 1;\n```");
+    assert!(!cb.apply_link("https://example.com"));
+    assert!(!cb.is_dirty());
+    assert!(!cb.undo());
+
+    // Pure no-op on HR-only selection.
+    let mut hr = SlotDocument::from_markdown("---");
+    assert_eq!(hr.blocks()[0].kind, BlockKind::HorizontalRule);
+    assert!(!hr.apply_link("https://example.com"));
+    assert!(!hr.is_dirty());
+    assert!(!hr.undo());
+
+    // Collapsed caret inside multi-span formatted link updates ALL contiguous spans sharing URL.
+    let mut doc = SlotDocument::from_markdown("[foo **bar** baz](https://old.example)");
+    doc.set_cursor(Position::new(0, 5), false);
+    assert!(doc.apply_link("https://new.example"));
+    assert_eq!(doc.blocks()[0].text, "foo bar baz");
+    assert_eq!(doc.to_markdown(), "[foo **bar** baz](https://new.example)");
+    doc.assert_invariants();
+}
+
+#[test]
+fn parser_dos_linear_scanners_and_max_doc_bytes() {
+    use scratchpad_core::MAX_DOC_BYTES;
+    use std::time::Instant;
+
+    let start = Instant::now();
+    let _ = from_markdown(&"*a*".repeat(170_000));
+    let _ = from_markdown(&format!("{} ]x", "[".repeat(50_000)));
+    let _ = from_markdown(&"[a](javascript:x)".repeat(30_000));
+    let _ = from_markdown(&"*".repeat(500_000));
+    let _ = from_markdown(&"~".repeat(500_000));
+    let mut ticks = String::new();
+    for k in 1..=250 {
+        ticks.push_str(&"`".repeat(k));
+        ticks.push(' ');
+    }
+    let _ = from_markdown(&ticks);
+    let _ = from_markdown(&"<".repeat(200_000));
+    assert!(
+        start.elapsed().as_secs_f32() < 5.0,
+        "pathological parser inputs too slow: {:?}",
+        start.elapsed()
+    );
+
+    // Cumulative serialized MAX_DOC_BYTES cap prevents overshoot without corrupting doc.
+    let mut doc = SlotDocument::new();
+    let chunk = "a".repeat(MAX_DOC_BYTES / 2);
+    assert!(doc.paste_raw_text(&chunk).mutated);
+    assert!(doc.paste_raw_text(&chunk).mutated);
+    let before_len = doc.to_markdown().len();
+    assert!(!doc.paste_raw_text("overflow").mutated);
+    assert!(!doc.insert_text("overflow").mutated);
+    assert!(!doc.insert_newline().mutated);
+    assert!(!doc.indent());
+    assert!(!doc.replace_global_utf16_range(None, "overflow").mutated);
+    assert!(
+        !doc.replace_and_mark_global_utf16_range(None, "overflow", None)
+            .mutated
+    );
+    assert_eq!(doc.to_markdown().len(), before_len);
+    doc.assert_invariants();
 }
