@@ -50,8 +50,8 @@ impl Default for ScratchpadSpacing {
         Self {
             tokens: SpacingTokens::default(),
             editor_pad_x: 20.0,
-            app_bar_pad_x: 8.0,
-            footer_pad_x: 18.0,
+            app_bar_pad_x: scratchpad_platform::APP_BAR_PAD_X_LOGICAL,
+            footer_pad_x: scratchpad_platform::APP_BAR_PAD_X_LOGICAL,
         }
     }
 }
@@ -181,8 +181,8 @@ impl Theme {
             t.colors.sidebar_primary_foreground = accent_fg;
             t.colors.group_box = surface;
             t.colors.group_box_foreground = fg;
-            t.colors.switch = muted;
-            t.colors.switch_thumb = fg;
+            t.colors.switch = input;
+            t.colors.switch_thumb = bg;
             t.colors.tab = bg;
             t.colors.tab_bar = bg;
             t.colors.tab_bar_segmented = surface;

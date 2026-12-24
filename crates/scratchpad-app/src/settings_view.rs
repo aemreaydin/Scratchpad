@@ -523,24 +523,14 @@ impl SettingsView {
     }
 
     fn run_update_secondary_action(&mut self, cx: &mut Context<Self>) {
-        match self.update_state.clone() {
-            UpdateState::UpdateAvailable { offer } => {
-                self.settings.skipped_update_version = Some(offer.version.to_string());
-                self.last_verified_offer = None;
-                self.update_state = UpdateState::Idle;
-                let _ = self
-                    .update_tx
-                    .try_send(UpdateUiMessage::Event(UpdateEvent::Reset));
-                self.emit_change(cx);
-            }
-            UpdateState::ReadyToInstall { release_url, .. }
-            | UpdateState::Error {
-                fallback_url: release_url,
-                ..
-            } => {
-                self.update_controller.open_external_url(&release_url);
-            }
-            _ => {}
+        if let UpdateState::UpdateAvailable { offer } = self.update_state.clone() {
+            self.settings.skipped_update_version = Some(offer.version.to_string());
+            self.last_verified_offer = None;
+            self.update_state = UpdateState::Idle;
+            let _ = self
+                .update_tx
+                .try_send(UpdateUiMessage::Event(UpdateEvent::Reset));
+            self.emit_change(cx);
         }
         cx.notify();
     }
@@ -767,6 +757,15 @@ fn shortcut_row(label: &'static str, keys: String) -> impl IntoElement {
         .child(Kbd::label(keys))
 }
 
+fn shortcut_rows_item(rows: Vec<(&'static str, String)>) -> SettingItem {
+    SettingItem::render(move |_, _, _| {
+        v_flex().w_full().min_w_0().gap_1().children(
+            rows.iter()
+                .map(|(label, keys)| shortcut_row(label, keys.clone())),
+        )
+    })
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rem = window.rem_size();
@@ -867,6 +866,7 @@ impl Render for SettingsView {
                         .w_full()
                 }));
             }
+            let mut claimed_primary = false;
             for item in report.items {
                 let item_id = item.id;
                 let primary_label = item.primary_action_label;
@@ -875,30 +875,35 @@ impl Render for SettingsView {
                 let badge = item.badge;
                 let detail = item.detail;
                 let state = item.state;
+                let use_primary = state == IntegrationCheckState::NeedsAttention
+                    && primary_label.is_some()
+                    && !claimed_primary;
+                if use_primary {
+                    claimed_primary = true;
+                }
                 let ent_act = ent.clone();
                 let ent_pane = ent.clone();
                 perm_group = perm_group.item(SettingItem::render(move |_, _, cx| {
-                    let (badge_fg, badge_border) = match state {
-                        IntegrationCheckState::Ready => (cx.theme().primary, cx.theme().primary),
-                        IntegrationCheckState::Optional => {
-                            (cx.theme().muted_foreground, cx.theme().input)
-                        }
-                        IntegrationCheckState::NeedsAttention => {
-                            (cx.theme().danger, cx.theme().danger)
-                        }
+                    let badge_fg = match state {
+                        IntegrationCheckState::Ready => cx.theme().link,
+                        IntegrationCheckState::Optional => cx.theme().muted_foreground,
+                        IntegrationCheckState::NeedsAttention => cx.theme().danger,
                     };
                     let mut actions = h_flex().flex_wrap().items_center().gap_2();
                     if let Some(label) = primary_label {
                         let ea = ent_act.clone();
-                        actions = actions.child(
-                            Button::new(SharedString::from(format!("perm-action-{item_id}")))
-                                .primary()
-                                .small()
-                                .label(label)
-                                .on_click(move |_, _, cx| {
-                                    ea.update(cx, |v, cx| v.run_integration_action(item_id, cx));
-                                }),
-                        );
+                        let btn = Button::new(SharedString::from(format!("perm-action-{item_id}")))
+                            .small()
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                ea.update(cx, |v, cx| v.run_integration_action(item_id, cx));
+                            });
+                        let btn = if use_primary {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        };
+                        actions = actions.child(btn);
                     }
                     if let Some(target_pane) = pane {
                         let btn_label = match target_pane {
@@ -920,43 +925,47 @@ impl Render for SettingsView {
                     v_flex()
                         .w_full()
                         .min_w_0()
-                        .gap_2()
+                        .gap_3()
                         .p_3()
                         .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(
-                            h_flex()
+                            v_flex()
                                 .w_full()
-                                .justify_between()
-                                .gap_2()
+                                .gap_1()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(cx.theme().foreground)
-                                        .child(title),
+                                    h_flex()
+                                        .w_full()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(cx.theme().foreground)
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(cx.theme().muted)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_fg)
+                                                .child(badge.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(badge_border)
+                                        .w_full()
                                         .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(badge_fg)
-                                        .child(badge.clone()),
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(detail.clone()),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(detail.clone()),
                         )
                         .when(primary_label.is_some() || pane.is_some(), |el| {
                             el.child(actions)
@@ -1077,7 +1086,7 @@ impl Render for SettingsView {
                                             preview.accent.into()
                                         }
                                     } else {
-                                        cx.theme().border
+                                        cx.theme().input
                                     })
                                     .child(
                                         h_flex()
@@ -1128,7 +1137,6 @@ impl Render for SettingsView {
                                             .min_w_0()
                                             .justify_between()
                                             .gap_1()
-                                            .pt_1()
                                             .child(
                                                 div()
                                                     .min_w_0()
@@ -1177,30 +1185,43 @@ impl Render for SettingsView {
                         }
                         rows.push(row);
                     }
-                    v_flex().w_full().min_w_0().gap_2().children(rows)
+                    v_flex().w_full().min_w_0().gap_3().children(rows)
                 }),
             ));
         }
 
         // --- Page: Keybinds ---
-        let mut keybinds_group = SettingGroup::new();
+        let mut window_keybinds_group = SettingGroup::new().title("Window");
         if let Some(err) = hotkey_error {
-            keybinds_group = keybinds_group.item(SettingItem::render(move |_, _, _| {
-                div()
-                    .id("hotkey-error-banner")
-                    .test_support()
-                    .w_full()
-                    .child(
-                        Alert::new("hotkey-error-alert", err.clone())
-                            .with_variant(AlertVariant::Error)
-                            .w_full(),
-                    )
-            }));
+            window_keybinds_group =
+                window_keybinds_group.item(SettingItem::render(move |_, _, _| {
+                    div()
+                        .id("hotkey-error-banner")
+                        .test_support()
+                        .w_full()
+                        .child(
+                            Alert::new("hotkey-error-alert", err.clone())
+                                .with_variant(AlertVariant::Error)
+                                .w_full(),
+                        )
+                }));
         }
-        let keybind_rows = [
+        let window_keybind_rows = vec![
             ("Show or hide", hotkey_label),
             ("Settings", format!("{mod_lbl}+,")),
             ("Always on top", format!("{mod_lbl}+Shift+P")),
+            ("Hide", "Esc".to_owned()),
+            (
+                "Quit",
+                if cfg!(target_os = "macos") {
+                    "⌘Q".to_owned()
+                } else {
+                    format!("{mod_lbl}+Shift+Q")
+                },
+            ),
+        ];
+        window_keybinds_group = window_keybinds_group.item(shortcut_rows_item(window_keybind_rows));
+        let tab_keybind_rows = vec![
             ("New tab", format!("{mod_lbl}+T")),
             ("Close tab", format!("{mod_lbl}+Shift+W")),
             ("Rename tab", "F2".to_owned()),
@@ -1212,6 +1233,11 @@ impl Render for SettingsView {
                     format!("{mod_lbl}/{alt_lbl}+1–9, Ctrl+Tab")
                 },
             ),
+        ];
+        let tabs_keybinds_group = SettingGroup::new()
+            .title("Tabs")
+            .item(shortcut_rows_item(tab_keybind_rows));
+        let editor_keybind_rows = vec![
             ("Find", format!("{mod_lbl}+F")),
             ("Add link", format!("{mod_lbl}+K")),
             ("Inline code", format!("{mod_lbl}+E / {mod_lbl}+`")),
@@ -1223,25 +1249,14 @@ impl Render for SettingsView {
                     format!("{mod_lbl}+Shift+E, ``` + Enter")
                 },
             ),
-            ("Hide", "Esc".to_owned()),
-            (
-                "Quit",
-                if cfg!(target_os = "macos") {
-                    "⌘Q".to_owned()
-                } else {
-                    format!("{mod_lbl}+Shift+Q")
-                },
-            ),
         ];
-        keybinds_group = keybinds_group.item(SettingItem::render(move |_, _, _| {
-            v_flex().w_full().min_w_0().gap_1().children(
-                keybind_rows
-                    .iter()
-                    .map(|(label, keys)| shortcut_row(label, keys.clone())),
-            )
-        }));
-        let keybinds_page =
-            SettingPage::new(SettingsSection::ShortcutsPrivacy.label()).group(keybinds_group);
+        let editor_keybinds_group = SettingGroup::new()
+            .title("Editor")
+            .item(shortcut_rows_item(editor_keybind_rows));
+        let keybinds_page = SettingPage::new(SettingsSection::ShortcutsPrivacy.label())
+            .group(window_keybinds_group)
+            .group(tabs_keybinds_group)
+            .group(editor_keybinds_group);
 
         // --- Page: Updates ---
         let upd_mode = self.update_controller.install_mode();
@@ -1261,213 +1276,32 @@ impl Render for SettingsView {
         let ent_upd_pre = ent.clone();
 
         let upd_status_item = SettingItem::render(move |_, _, cx| {
-            let has_secondary = matches!(upd_state, UpdateState::UpdateAvailable { .. })
-                || matches!(
-                    upd_state,
-                    UpdateState::ReadyToInstall { .. } if upd_mode.supports_in_app_install()
-                )
-                || matches!(
-                    upd_state,
-                    UpdateState::Error {
-                        retryable: true,
-                        ..
-                    }
-                );
-            let is_busy = matches!(
-                upd_state,
-                UpdateState::Verifying { .. } | UpdateState::Installing { .. }
+            let card = build_update_card_model(
+                &upd_state,
+                upd_mode,
+                &upd_ver,
+                upd_auto,
+                &upd_last_checked,
             );
-            let (title, detail, primary_lbl, secondary_lbl, is_err, progress, progress_lbl) =
-                match &upd_state {
-                    UpdateState::Idle => (
-                        "Ready to check".to_owned(),
-                        if upd_auto {
-                            format!("{upd_last_checked}. Automatic checks are enabled (daily).")
-                        } else {
-                            format!(
-                                "{upd_last_checked}. No requests leave your device unless you check or enable auto-check."
-                            )
-                        },
-                        "Check for updates",
-                        None,
-                        false,
-                        None,
-                        "Update progress",
-                    ),
-                    UpdateState::Checking => (
-                        "Checking for updates…".to_owned(),
-                        "Fetching signed release manifest over HTTPS.".to_owned(),
-                        "Cancel",
-                        None,
-                        false,
-                        None,
-                        "Checking for updates",
-                    ),
-                    UpdateState::UpToDate { .. } => (
-                        format!("Scratchpad {upd_ver} is up to date"),
-                        upd_last_checked.clone(),
-                        "Check again",
-                        None,
-                        false,
-                        None,
-                        "Update progress",
-                    ),
-                    UpdateState::UpdateAvailable { offer } => {
-                        let sz = offer.asset.size_bytes;
-                        let size_txt = format_bytes(sz);
-                        let action = if upd_mode.supports_in_app_install() {
-                            "Download & verify"
-                        } else {
-                            "Open release page"
-                        };
-                        let detail = if upd_mode.supports_in_app_install() {
-                            format!("Signed manifest verified ({size_txt}).")
-                        } else {
-                            format!(
-                                "Signed manifest verified ({size_txt}). Updates are installed manually from GitHub Releases."
-                            )
-                        };
-                        (
-                            format!("Version {} available", offer.version),
-                            detail,
-                            action,
-                            Some("Skip version"),
-                            false,
-                            None,
-                            "Update progress",
-                        )
-                    }
-                    UpdateState::Downloading {
-                        version,
-                        bytes_received,
-                        total_bytes,
-                    } => {
-                        let pct = if *total_bytes > 0 {
-                            ((*bytes_received as f64 / *total_bytes as f64) * 100.0)
-                                .clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        (
-                            format!("Downloading {version}… ({pct:.0}%)"),
-                            format!(
-                                "{} / {}",
-                                format_bytes(*bytes_received),
-                                format_bytes(*total_bytes)
-                            ),
-                            "Cancel",
-                            None,
-                            false,
-                            Some(pct as f32),
-                            "Update download progress",
-                        )
-                    }
-                    UpdateState::Verifying { version } => (
-                        format!("Verifying {version}…"),
-                        "Checking exact size, SHA-256 digest, and OS signature.".to_owned(),
-                        "Verifying…",
-                        None,
-                        false,
-                        Some(100.0),
-                        "Verifying update",
-                    ),
-                    UpdateState::ReadyToInstall {
-                        version,
-                        authenticode_verified,
-                        ..
-                    } => {
-                        let sig = if *authenticode_verified {
-                            "Manifest signature, SHA-256, and Authenticode verified."
-                        } else {
-                            "Manifest signature and SHA-256 verified (installer is Authenticode-unsigned; SmartScreen may warn)."
-                        };
-                        (
-                            format!("Version {version} verified and ready"),
-                            sig.to_owned(),
-                            if upd_mode.supports_in_app_install() {
-                                "Install & restart"
-                            } else {
-                                "Open release page"
-                            },
-                            has_secondary.then_some("Open releases"),
-                            false,
-                            None,
-                            "Update progress",
-                        )
-                    }
-                    UpdateState::Installing { version } => (
-                        format!("Installing {version}…"),
-                        "Scratchpad will close cleanly, upgrade, and preserve your notes."
-                            .to_owned(),
-                        "Installing…",
-                        None,
-                        false,
-                        None,
-                        "Installing update",
-                    ),
-                    UpdateState::JustUpdated {
-                        from_version,
-                        version,
-                    } => {
-                        let detail = match from_version {
-                            Some(prev) => format!(
-                                "Upgraded from {prev} to {version}. Your notes and settings were preserved."
-                            ),
-                            None => format!(
-                                "Now running version {version}. Your notes and settings were preserved."
-                            ),
-                        };
-                        (
-                            format!("Updated to Scratchpad {version}"),
-                            detail,
-                            "Check for updates",
-                            None,
-                            false,
-                            None,
-                            "Update complete",
-                        )
-                    }
-                    UpdateState::Error {
-                        kind,
-                        message,
-                        retryable,
-                        ..
-                    } => {
-                        let heading = match kind {
-                            UpdateErrorKind::Verification
-                            | UpdateErrorKind::HashMismatch
-                            | UpdateErrorKind::CodeSignature
-                            | UpdateErrorKind::ReparsePoint => "Update verification failed",
-                            UpdateErrorKind::RateLimited => "Update check rate limited",
-                            _ => "Update error",
-                        };
-                        (
-                            heading.to_owned(),
-                            message.clone(),
-                            if *retryable { "Retry" } else { "Open releases" },
-                            has_secondary.then_some("Open releases"),
-                            true,
-                            None,
-                            "Update progress",
-                        )
-                    }
-                };
 
             let ep = ent_upd.clone();
             let es = ent_upd_sec.clone();
             let el = ent_upd_link.clone();
             let mut action_row = h_flex().flex_wrap().items_center().gap_2();
-            action_row = action_row.child(
-                Button::new("updates-primary-btn")
-                    .primary()
-                    .small()
-                    .disabled(is_busy)
-                    .label(primary_lbl)
-                    .on_click(move |_, _, cx| {
-                        ep.update(cx, |v, cx| v.run_update_primary_action(cx));
-                    }),
-            );
-            if let Some(sec_lbl) = secondary_lbl {
+            let primary_btn = Button::new("updates-primary-btn")
+                .small()
+                .disabled(card.primary_disabled)
+                .label(card.primary_label)
+                .on_click(move |_, _, cx| {
+                    ep.update(cx, |v, cx| v.run_update_primary_action(cx));
+                });
+            let primary_btn = if card.primary_outline {
+                primary_btn.outline()
+            } else {
+                primary_btn.primary()
+            };
+            action_row = action_row.child(primary_btn);
+            if let Some(sec_lbl) = card.secondary_label {
                 action_row = action_row.child(
                     Button::new("updates-secondary-btn")
                         .outline()
@@ -1478,18 +1312,20 @@ impl Render for SettingsView {
                         }),
                 );
             }
-            action_row = action_row.child(
-                Button::new("updates-releases-link")
-                    .ghost()
-                    .small()
-                    .label("GitHub Releases ↗")
-                    .on_click(move |_, _, cx| {
-                        el.update(cx, |v, _| {
-                            v.update_controller
-                                .open_external_url(DEFAULT_RELEASES_PAGE_URL);
-                        });
-                    }),
-            );
+            if let Some(url) = card.releases_link_url {
+                action_row = action_row.child(
+                    Button::new("updates-releases-link")
+                        .ghost()
+                        .small()
+                        .label("GitHub Releases ↗")
+                        .on_click(move |_, _, cx| {
+                            let url = url.clone();
+                            el.update(cx, |v, _| {
+                                v.update_controller.open_external_url(&url);
+                            });
+                        }),
+                );
+            }
 
             v_flex()
                 .id("updates-status-card")
@@ -1500,7 +1336,7 @@ impl Render for SettingsView {
                 .p_3()
                 .rounded(cx.theme().radius)
                 .border_1()
-                .border_color(if is_err {
+                .border_color(if card.is_err {
                     cx.theme().danger
                 } else {
                     cx.theme().border
@@ -1508,7 +1344,7 @@ impl Render for SettingsView {
                 .child(
                     v_flex()
                         .id("updates-live-summary")
-                        .role(if is_err {
+                        .role(if card.is_err {
                             accesskit::Role::Alert
                         } else {
                             accesskit::Role::Status
@@ -1524,12 +1360,12 @@ impl Render for SettingsView {
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_err {
+                                        .text_color(if card.is_err {
                                             cx.theme().danger
                                         } else {
                                             cx.theme().foreground
                                         })
-                                        .child(title),
+                                        .child(card.title),
                                 )
                                 .child(
                                     div()
@@ -1537,8 +1373,7 @@ impl Render for SettingsView {
                                         .px_2()
                                         .py(px(2.0))
                                         .rounded_full()
-                                        .border_1()
-                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().muted)
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
                                         .child(format!("{upd_ver} · {}", upd_mode.label())),
@@ -1549,10 +1384,10 @@ impl Render for SettingsView {
                                 .w_full()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(detail),
+                                .child(card.detail),
                         ),
                 )
-                .when_some(progress, |this, pct| {
+                .when_some(card.progress, |this, (pct, progress_lbl)| {
                     this.child(
                         div()
                             .id("updates-progress-bar")
@@ -1566,6 +1401,8 @@ impl Render for SettingsView {
                             .h(px(6.0))
                             .rounded_full()
                             .bg(cx.theme().muted)
+                            .border_1()
+                            .border_color(cx.theme().input)
                             .overflow_hidden()
                             .child(
                                 div()
@@ -1665,6 +1502,215 @@ impl Render for SettingsView {
             .bg(cx.theme().background)
             .on_action(cx.listener(Self::on_close_settings))
             .child(settings_widget)
+    }
+}
+
+struct UpdateCardModel {
+    title: String,
+    detail: String,
+    primary_label: &'static str,
+    primary_outline: bool,
+    primary_disabled: bool,
+    secondary_label: Option<&'static str>,
+    releases_link_url: Option<String>,
+    is_err: bool,
+    progress: Option<(f32, &'static str)>,
+}
+
+fn build_update_card_model(
+    state: &UpdateState,
+    mode: InstallMode,
+    current_ver: &str,
+    auto_check: bool,
+    last_checked: &str,
+) -> UpdateCardModel {
+    let default_releases = || Some(DEFAULT_RELEASES_PAGE_URL.to_owned());
+    let in_app = mode.supports_in_app_install();
+    match state {
+        UpdateState::Idle => UpdateCardModel {
+            title: "Ready to check".to_owned(),
+            detail: if auto_check {
+                format!("{last_checked}. Automatic checks are enabled (daily).")
+            } else {
+                format!(
+                    "{last_checked}. No requests leave your device unless you check or enable auto-check."
+                )
+            },
+            primary_label: "Check for updates",
+            primary_outline: false,
+            primary_disabled: false,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::Checking => UpdateCardModel {
+            title: "Checking for updates…".to_owned(),
+            detail: "Fetching signed release manifest over HTTPS.".to_owned(),
+            primary_label: "Cancel",
+            primary_outline: true,
+            primary_disabled: false,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::UpToDate { .. } => UpdateCardModel {
+            title: format!("Scratchpad {current_ver} is up to date"),
+            detail: last_checked.to_owned(),
+            primary_label: "Check again",
+            primary_outline: false,
+            primary_disabled: false,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::UpdateAvailable { offer } => {
+            let size_txt = format_bytes(offer.asset.size_bytes);
+            UpdateCardModel {
+                title: format!("Version {} available", offer.version),
+                detail: if in_app {
+                    format!("Signed manifest verified ({size_txt}).")
+                } else {
+                    format!(
+                        "Signed manifest verified ({size_txt}). Updates are installed manually from GitHub Releases."
+                    )
+                },
+                primary_label: if in_app {
+                    "Download & verify"
+                } else {
+                    "Open release page"
+                },
+                primary_outline: false,
+                primary_disabled: false,
+                secondary_label: Some("Skip version"),
+                releases_link_url: in_app.then(|| offer.release_url.clone()),
+                is_err: false,
+                progress: None,
+            }
+        }
+        UpdateState::Downloading {
+            version,
+            bytes_received,
+            total_bytes,
+        } => {
+            let pct = if *total_bytes > 0 {
+                ((*bytes_received as f64 / *total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            UpdateCardModel {
+                title: format!("Downloading {version}… ({pct:.0}%)"),
+                detail: format!(
+                    "{} / {}",
+                    format_bytes(*bytes_received),
+                    format_bytes(*total_bytes)
+                ),
+                primary_label: "Cancel",
+                primary_outline: true,
+                primary_disabled: false,
+                secondary_label: None,
+                releases_link_url: default_releases(),
+                is_err: false,
+                progress: Some((pct as f32, "Update download progress")),
+            }
+        }
+        UpdateState::Verifying { version } => UpdateCardModel {
+            title: format!("Verifying {version}…"),
+            detail: "Checking exact size, SHA-256 digest, and OS signature.".to_owned(),
+            primary_label: "Verifying…",
+            primary_outline: false,
+            primary_disabled: true,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: Some((100.0, "Verifying update")),
+        },
+        UpdateState::ReadyToInstall {
+            version,
+            authenticode_verified,
+            release_url,
+            ..
+        } => UpdateCardModel {
+            title: format!("Version {version} verified and ready"),
+            detail: if *authenticode_verified {
+                "Manifest signature, SHA-256, and Authenticode verified.".to_owned()
+            } else {
+                "Manifest signature and SHA-256 verified (installer is Authenticode-unsigned; SmartScreen may warn).".to_owned()
+            },
+            primary_label: if in_app {
+                "Install & restart"
+            } else {
+                "Open release page"
+            },
+            primary_outline: false,
+            primary_disabled: false,
+            secondary_label: None,
+            releases_link_url: in_app.then(|| release_url.clone()),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::Installing { version } => UpdateCardModel {
+            title: format!("Installing {version}…"),
+            detail: "Scratchpad will close cleanly, upgrade, and preserve your notes.".to_owned(),
+            primary_label: "Installing…",
+            primary_outline: false,
+            primary_disabled: true,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::JustUpdated {
+            from_version,
+            version,
+        } => UpdateCardModel {
+            title: format!("Updated to Scratchpad {version}"),
+            detail: match from_version {
+                Some(prev) => format!(
+                    "Upgraded from {prev} to {version}. Your notes and settings were preserved."
+                ),
+                None => {
+                    format!(
+                        "Now running version {version}. Your notes and settings were preserved."
+                    )
+                }
+            },
+            primary_label: "Check for updates",
+            primary_outline: false,
+            primary_disabled: false,
+            secondary_label: None,
+            releases_link_url: default_releases(),
+            is_err: false,
+            progress: None,
+        },
+        UpdateState::Error {
+            kind,
+            message,
+            retryable,
+            fallback_url,
+        } => {
+            let heading = match kind {
+                UpdateErrorKind::Verification
+                | UpdateErrorKind::HashMismatch
+                | UpdateErrorKind::CodeSignature
+                | UpdateErrorKind::ReparsePoint => "Update verification failed",
+                UpdateErrorKind::RateLimited => "Update check rate limited",
+                _ => "Update error",
+            };
+            UpdateCardModel {
+                title: heading.to_owned(),
+                detail: message.clone(),
+                primary_label: if *retryable { "Retry" } else { "Open releases" },
+                primary_outline: false,
+                primary_disabled: false,
+                secondary_label: None,
+                releases_link_url: retryable.then(|| fallback_url.clone()),
+                is_err: true,
+                progress: None,
+            }
+        }
     }
 }
 

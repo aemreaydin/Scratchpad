@@ -3,6 +3,18 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-23
+
+### Changed
+- Grouped the main popup app bar `+` button beside the tab strip separated from Settings and the window drag handle by a 16 px group gap, aligned horizontal chrome insets onto shared 12 px / 20 px rails, and eliminated the 2 px-to-1 px bottom-border step under `TabBar::underline()`.
+- Unified Appearance theme grid gutters (`4 px` inner / `12 px` outer), partitioned Keybinds into `Window`, `Tabs`, and `Editor` groups, consolidated Updates card state mapping into `UpdateCardModel`, and replaced nested bordered status/version pills with tonal chips.
+- Widened cross-family list and blockquote transition margins (`≤ 0.36×` inner/outer), unified consecutive blockquote bars, and replaced the horizontal bar in checked checklist boxes with a rounded vector checkmark (`✓`).
+
+### Fixed
+- Raised WCAG `1.4.11` control contrast (`≥ 3:1` across all 28 themes) on unchecked `Switch` tracks, checked/unchecked `Switch` thumbs, `#updates-progress-bar`, and unselected Appearance theme radio cards, plus WCAG `1.4.3` contrast on the macOS `Ready` status chip.
+- Kept the active popup window focus ring lit when inline popovers or descendant controls hold focus, and matched High Contrast `2 px` border width on `#popover-*`.
+- Enforced a single primary CTA peak per action zone on macOS Permissions and Updates, demoted `"Cancel"` to `.outline()`, and removed duplicate release links and dead secondary action handling.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added
