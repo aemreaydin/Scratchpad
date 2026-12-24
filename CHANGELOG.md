@@ -3,6 +3,21 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-24
+
+### Added
+- **Extended Markdown syntax:** keystroke & bare-EOL checklists (`- [ ] `, `* [ ] `, `+ [ ] `, `[ ] `, `[] `, bullet→checkbox), angle-bracket URL/email autolinks (`<https://…>`, `<user@example.com>`) and 0–3-space code fences, `==highlight==`, `~subscript~`, and `^superscript^` with 3-pass paint order & 28-theme WCAG contrast tokens, definition lists (`: `), and atomic `[^id]` footnotes with `Cmd/Ctrl+Click` / `Cmd/Ctrl+Enter` jump and `Cmd/Ctrl+[` back-jump.
+- **Smart Markdown paste & link UX:** formatted Markdown paste (`<= 512 KiB`) with safe mid-paragraph block splicing, URL-wrap paste over non-code selections, zero-alloc footer link hover preview, and pre-filled `Cmd/Ctrl+K` Link pill.
+
+### Changed
+- Modularized `markdown`, `editor`, `editor_element`, and `view` into focused submodules with zero public API changes.
+- Surfaced explicit Link pill context/scheme error messages and `16 MB` tab-limit feedback across editing actions (`Enter`, `Shift+Enter`, `Paste`, `PasteRaw`, IME, `Tab`, inline mark toggles, and block toggles).
+
+### Fixed
+- Hardened inline scanners to strict linear time ($O(n)$) with bounded 65-byte footnote scans and a monotonic link URL breaker cursor.
+- Enforced an `8192`-byte URL length cap (including angle-bracket email autolinks) with compile-time `scratchpad-core` / `scratchpad-platform` parity.
+- Fixed exact `16 MB` `CheckedEdit` rollback, deferred undo ordering at `MAX_UNDO_ENTRIES = 256`, per-Space autolink preflight, `CodeBlock` footnote clearing, `[^id]:` paragraph round-trip escaping, and rejected collapsed-caret link insertion inside inline code.
+
 ## [0.7.0] - 2026-12-23
 
 ### Added
