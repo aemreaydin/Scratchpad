@@ -1112,27 +1112,6 @@ impl SlotDocument {
             return ApplyLinkOutcome::NotAllowedInContext;
         }
         let (start, end) = self.selection.ordered();
-        let has_eligible_segment = self.blocks[start.block..=end.block]
-            .iter()
-            .enumerate()
-            .map(|(i, blk)| (start.block + i, blk))
-            .any(|(b, block)| {
-                if block.kind == BlockKind::HorizontalRule
-                    || matches!(block.kind, BlockKind::CodeBlock { .. })
-                {
-                    return false;
-                }
-                let seg_start = if b == start.block { start.offset } else { 0 };
-                let seg_end = if b == end.block {
-                    end.offset
-                } else {
-                    block.text.len()
-                };
-                seg_start < seg_end
-            });
-        if !has_eligible_segment {
-            return ApplyLinkOutcome::NotAllowedInContext;
-        }
         let extra = (end.block - start.block + 1).saturating_mul(trimmed.len() + 8);
         let edit = self.begin_checked_edit(extra);
         self.marked_range = None;

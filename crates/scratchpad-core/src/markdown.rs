@@ -334,10 +334,6 @@ fn max_consecutive_char(s: &str, target: char) -> usize {
     best
 }
 
-pub fn serialize_inline(text: &str, spans: &[InlineSpan], out: &mut String) {
-    serialize_inline_with_footnotes(text, spans, &[], out);
-}
-
 pub fn serialize_inline_with_footnotes(
     text: &str,
     spans: &[InlineSpan],
