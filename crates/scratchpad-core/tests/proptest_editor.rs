@@ -59,6 +59,14 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         Just("*ital*".to_owned()),
         Just("~~cut~~".to_owned()),
         Just("`code`".to_owned()),
+        Just("==hi==".to_owned()),
+        Just("~2~".to_owned()),
+        Just("^2^".to_owned()),
+        Just("[^1]".to_owned()),
+        Just("[^1]: ".to_owned()),
+        Just(": ".to_owned()),
+        Just("```".to_owned()),
+        Just("<https://example.com>".to_owned()),
         Just("[docs](https://example.com)".to_owned()),
         Just("https://rust-lang.org ".to_owned()),
         Just("café 👨‍👩‍👧‍👦 日本語 👍🏽".to_owned()),
@@ -86,10 +94,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => any::<bool>().prop_map(Op::DocStart),
         1 => any::<bool>().prop_map(Op::DocEnd),
         1 => Just(Op::SelectAll),
-        3 => (0u8..4).prop_map(Op::ToggleMark),
+        3 => (0u8..7).prop_map(Op::ToggleMark),
         1 => Just(Op::ClearFormatting),
         1 => Just(Op::ApplyLink("https://example.org/a(b)".to_owned())),
-        2 => (0u8..6).prop_map(Op::ToggleBlock),
+        2 => (0u8..7).prop_map(Op::ToggleBlock),
         2 => Just(Op::ToggleChecklist),
         1 => Just(Op::Indent),
         1 => Just(Op::Outdent),
@@ -146,7 +154,10 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                 0 => InlineMarks::BOLD,
                 1 => InlineMarks::ITALIC,
                 2 => InlineMarks::STRIKETHROUGH,
-                _ => InlineMarks::CODE,
+                3 => InlineMarks::CODE,
+                4 => InlineMarks::HIGHLIGHT,
+                5 => InlineMarks::SUBSCRIPT,
+                _ => InlineMarks::SUPERSCRIPT,
             };
             doc.toggle_mark(m);
         }
@@ -163,10 +174,11 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                 2 => BlockKind::Heading(3),
                 3 => BlockKind::BulletList { indent: 0 },
                 4 => BlockKind::NumberedList { indent: 0 },
-                _ => BlockKind::Checklist {
+                5 => BlockKind::Checklist {
                     indent: 0,
                     checked: false,
                 },
+                _ => BlockKind::DefinitionDesc,
             };
             doc.toggle_block_kind(kind);
         }
@@ -800,6 +812,7 @@ fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
             marks: InlineMarks::ITALIC,
             link: None,
         }],
+        footnote_refs: Vec::new(),
         word_count: 2,
         char_count: 6,
     }];
@@ -915,7 +928,9 @@ fn hit_region_cursor_mapping_and_multi_click_state_machine() {
             | EditorHitRegion::CodeText
             | EditorHitRegion::GutterOrMargin
             | EditorHitRegion::EmptyCanvas => assert_eq!(cursor, EditorCursor::IBeam),
-            EditorHitRegion::Checkbox { .. } | EditorHitRegion::Link { .. } => {
+            EditorHitRegion::Checkbox { .. }
+            | EditorHitRegion::Link { .. }
+            | EditorHitRegion::FootnoteRef { .. } => {
                 assert_eq!(cursor, EditorCursor::PointingHand)
             }
             EditorHitRegion::HorizontalRule { .. }
@@ -1148,9 +1163,10 @@ proptest! {
             1 => EditorHitRegion::CodeText,
             2 => EditorHitRegion::Checkbox { block: b },
             3 => EditorHitRegion::Link { block: b },
-            4 => EditorHitRegion::HorizontalRule { block: b },
-            5 => EditorHitRegion::GutterOrMargin,
-            6 => EditorHitRegion::EmptyCanvas,
+            4 => EditorHitRegion::FootnoteRef { block: b },
+            5 => EditorHitRegion::HorizontalRule { block: b },
+            6 => EditorHitRegion::GutterOrMargin,
+            7 => EditorHitRegion::EmptyCanvas,
             _ => EditorHitRegion::Scrollbar,
         };
         let target_from = |k: u8, b: usize, raw_off: usize, doc: &SlotDocument| {

@@ -387,3 +387,111 @@ async fn settings_edits_theme_switch_and_error_states(cx: &mut TestAppContext) {
 
     assert!(applied.lock().len() >= 2);
 }
+
+#[gpui_kit::test]
+async fn link_pill_prefills_caret_url_paste_raw_respects_popover_and_footer_precedence(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_scratchpad_keys(cx);
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shared = make_shared(dir.path());
+    let (handle, view) = cx
+        .update(|cx| {
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(332.), px(420.)),
+                ))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(opts, cx, move |window, cx| {
+                let v = cx.new(|cx| {
+                    let mut sv = ScratchpadView::new(
+                        shared,
+                        Theme::dark(),
+                        false,
+                        Some("Hotkey conflict".to_owned()),
+                        window,
+                        cx,
+                    );
+                    sv.workspace
+                        .active_mut()
+                        .paste_plain_text("[docs](https://example.com/docs)");
+                    sv.workspace
+                        .active_mut()
+                        .set_cursor(scratchpad_core::Position::new(0, 2), false);
+                    sv
+                });
+                let fh = v.read(cx).editor_focus_handle().clone();
+                window.focus(&fh, cx);
+                v
+            })
+        })
+        .await
+        .expect("open window");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Caret URL takes priority over sticky hotkey_error in footer even at 332px width.
+        assert_eq!(
+            view.read(cx).effective_footer_text(),
+            "https://example.com/docs"
+        );
+        // Hovered URL takes priority over caret URL.
+        view.update(cx, |v, cx| {
+            v.hovered_link_url = Some("https://hover.example/path".to_owned());
+            cx.notify();
+        });
+        assert_eq!(
+            view.read(cx).effective_footer_text(),
+            "https://hover.example/path"
+        );
+        // Clearing hover falls back to caret URL.
+        view.update(cx, |v, cx| {
+            v.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
+            cx.notify();
+        });
+        assert_eq!(
+            view.read(cx).effective_footer_text(),
+            "https://example.com/docs"
+        );
+
+        // OpenLinkPill pre-populates popover_input_state with link_at_caret().
+        window.press("secondary-k", cx);
+        assert_eq!(view.read(cx).popover_mode(), PopoverMode::Link);
+        assert_eq!(
+            view.read(cx).popover_input_entity().read(cx).value(),
+            "https://example.com/docs"
+        );
+
+        // PasteRaw while popover is open must NOT mutate the document.
+        let before = view.read(cx).workspace.active().to_markdown();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("INJECTED".to_owned()));
+        window.press("secondary-shift-v", cx);
+        assert_eq!(view.read(cx).workspace.active().to_markdown(), before);
+
+        // Finding 5: Valid URL submitted inside CodeBlock reports context error, not invalid URL.
+        window.press("escape", cx);
+        view.update(cx, |v, cx| {
+            v.workspace.active_mut().clear_slot();
+            v.workspace
+                .active_mut()
+                .paste_plain_text("```rust\nlet x = 1;\n```");
+            v.workspace
+                .active_mut()
+                .set_cursor(scratchpad_core::Position::new(0, 0), false);
+            cx.notify();
+        });
+        window.press("secondary-k", cx);
+        window.input("https://example.com", cx);
+        window.press("enter", cx);
+        assert_eq!(
+            view.read(cx).status_text(),
+            Some("Links can't be added inside code or horizontal rules.")
+        );
+    })
+    .unwrap();
+}

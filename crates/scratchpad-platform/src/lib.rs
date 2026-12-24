@@ -738,13 +738,58 @@ pub fn startup_command_matches_exe(cmd: &str, exe_path: &std::path::Path) -> boo
     cmd.trim().eq_ignore_ascii_case(&expected)
 }
 
+pub const MAX_EXTERNAL_URL_BYTES: usize = 8192;
+
 pub fn is_allowed_external_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    (trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("mailto:"))
-        && !trimmed.contains('\0')
-        && !trimmed.chars().any(|c| c.is_control())
+    if url.is_empty()
+        || url.len() > MAX_EXTERNAL_URL_BYTES
+        || url
+            .chars()
+            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    for prefix in ["https://", "http://", "mailto:"] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return !rest.is_empty();
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::is_allowed_external_url;
+
+    #[test]
+    fn allowed_external_url_rejects_whitespace_and_bare_schemes() {
+        let too_long = format!("https://example.com/{}", "a".repeat(8192));
+        for bad in [
+            " https://a.com",
+            "https://a.com ",
+            "https://a.com/x y",
+            "https://a.com/\tfoo",
+            "https://",
+            "http://",
+            "mailto:",
+            "https://a.com/\0",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            too_long.as_str(),
+        ] {
+            assert!(!is_allowed_external_url(bad), "expected reject for {bad:?}");
+        }
+        for good in [
+            "http://a",
+            "https://example.org/a(b)",
+            "mailto:user@example.com",
+        ] {
+            assert!(
+                is_allowed_external_url(good),
+                "expected accept for {good:?}"
+            );
+        }
+    }
 }
 
 /// Unified platform facade selecting the active OS adapter (`windows` or `macos`).
