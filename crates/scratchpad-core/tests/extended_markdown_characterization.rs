@@ -325,12 +325,10 @@ fn char_inline_marks_and_unimplemented_syntax() {
     assert!(doc.undo());
     assert_eq!(doc.blocks()[0].text, "**hi**");
 
-    // Definition lists and footnotes are still deferred to Slices 5 & 6.
-    for sample in ["term\n: def", "[^1]\n[^1]: note"] {
-        let b = from_markdown(sample);
-        assert!(b.iter().all(|blk| blk.kind == BlockKind::Paragraph));
-        assert!(b.iter().all(|blk| blk.spans.is_empty()));
-    }
+    // Footnotes are still deferred to Slice 6.
+    let b = from_markdown("[^1]\n[^1]: note");
+    assert!(b.iter().all(|blk| blk.kind == BlockKind::Paragraph));
+    assert!(b.iter().all(|blk| blk.spans.is_empty()));
 }
 
 #[test]
@@ -570,4 +568,80 @@ fn char_paste_current_behavior() {
     raw.paste_raw_text("**bold**");
     assert_eq!(raw.blocks()[0].text, "**bold**");
     assert!(raw.blocks()[0].spans.is_empty());
+}
+
+#[test]
+fn definition_lists_parse_roundtrip_triggers_and_lifecycle() {
+    // Multi-definition parsing & round-trip.
+    let md = "Term\n: def 1\n: def 2";
+    let blocks = from_markdown(md);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+    assert_eq!(blocks[0].text, "Term");
+    assert_eq!(blocks[1].kind, BlockKind::DefinitionDesc);
+    assert_eq!(blocks[1].text, "def 1");
+    assert_eq!(blocks[2].kind, BlockKind::DefinitionDesc);
+    assert_eq!(blocks[2].text, "def 2");
+    assert_eq!(to_markdown(&blocks), md);
+    assert_eq!(
+        scratchpad_core::to_plain_text(&blocks),
+        "Term\ndef 1\ndef 2"
+    );
+
+    // Orphan DefinitionDesc at block 0 round-trips cleanly.
+    let orphan = from_markdown(": orphan");
+    assert_eq!(orphan.len(), 1);
+    assert_eq!(orphan[0].kind, BlockKind::DefinitionDesc);
+    assert_eq!(orphan[0].text, "orphan");
+    assert_eq!(to_markdown(&orphan), ": orphan");
+
+    // Raw line \: not a def stays Paragraph(": not a def") and round-trips.
+    let esc = from_markdown(r"\: not a def");
+    assert_eq!(esc.len(), 1);
+    assert_eq!(esc[0].kind, BlockKind::Paragraph);
+    assert_eq!(esc[0].text, ": not a def");
+    assert_eq!(to_markdown(&esc), r"\: not a def");
+
+    // Live `: ` trigger does NOT fire at block 0 or after empty Paragraph.
+    let mut at_zero = SlotDocument::new();
+    at_zero.insert_text(":");
+    at_zero.insert_text(" ");
+    assert_eq!(at_zero.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(at_zero.blocks()[0].text, ": ");
+
+    let mut after_empty = SlotDocument::new();
+    after_empty.insert_newline();
+    after_empty.insert_text(":");
+    after_empty.insert_text(" ");
+    assert_eq!(after_empty.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(after_empty.blocks()[1].text, ": ");
+
+    // Live `: ` trigger fires after non-empty Paragraph, Undo reverts in 1 step.
+    let mut doc = SlotDocument::new();
+    doc.insert_text("Term");
+    doc.insert_newline();
+    doc.insert_text(":");
+    doc.insert_text(" ");
+    assert_eq!(doc.blocks()[1].kind, BlockKind::DefinitionDesc);
+    assert_eq!(doc.blocks()[1].text, "");
+    assert!(doc.undo());
+    assert_eq!(doc.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(doc.blocks()[1].text, ": ");
+
+    // Redo/re-trigger and continue multi-definition on Enter.
+    assert!(doc.redo());
+    assert_eq!(doc.blocks()[1].kind, BlockKind::DefinitionDesc);
+    doc.insert_text("first");
+    doc.insert_newline();
+    assert_eq!(doc.blocks()[2].kind, BlockKind::DefinitionDesc);
+    // Enter on empty DefinitionDesc exits to Paragraph.
+    doc.insert_newline();
+    assert_eq!(doc.blocks()[2].kind, BlockKind::Paragraph);
+
+    // Backspace at col 0 demotes DefinitionDesc to Paragraph.
+    let mut bs = SlotDocument::from_markdown("Term\n: def");
+    bs.set_cursor(scratchpad_core::Position::new(1, 0), false);
+    bs.backspace();
+    assert_eq!(bs.blocks()[1].kind, BlockKind::Paragraph);
+    assert_eq!(bs.blocks()[1].text, "def");
 }

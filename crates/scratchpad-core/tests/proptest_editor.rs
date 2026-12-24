@@ -89,7 +89,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         3 => (0u8..7).prop_map(Op::ToggleMark),
         1 => Just(Op::ClearFormatting),
         1 => Just(Op::ApplyLink("https://example.org/a(b)".to_owned())),
-        2 => (0u8..6).prop_map(Op::ToggleBlock),
+        2 => (0u8..7).prop_map(Op::ToggleBlock),
         2 => Just(Op::ToggleChecklist),
         1 => Just(Op::Indent),
         1 => Just(Op::Outdent),
@@ -166,10 +166,11 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                 2 => BlockKind::Heading(3),
                 3 => BlockKind::BulletList { indent: 0 },
                 4 => BlockKind::NumberedList { indent: 0 },
-                _ => BlockKind::Checklist {
+                5 => BlockKind::Checklist {
                     indent: 0,
                     checked: false,
                 },
+                _ => BlockKind::DefinitionDesc,
             };
             doc.toggle_block_kind(kind);
         }

@@ -699,9 +699,13 @@ impl Element for WysiwygEditorElement {
                 line_h,
                 mut top_margin,
                 mut bottom_margin,
-                base_weight,
+                mut base_weight,
                 mut left_gutter,
             ) = block_metrics(&block.kind, typo);
+            if is_definition_term(blocks, idx) {
+                base_weight = FontWeight((base_weight.0 + 150.0).clamp(550.0, 700.0));
+                bottom_margin = 1.0;
+            }
             let code_lang = match &block.kind {
                 BlockKind::CodeBlock { language } => Some(language),
                 _ => None,
@@ -1339,9 +1343,24 @@ fn is_list_block(kind: &BlockKind) -> bool {
     )
 }
 
+fn is_definition_term(blocks: &[Block], idx: usize) -> bool {
+    blocks
+        .get(idx)
+        .is_some_and(|b| b.kind == BlockKind::Paragraph && !b.text.is_empty())
+        && blocks
+            .get(idx + 1)
+            .is_some_and(|next| next.kind == BlockKind::DefinitionDesc)
+}
+
 fn block_transition_gap(prev: &BlockKind, curr: &BlockKind) -> f32 {
     if matches!(prev, BlockKind::Heading(_)) || matches!(curr, BlockKind::Heading(_)) {
         return 0.0;
+    }
+    if *prev == BlockKind::DefinitionDesc && *curr == BlockKind::DefinitionDesc {
+        return 0.0;
+    }
+    if *prev == BlockKind::DefinitionDesc {
+        return 4.0;
     }
     let prev_list = is_list_block(prev);
     let curr_list = is_list_block(curr);
@@ -1392,6 +1411,7 @@ fn block_metrics(
             (body, body_lh, 1.0, 3.0, bw, indent as f32 * 20.0 + 24.0)
         }
         BlockKind::Blockquote => (body, body_lh, 2.0, 2.0, bw, 15.0),
+        BlockKind::DefinitionDesc => (body, body_lh, 1.0, 4.0, bw, 20.0),
         BlockKind::CodeBlock { .. } => {
             let sz = (body * 0.90).round().max(11.0);
             (sz, (sz * 1.45).round(), 10.0, 10.0, bw, 10.0)
@@ -1973,5 +1993,26 @@ mod tests {
         assert_eq!(rects[0].top(), px(10.0));
         assert_eq!(rects[1].top(), px(30.0));
         assert!(lob.span_rects(10, 10).is_empty());
+    }
+
+    #[test]
+    fn definition_list_metrics_and_term_styling() {
+        let typo = EditorTypography::from(&AppSettings::default());
+        let (_, _, _, _, desc_weight, desc_gutter) =
+            block_metrics(&BlockKind::DefinitionDesc, &typo);
+        assert!(desc_gutter >= 18.0, "DefinitionDesc must be indented");
+        assert_eq!(desc_weight, typo.base_weight());
+
+        let blocks = vec![
+            Block::paragraph("Term"),
+            Block::new(BlockKind::DefinitionDesc, "Description"),
+        ];
+        assert!(is_definition_term(&blocks, 0));
+        assert!(!is_definition_term(&blocks, 1));
+        let empty_term = vec![
+            Block::paragraph(""),
+            Block::new(BlockKind::DefinitionDesc, "Orphan"),
+        ];
+        assert!(!is_definition_term(&empty_term, 0));
     }
 }

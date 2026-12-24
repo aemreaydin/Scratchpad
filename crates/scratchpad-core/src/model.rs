@@ -12,6 +12,7 @@ pub enum BlockKind {
     NumberedList { indent: u8 },
     Checklist { indent: u8, checked: bool },
     Blockquote,
+    DefinitionDesc,
     CodeBlock { language: Option<String> },
     HorizontalRule,
 }
@@ -42,6 +43,7 @@ impl BlockKind {
                 checked: false,
             },
             Self::Blockquote => Self::Blockquote,
+            Self::DefinitionDesc => Self::DefinitionDesc,
             Self::CodeBlock { ref language } => Self::CodeBlock {
                 language: language.clone(),
             },

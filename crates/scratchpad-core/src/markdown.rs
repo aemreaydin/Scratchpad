@@ -101,6 +101,11 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 out.push_str("> ");
                 serialize_inline(&block.text, &block.spans, &mut out);
             }
+            BlockKind::DefinitionDesc => {
+                list_counters.fill(0);
+                out.push_str(": ");
+                serialize_inline(&block.text, &block.spans, &mut out);
+            }
             BlockKind::HorizontalRule => {
                 list_counters.fill(0);
                 out.push_str("---");
@@ -168,6 +173,7 @@ fn looks_like_block_prefix(text: &str) -> bool {
         || text.starts_with("## ")
         || text.starts_with("### ")
         || text.starts_with("> ")
+        || text.starts_with(": ")
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
         || trimmed.starts_with("+ ")
@@ -499,6 +505,10 @@ fn parse_line(line: &str) -> Block {
     }
     if let Some(rest) = line.strip_prefix("> ") {
         return build_block(BlockKind::Blockquote, rest);
+    }
+    // Check raw line prefix before leading-`\` unescaping so `\: not a def` stays a Paragraph.
+    if let Some(rest) = line.strip_prefix(": ") {
+        return build_block(BlockKind::DefinitionDesc, rest);
     }
 
     let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();

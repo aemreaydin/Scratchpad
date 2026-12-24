@@ -536,6 +536,7 @@ impl SlotDocument {
                     | BlockKind::NumberedList { .. }
                     | BlockKind::Checklist { .. }
                     | BlockKind::Blockquote
+                    | BlockKind::DefinitionDesc
             )
         {
             self.blocks[b].kind = BlockKind::Paragraph;
@@ -1627,6 +1628,14 @@ impl SlotDocument {
                     6,
                 )),
                 "> " => Some((BlockKind::Blockquote, 2)),
+                ": " if block_idx > 0
+                    && (matches!(
+                        self.blocks[block_idx - 1].kind,
+                        BlockKind::Paragraph if !self.blocks[block_idx - 1].text.is_empty()
+                    ) || self.blocks[block_idx - 1].kind == BlockKind::DefinitionDesc) =>
+                {
+                    Some((BlockKind::DefinitionDesc, 2))
+                }
                 other => parse_numbered_prefix(other)
                     .filter(|rest| rest.is_empty())
                     .map(|_| (BlockKind::NumberedList { indent: 0 }, other.len())),
@@ -2123,6 +2132,7 @@ fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {
     match (a, b) {
         (BlockKind::Paragraph, BlockKind::Paragraph)
         | (BlockKind::Blockquote, BlockKind::Blockquote)
+        | (BlockKind::DefinitionDesc, BlockKind::DefinitionDesc)
         | (BlockKind::HorizontalRule, BlockKind::HorizontalRule)
         | (BlockKind::BulletList { .. }, BlockKind::BulletList { .. })
         | (BlockKind::NumberedList { .. }, BlockKind::NumberedList { .. })
