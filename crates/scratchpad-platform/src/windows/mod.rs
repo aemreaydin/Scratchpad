@@ -45,8 +45,8 @@ use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess, PROCESS_SYNCHRONIZE,
@@ -84,9 +84,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED,
     WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY, WM_KILLFOCUS, WM_LBUTTONUP, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SIZING, WMSZ_BOTTOM,
-    WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT,
-    WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NULL, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT, WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP,
+    WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -94,6 +94,9 @@ const HOTKEY_WINDOW_CLASS: PCWSTR = w!("Scratchpad.HotkeyMessageWindow.v1");
 const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\Scratchpad.InstantWidget.SingleInstance.v1");
 const HOTKEY_ID: i32 = 0x4A1B; // Inside safe 0x0000..=0xBFFF application range
 const TRAY_ICON_ID: u32 = 1;
+const APP_ICON_RES_ID: usize = 1;
+const TRAY_ICON_DARK_RES_ID: usize = 2; // White Fluent glyph for dark Windows taskbar
+const TRAY_ICON_LIGHT_RES_ID: usize = 3; // Obsidian Fluent glyph for light Windows taskbar
 const WM_APP_SUMMON: u32 = WM_APP + 1;
 const WM_APP_REBIND: u32 = WM_APP + 2;
 const WM_APP_TRAY: u32 = WM_APP + 3;
@@ -416,6 +419,37 @@ struct HotkeyWndState {
     pending_balloon: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 
+/// Returns `true` when Windows is configured with a light taskbar (`SystemUsesLightTheme == 1`).
+/// Defaults to `false` (dark taskbar -> light tray glyph) if the registry key is absent.
+fn is_windows_taskbar_light_theme() -> bool {
+    unsafe {
+        let mut key = HKEY::default();
+        let open_res = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            Some(0),
+            KEY_QUERY_VALUE,
+            &mut key,
+        );
+        if open_res.is_err() {
+            return false;
+        }
+        let mut value: u32 = 0;
+        let mut byte_len = std::mem::size_of::<u32>() as u32;
+        let mut val_type = REG_DWORD;
+        let query_res = RegQueryValueExW(
+            key,
+            w!("SystemUsesLightTheme"),
+            None,
+            Some(&mut val_type),
+            Some(std::ptr::from_mut(&mut value).cast()),
+            Some(&mut byte_len),
+        );
+        let _ = RegCloseKey(key);
+        query_res.is_ok() && val_type == REG_DWORD && value != 0
+    }
+}
+
 impl HotkeyWndState {
     fn load_dpi_icon(hwnd: HWND, dpi_override: Option<u32>) -> (HICON, bool) {
         unsafe {
@@ -435,18 +469,25 @@ impl HotkeyWndState {
             }
             .max(16);
 
-            if let Ok(hinst) = GetModuleHandleW(None)
-                && let Ok(handle) = LoadImageW(
-                    Some(hinst.into()),
-                    PCWSTR(1 as _),
-                    IMAGE_ICON,
-                    cx,
-                    cy,
-                    Default::default(),
-                )
-                && !handle.is_invalid()
-            {
-                return (HICON(handle.0), true);
+            if let Ok(hinst) = GetModuleHandleW(None) {
+                let preferred_res = if is_windows_taskbar_light_theme() {
+                    TRAY_ICON_LIGHT_RES_ID
+                } else {
+                    TRAY_ICON_DARK_RES_ID
+                };
+                for res_id in [preferred_res, APP_ICON_RES_ID] {
+                    if let Ok(handle) = LoadImageW(
+                        Some(hinst.into()),
+                        PCWSTR(res_id as _),
+                        IMAGE_ICON,
+                        cx,
+                        cy,
+                        Default::default(),
+                    ) && !handle.is_invalid()
+                    {
+                        return (HICON(handle.0), true);
+                    }
+                }
             }
             let fallback = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
             (fallback, false)
@@ -1030,6 +1071,12 @@ unsafe extern "system" fn hotkey_wnd_proc(
                 unsafe {
                     (*ptr).register_or_refresh_tray(hwnd, true, (new_dpi > 0).then_some(new_dpi))
                 };
+            }
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            if !ptr.is_null() {
+                unsafe { (*ptr).register_or_refresh_tray(hwnd, true, None) };
             }
             LRESULT(0)
         }

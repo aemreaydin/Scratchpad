@@ -20,6 +20,10 @@ binaries = [
 icons = [
     "crates/scratchpad-app/assets/scratchpad.ico",
     "crates/scratchpad-app/assets/scratchpad.icns",
+    "crates/scratchpad-app/assets/linux/hicolor/32x32/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/128x128/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/256x256/apps/com.scratchpad.app.png",
+    "crates/scratchpad-app/assets/linux/hicolor/512x512/apps/com.scratchpad.app.png",
 ]
 
 [windows]
