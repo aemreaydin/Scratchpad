@@ -74,6 +74,8 @@ pub struct Theme {
     pub error_text: Rgba,
     pub selection_bg: Rgba,
     pub code_bg: Rgba,
+    pub highlight_bg: Rgba,
+    pub highlight_text: Rgba,
     pub find_match_bg: Rgba,
     pub find_match_text: Rgba,
     pub find_active_bg: Rgba,
@@ -254,6 +256,8 @@ impl Theme {
             error_text: rgb(0xfca5a5),
             selection_bg: rgba(0x7c9eff48),
             code_bg: rgb(0x272730),
+            highlight_bg: rgb(0x4f4112),
+            highlight_text: rgb(0xfef9c3),
             find_match_bg: rgb(0x5c4a14),
             find_match_text: rgb(0xfef3c7),
             find_active_bg: rgb(0xfacc15),
@@ -297,6 +301,8 @@ impl Theme {
             error_text: rgb(0xb91c1c),
             selection_bg: rgba(0x2563eb33),
             code_bg: rgb(0xe8e8ee),
+            highlight_bg: rgb(0xfef3a8),
+            highlight_text: rgb(0x111114),
             find_match_bg: rgb(0xfef08a),
             find_match_text: rgb(0x111114),
             find_active_bg: rgb(0xf59e0b),
@@ -340,6 +346,8 @@ impl Theme {
             error_text: rgb(0x991b1b),
             selection_bg: rgba(0x2f54eb30),
             code_bg: rgb(0xe5ddd0),
+            highlight_bg: rgb(0xf8e8a0),
+            highlight_text: rgb(0x1f1b16),
             find_match_bg: rgb(0xfde68a),
             find_match_text: rgb(0x1f1b16),
             find_active_bg: rgb(0xf59e0b),
@@ -383,6 +391,8 @@ impl Theme {
             error_text: rgb(0xff8080),
             selection_bg: rgba(0x1aebff66),
             code_bg: rgb(0x1c1c1c),
+            highlight_bg: rgb(0xffff80),
+            highlight_text: rgb(0x000000),
             find_match_bg: rgb(0x1aebff),
             find_match_text: rgb(0x000000),
             find_active_bg: rgb(0xffff00),
@@ -408,7 +418,7 @@ impl Theme {
     }
 
     #[cfg(test)]
-    pub fn all_colors(&self) -> [(&'static str, Rgba); 25] {
+    pub fn all_colors(&self) -> [(&'static str, Rgba); 27] {
         [
             ("bg", self.bg),
             ("surface_elevated", self.surface_elevated),
@@ -425,6 +435,8 @@ impl Theme {
             ("error_text", self.error_text),
             ("selection_bg", self.selection_bg),
             ("code_bg", self.code_bg),
+            ("highlight_bg", self.highlight_bg),
+            ("highlight_text", self.highlight_text),
             ("find_match_bg", self.find_match_bg),
             ("find_match_text", self.find_match_text),
             ("find_active_bg", self.find_active_bg),
@@ -556,6 +568,17 @@ mod tests {
                 contrast_ratio(t.find_active_text, t.find_active_bg) >= 4.5,
                 "{name} find_active < 4.5: {:.2}",
                 contrast_ratio(t.find_active_text, t.find_active_bg)
+            );
+            assert!(
+                contrast_ratio(t.highlight_text, t.highlight_bg) >= 4.5,
+                "{name} highlight_text/highlight_bg < 4.5: {:.2}",
+                contrast_ratio(t.highlight_text, t.highlight_bg)
+            );
+            let comp_sel_hl = composite_over(t.selection_bg, t.highlight_bg);
+            assert!(
+                contrast_ratio(t.highlight_text, comp_sel_hl) >= 4.5,
+                "{name} highlight_text vs selection_bg@highlight_bg < 4.5: {:.2}",
+                contrast_ratio(t.highlight_text, comp_sel_hl)
             );
             assert!(
                 contrast_ratio(t.border_focused, t.bg) >= 3.0,
@@ -858,6 +881,17 @@ mod tests {
                 let comp = composite_over(t.selection_bg, surf);
                 prop_assert!(contrast_ratio(t.text_primary, comp) >= 4.5);
             }
+            prop_assert!(
+                contrast_ratio(t.highlight_text, t.highlight_bg) >= 4.5,
+                "highlight_text/highlight_bg {} < 4.5",
+                contrast_ratio(t.highlight_text, t.highlight_bg)
+            );
+            let comp_sel_hl = composite_over(t.selection_bg, t.highlight_bg);
+            prop_assert!(
+                contrast_ratio(t.highlight_text, comp_sel_hl) >= 4.5,
+                "highlight_text vs selection_bg@highlight_bg {} < 4.5",
+                contrast_ratio(t.highlight_text, comp_sel_hl)
+            );
         }
     }
 }

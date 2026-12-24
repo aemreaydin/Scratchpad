@@ -191,6 +191,39 @@ impl LaidOutBlock {
         )
     }
 
+    fn span_rects(&self, start_off: usize, end_off: usize) -> Vec<Bounds<Pixels>> {
+        if self.is_placeholder || start_off >= end_off {
+            return Vec::new();
+        }
+        let block_len = self.effective_len();
+        let s_off = start_off.min(block_len);
+        let e_off = end_off.min(block_len);
+        if s_off >= e_off {
+            return Vec::new();
+        }
+        let right_limit = self.text_origin.x + self.wrap_width;
+        let mut rects = Vec::new();
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            if e_off <= row.byte_start {
+                break;
+            }
+            if s_off >= row.byte_end {
+                continue;
+            }
+            let lo = s_off.max(row.byte_start);
+            let hi = e_off.min(row.byte_end);
+            let x1 = (self.text_origin.x + self.local_x_for_offset(row_ix, lo))
+                .clamp(self.text_origin.x, right_limit);
+            let x2 = (self.text_origin.x + self.local_x_for_offset(row_ix, hi))
+                .clamp(self.text_origin.x, right_limit);
+            if x2 > x1 {
+                let y = self.text_origin.y + self.line_height * row_ix as f32;
+                rects.push(Bounds::new(point(x1, y), size(x2 - x1, self.line_height)));
+            }
+        }
+        rects
+    }
+
     fn closest_offset_on_row(&self, row_ix: usize, rel_x: Pixels) -> (usize, LineAffinity) {
         if self.is_placeholder || self.rows.is_empty() {
             return (0, LineAffinity::Downstream);
@@ -983,6 +1016,27 @@ impl Element for WysiwygEditorElement {
                 ));
             }
 
+            // Pass 1: paint inline `code_bg` and `highlight_bg` as explicit quads BEFORE
+            // selection quads so translucent `selection_bg` composites cleanly above them.
+            if code_lang.is_none()
+                && !is_placeholder
+                && block_bounds.bottom() >= bounds.top()
+                && block_bounds.top() <= bounds.bottom()
+            {
+                for span in &block.spans {
+                    let bg_color = if span.marks.contains(InlineMarks::CODE) {
+                        theme.code_bg
+                    } else if span.marks.contains(InlineMarks::HIGHLIGHT) {
+                        theme.highlight_bg
+                    } else {
+                        continue;
+                    };
+                    for r in lob.span_rects(span.range.start, span.range.end) {
+                        code_bg_quads.push(fill(r, bg_color));
+                    }
+                }
+            }
+
             if let Some(wrapped) = wrapped_opt {
                 painted_lines.push(PaintedBlockLine {
                     block_index: idx,
@@ -1065,19 +1119,24 @@ impl Element for WysiwygEditorElement {
             }
         }
         if link_modifier_held(&window.modifiers()) {
-            for (b_idx, block) in doc.blocks().iter().enumerate() {
-                if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+            for lob in &snapshot.blocks {
+                if lob.is_code || lob.is_hr || lob.is_placeholder {
                     continue;
                 }
+                if lob.card_bounds.bottom() < bounds.top()
+                    || lob.card_bounds.top() > bounds.bottom()
+                {
+                    continue;
+                }
+                let b_idx = lob.block_index;
+                let Some(block) = doc.blocks().get(b_idx) else {
+                    continue;
+                };
                 for span in &block.spans {
                     if span.link.is_none() {
                         continue;
                     }
-                    let rects = snapshot.selection_rects(
-                        Position::new(b_idx, span.range.start),
-                        Position::new(b_idx, span.range.end),
-                    );
-                    for r in rects {
+                    for r in lob.span_rects(span.range.start, span.range.end) {
                         let clipped = r.intersect(&bounds);
                         if clipped.size.width > px(0.0) && clipped.size.height > px(0.0) {
                             region_hitboxes.push((
@@ -1410,6 +1469,7 @@ fn build_block_runs(
 
     let is_checked = matches!(block.kind, BlockKind::Checklist { checked: true, .. });
     let is_quote = block.kind == BlockKind::Blockquote;
+    let mut span_ix = 0usize;
     let mut tok_ix = 0usize;
     let mut match_ix = 0usize;
 
@@ -1423,13 +1483,17 @@ fn build_block_runs(
         let span = if is_code_block {
             None
         } else {
+            while span_ix < block.spans.len() && block.spans[span_ix].range.end <= s {
+                span_ix += 1;
+            }
             block
                 .spans
-                .iter()
-                .find(|sp| sp.range.start <= s && sp.range.end >= e)
+                .get(span_ix)
+                .filter(|sp| sp.range.start <= s && sp.range.end >= e)
         };
         let marks = span.map_or(InlineMarks::NONE, |sp| sp.marks);
         let has_link = !is_code_block && span.is_some_and(|sp| sp.link.is_some());
+        let has_highlight = !is_code_block && marks.contains(InlineMarks::HIGHLIGHT);
         let is_marked = marked_range.is_some_and(|mr| s >= mr.start && e <= mr.end);
 
         let syntax_tok = if is_code_block {
@@ -1459,9 +1523,21 @@ fn build_block_runs(
         } else {
             FontStyle::Normal
         };
+        if !is_code_block {
+            if marks.contains(InlineMarks::SUBSCRIPT) {
+                font.features = gpui_kit::FontFeatures(Arc::new(vec![("subs".to_owned(), 1)]));
+            } else if marks.contains(InlineMarks::SUPERSCRIPT) {
+                font.features = gpui_kit::FontFeatures(Arc::new(vec![("sups".to_owned(), 1)]));
+            }
+        }
 
+        // Foreground precedence:
+        // find_active_text > find_match_text > highlight_text > text_checked > link_color
+        // > text_muted (quote) > text_primary (code blocks use syntax palette).
         let mut color = if is_code_block {
             theme.syntax.color_for(syntax_tok, theme.text_primary)
+        } else if has_highlight {
+            theme.highlight_text
         } else if is_checked {
             theme.text_checked
         } else if has_link {
@@ -1472,11 +1548,9 @@ fn build_block_runs(
             theme.text_primary
         };
 
-        let mut bg = if marks.contains(InlineMarks::CODE) {
-            Some(as_hsla(theme.code_bg))
-        } else {
-            None
-        };
+        // Pass 3: only find match highlights stay in `TextRun.background_color`.
+        // Inline `code_bg` and `highlight_bg` are painted in Pass 1 below `selection_bg`.
+        let mut bg = None;
 
         while match_ix < block_matches.len() && block_matches[match_ix].1.end <= s {
             match_ix += 1;
@@ -1733,5 +1807,171 @@ mod tests {
         let (r_empty, _, _) = snap.classify_point(point(px(40.0), px(180.0)), false, |_| false);
         assert_eq!(r_empty, EditorHitRegion::EmptyCanvas);
         assert_eq!(to_gpui_cursor(r_empty.cursor()), CursorStyle::IBeam);
+    }
+
+    #[test]
+    fn build_block_runs_applies_highlight_sub_sup_precedence_and_pass_split() {
+        let theme = Theme::dark();
+        let base_font = Font {
+            family: SharedString::from("System"),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            ..Default::default()
+        };
+        let mono_font = Font {
+            family: SharedString::from("Menlo"),
+            weight: FontWeight::NORMAL,
+            style: FontStyle::Normal,
+            ..Default::default()
+        };
+
+        let mut block = Block::new(BlockKind::Paragraph, "hi cd lk sb sp");
+        block.spans = vec![
+            scratchpad_core::InlineSpan {
+                range: 0..2,
+                marks: InlineMarks::HIGHLIGHT,
+                link: Some("https://example.com".to_owned()),
+            },
+            scratchpad_core::InlineSpan {
+                range: 3..5,
+                marks: InlineMarks::CODE,
+                link: None,
+            },
+            scratchpad_core::InlineSpan {
+                range: 6..8,
+                marks: InlineMarks::NONE,
+                link: Some("https://example.com".to_owned()),
+            },
+            scratchpad_core::InlineSpan {
+                range: 9..11,
+                marks: InlineMarks::SUBSCRIPT,
+                link: None,
+            },
+            scratchpad_core::InlineSpan {
+                range: 12..14,
+                marks: InlineMarks::SUPERSCRIPT,
+                link: None,
+            },
+        ];
+        let find_matches = vec![
+            MatchSpan {
+                block: 0,
+                range: 0..1,
+            },
+            MatchSpan {
+                block: 0,
+                range: 1..2,
+            },
+        ];
+        let (_text, runs) = build_block_runs(
+            &block,
+            &base_font,
+            &mono_font,
+            FontWeight::NORMAL,
+            &theme,
+            None,
+            &find_matches,
+            0,
+            0,
+            &[],
+        );
+
+        // Pass 3: find_active_text / find_active_bg beats highlight_text
+        assert_eq!(runs[0].color, as_hsla(theme.find_active_text));
+        assert_eq!(
+            runs[0].background_color,
+            Some(as_hsla(theme.find_active_bg))
+        );
+        // Pass 3: find_match_text / find_match_bg beats highlight_text
+        assert_eq!(runs[1].color, as_hsla(theme.find_match_text));
+        assert_eq!(runs[1].background_color, Some(as_hsla(theme.find_match_bg)));
+
+        // Highlight without find match: highlight_text beats link_color, bg is None (Pass 1 quad).
+        let mut hl_only = Block::new(BlockKind::Paragraph, "hi");
+        hl_only.spans = vec![scratchpad_core::InlineSpan {
+            range: 0..2,
+            marks: InlineMarks::HIGHLIGHT,
+            link: Some("https://example.com".to_owned()),
+        }];
+        let (_, hl_runs) = build_block_runs(
+            &hl_only,
+            &base_font,
+            &mono_font,
+            FontWeight::NORMAL,
+            &theme,
+            None,
+            &[],
+            0,
+            0,
+            &[],
+        );
+        assert_eq!(hl_runs[0].color, as_hsla(theme.highlight_text));
+        assert_eq!(hl_runs[0].background_color, None);
+
+        // Checked checklist still loses to highlight_text.
+        let mut checked_hl = Block::new(
+            BlockKind::Checklist {
+                indent: 0,
+                checked: true,
+            },
+            "hi",
+        );
+        checked_hl.spans = vec![scratchpad_core::InlineSpan {
+            range: 0..2,
+            marks: InlineMarks::HIGHLIGHT,
+            link: None,
+        }];
+        let (_, ch_runs) = build_block_runs(
+            &checked_hl,
+            &base_font,
+            &mono_font,
+            FontWeight::NORMAL,
+            &theme,
+            None,
+            &[],
+            0,
+            0,
+            &[],
+        );
+        assert_eq!(ch_runs[0].color, as_hsla(theme.highlight_text));
+        assert_eq!(ch_runs[0].background_color, None);
+
+        // Inline CODE background_color must be None (painted as Pass 1 quad below selection_bg).
+        let code_run = runs
+            .iter()
+            .find(|r| r.font.family == mono_font.family)
+            .unwrap();
+        assert_eq!(code_run.background_color, None);
+
+        // Link without highlight uses link_color.
+        let link_run = runs.iter().find(|r| r.color == as_hsla(theme.link_color));
+        assert!(link_run.is_some());
+
+        // Subscript / Superscript OpenType FontFeatures.
+        assert!(runs.iter().any(|r| {
+            r.font
+                .features
+                .0
+                .iter()
+                .any(|(tag, val)| tag == "subs" && *val == 1)
+        }));
+        assert!(runs.iter().any(|r| {
+            r.font
+                .features
+                .0
+                .iter()
+                .any(|(tag, val)| tag == "sups" && *val == 1)
+        }));
+    }
+
+    #[test]
+    fn span_rects_computes_single_block_rects_without_full_snapshot_scan() {
+        let positions: Vec<(usize, f32)> = (0..20).map(|i| (i, i as f32 * 8.0)).collect();
+        let lob = synthetic_wrapped_block(0, 20, &positions, &[10], 80.0, (20.0, 10.0), 20.0);
+        let rects = lob.span_rects(6, 14);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].top(), px(10.0));
+        assert_eq!(rects[1].top(), px(30.0));
+        assert!(lob.span_rects(10, 10).is_empty());
     }
 }
