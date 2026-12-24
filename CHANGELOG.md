@@ -3,6 +3,16 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.8.1] - 2026-12-24
+
+### Added
+- **Layered E2E test suite & CI guards:** headless full-stack Tier 1 suite (`crates/scratchpad-app/tests/e2e/`), `proptest` idempotency/undo/multi-tab checks, live compiled-binary `e2e_driver` suite (`--features driver`), automated keymap/section/update-state coverage guards, and unified `scripts/run-e2e.{ps1,sh}` entrypoints.
+
+### Fixed
+- **Security & storage hardening:** rejected backslashes and bidi/zero-width format chars in external URLs, tightened `is_allowed_update_url` (`/releases` boundary and `..` rejection), bounded snapshot/file reads (`MAX_DOC_BYTES`), checked directory reparse points before creation, skipped reparse-point backups, PID-suffixed quarantine names, capped/sanitized `TabManifest` and custom theme labels, freed `HGLOBAL` on Windows clipboard errors, and kept `InlineMarks::CODE` intact during range link application.
+- **Reliability & accessibility:** per-tab/per-op save generation ordering, `status_gen`-guarded status pill timers, gated editor-mutating actions while popovers are open, avoided adjacent link prefill inside inline code, restricted update handoff restore to `Updated`/`InstallFailed`, and added missing AccessKit roles, labels, and High Contrast `2 px` borders.
+- Widened the storage urgent-flush CI timing budget to avoid Windows runner flakes.
+
 ## [0.8.0] - 2026-12-24
 
 ### Added
