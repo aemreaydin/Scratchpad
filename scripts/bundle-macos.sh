@@ -25,12 +25,13 @@ if [[ -z "$SIGN_IDENTITY" ]]; then
   fi
 fi
 
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 if [[ "$PROFILE" == "release" ]]; then
   cargo build --release --locked --bin scratchpad
-  BIN_PATH="$REPO_ROOT/target/release/scratchpad"
+  BIN_PATH="$TARGET_DIR/release/scratchpad"
 else
   cargo build --locked --bin scratchpad
-  BIN_PATH="$REPO_ROOT/target/debug/scratchpad"
+  BIN_PATH="$TARGET_DIR/debug/scratchpad"
 fi
 
 VERSION="$(awk '/^\[workspace\.package\]/{p=1} p && /^version[[:space:]]*=/{gsub(/"/, "", $3); print $3; exit}' Cargo.toml)"
