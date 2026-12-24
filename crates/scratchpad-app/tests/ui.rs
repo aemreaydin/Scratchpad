@@ -472,6 +472,26 @@ async fn link_pill_prefills_caret_url_paste_raw_respects_popover_and_footer_prec
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("INJECTED".to_owned()));
         window.press("secondary-shift-v", cx);
         assert_eq!(view.read(cx).workspace.active().to_markdown(), before);
+
+        // Finding 5: Valid URL submitted inside CodeBlock reports context error, not invalid URL.
+        window.press("escape", cx);
+        view.update(cx, |v, cx| {
+            v.workspace.active_mut().clear_slot();
+            v.workspace
+                .active_mut()
+                .paste_plain_text("```rust\nlet x = 1;\n```");
+            v.workspace
+                .active_mut()
+                .set_cursor(scratchpad_core::Position::new(0, 0), false);
+            cx.notify();
+        });
+        window.press("secondary-k", cx);
+        window.input("https://example.com", cx);
+        window.press("enter", cx);
+        assert_eq!(
+            view.read(cx).status_text(),
+            Some("Links can't be added inside code or horizontal rules.")
+        );
     })
     .unwrap();
 }

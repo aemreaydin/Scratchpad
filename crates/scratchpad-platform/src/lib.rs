@@ -738,8 +738,11 @@ pub fn startup_command_matches_exe(cmd: &str, exe_path: &std::path::Path) -> boo
     cmd.trim().eq_ignore_ascii_case(&expected)
 }
 
+pub const MAX_EXTERNAL_URL_BYTES: usize = 8192;
+
 pub fn is_allowed_external_url(url: &str) -> bool {
     if url.is_empty()
+        || url.len() > MAX_EXTERNAL_URL_BYTES
         || url
             .chars()
             .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
@@ -760,6 +763,7 @@ mod url_tests {
 
     #[test]
     fn allowed_external_url_rejects_whitespace_and_bare_schemes() {
+        let too_long = format!("https://example.com/{}", "a".repeat(8192));
         for bad in [
             " https://a.com",
             "https://a.com ",
@@ -771,6 +775,7 @@ mod url_tests {
             "https://a.com/\0",
             "javascript:alert(1)",
             "file:///etc/passwd",
+            too_long.as_str(),
         ] {
             assert!(!is_allowed_external_url(bad), "expected reject for {bad:?}");
         }

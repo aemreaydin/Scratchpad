@@ -22,6 +22,41 @@ pub struct MatchSpan {
 pub struct EditOutcome {
     pub mutated: bool,
     pub trigger_fired: bool,
+    pub limit_exceeded: bool,
+}
+
+impl EditOutcome {
+    pub const fn unchanged() -> Self {
+        Self {
+            mutated: false,
+            trigger_fired: false,
+            limit_exceeded: false,
+        }
+    }
+
+    pub const fn mutated(trigger_fired: bool) -> Self {
+        Self {
+            mutated: true,
+            trigger_fired,
+            limit_exceeded: false,
+        }
+    }
+
+    pub const fn limit_exceeded() -> Self {
+        Self {
+            mutated: false,
+            trigger_fired: false,
+            limit_exceeded: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyLinkOutcome {
+    Applied,
+    InvalidUrl,
+    NotAllowedInContext,
+    LimitExceeded,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -334,11 +369,16 @@ impl SlotDocument {
         new_text: &str,
         mark_after: Option<Option<Range<usize>>>,
     ) -> EditOutcome {
-        if !self.can_accept_text_insert(new_text, 64) {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
+        let range_bytes = range_utf16
+            .as_ref()
+            .map(|r| {
+                let s = self.global_utf16_to_pos(r.start);
+                let e = self.global_utf16_to_pos(r.end);
+                self.byte_len_between(s, e)
+            })
+            .unwrap_or_else(|| self.selected_raw_bytes());
+        if new_text.len() > crate::MAX_DOC_BYTES.saturating_add(range_bytes) {
+            return EditOutcome::limit_exceeded();
         }
         if let Some(r) = range_utf16 {
             self.set_selection_from_global_utf16(r, false);
@@ -395,21 +435,28 @@ impl SlotDocument {
         run_triggers: bool,
         preserve_active_marks: bool,
     ) -> EditOutcome {
-        let text = normalize_line_endings(raw);
-        if text.is_empty() && self.selection.is_collapsed() {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
+        if raw.len() > crate::MAX_DOC_BYTES.saturating_add(self.selected_raw_bytes()) {
+            return EditOutcome::limit_exceeded();
         }
-        if !self.can_accept_text_insert(&text, 64) {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
+        let text = normalize_line_endings(raw);
+        self.insert_normalized_internal(&text, run_triggers, preserve_active_marks)
+    }
+
+    fn insert_normalized_internal(
+        &mut self,
+        text: &str,
+        run_triggers: bool,
+        preserve_active_marks: bool,
+    ) -> EditOutcome {
+        if text.is_empty() && self.selection.is_collapsed() {
+            return EditOutcome::unchanged();
+        }
+        if text.len() > crate::MAX_DOC_BYTES.saturating_add(self.selected_raw_bytes()) {
+            return EditOutcome::limit_exceeded();
         }
 
-        self.push_undo();
+        let worst_extra = text.len().saturating_mul(2).saturating_add(64);
+        let edit = self.begin_checked_edit(worst_extra);
         self.marked_range = None;
         self.delete_selection_no_undo();
 
@@ -436,6 +483,9 @@ impl SlotDocument {
             let new_off =
                 clamp_to_grapheme_boundary(&self.blocks[b].text, replace_range.start + insert_len);
             self.selection = Selection::collapsed(Position::new(b, new_off));
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
             self.dirty = true;
 
             let trigger_fired = if run_triggers {
@@ -444,10 +494,7 @@ impl SlotDocument {
                 false
             };
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired,
-            };
+            return EditOutcome::mutated(trigger_fired);
         }
 
         // Multi-line insertion: preserve CodeBlock language on continuation lines 2..N.
@@ -485,56 +532,50 @@ impl SlotDocument {
             }
         }
         self.selection = Selection::collapsed(Position::new(cur_block, cur_off));
+        if !self.commit_or_rollback(edit) {
+            return EditOutcome::limit_exceeded();
+        }
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
-        }
+        EditOutcome::mutated(false)
     }
 
     /// Plain-text paste: wraps non-code selections with pasted URLs, parses Markdown (`<= 512 KiB`)
     /// outside code contexts with safe left/right block splicing, or falls back to literal paste.
     pub fn paste_plain_text(&mut self, clipboard: &str) -> EditOutcome {
+        // Fast pre-allocation guard before normalize_line_endings.
+        if clipboard.len() > crate::MAX_DOC_BYTES.saturating_add(self.selected_raw_bytes()) {
+            return EditOutcome::limit_exceeded();
+        }
         let trimmed = clipboard.trim();
         if !self.selection.is_collapsed()
             && is_safe_url(trimmed)
             && !trimmed.contains(char::is_whitespace)
             && !self.is_selection_in_code_or_hr_only()
-            && self.apply_link(trimmed)
+            && self.apply_link_checked(trimmed) == ApplyLinkOutcome::Applied
         {
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: true,
-            };
+            return EditOutcome::mutated(true);
         }
 
         let normalized = normalize_line_endings(clipboard);
-        if normalized.is_empty() {
-            return self.insert_text_internal(clipboard, false, true);
-        }
-        if normalized.len() > crate::MAX_MARKDOWN_PASTE_BYTES || self.is_in_code_for_paste() {
-            return self.insert_text_internal(clipboard, false, true);
+        if normalized.is_empty()
+            || normalized.len() > crate::MAX_MARKDOWN_PASTE_BYTES
+            || self.is_in_code_for_paste()
+        {
+            return self.insert_normalized_internal(&normalized, false, true);
         }
 
         let mut parsed = from_markdown(&normalized);
         if parsed.is_empty() {
-            return self.insert_text_internal(clipboard, false, true);
+            return self.insert_normalized_internal(&normalized, false, true);
         }
         for block in &mut parsed {
             autolink_block_bare_urls(block);
         }
 
-        // Check cumulative serialized MAX_DOC_BYTES before mutating.
-        let pasted_md = to_markdown(&parsed);
-        if !self.can_accept_serialized_extra(pasted_md.len()) {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
-        }
-
-        self.push_undo();
+        // Exact post-edit MAX_DOC_BYTES enforcement via atomic rollback when near the cap.
+        let worst_extra = normalized.len().saturating_mul(2).saturating_add(64);
+        let edit = self.begin_checked_edit(worst_extra);
         self.marked_range = None;
         self.delete_selection_no_undo();
 
@@ -611,12 +652,12 @@ impl SlotDocument {
         }
 
         self.selection = Selection::collapsed(caret_pos);
+        if !self.commit_or_rollback(edit) {
+            return EditOutcome::limit_exceeded();
+        }
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: true,
-        }
+        EditOutcome::mutated(true)
     }
 
     pub fn paste_raw_text(&mut self, clipboard: &str) -> EditOutcome {
@@ -624,13 +665,7 @@ impl SlotDocument {
     }
 
     pub fn insert_newline(&mut self) -> EditOutcome {
-        if !self.can_accept_serialized_extra(16) {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
-        }
-        self.push_undo();
+        let edit = self.begin_checked_edit(16);
         self.marked_range = None;
         self.delete_selection_no_undo();
 
@@ -643,16 +678,15 @@ impl SlotDocument {
         {
             self.push_undo();
             self.blocks[b].kind = BlockKind::CodeBlock { language };
-            self.blocks[b].text.clear();
-            self.blocks[b].spans.clear();
+            self.blocks[b].clear_content();
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(Position::new(b, 0));
             self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: true,
-            };
+            return EditOutcome::mutated(true);
         }
 
         // Typing a closing fence (``` or ~~~) + Enter exits a code block back to Paragraph.
@@ -662,16 +696,15 @@ impl SlotDocument {
         {
             self.push_undo();
             self.blocks[b].kind = BlockKind::Paragraph;
-            self.blocks[b].text.clear();
-            self.blocks[b].spans.clear();
+            self.blocks[b].clear_content();
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(Position::new(b, 0));
             self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: true,
-            };
+            return EditOutcome::mutated(true);
         }
 
         // Horizontal rule trigger: `---` + Enter on a plain paragraph
@@ -679,17 +712,16 @@ impl SlotDocument {
             // Push second undo snapshot so Ctrl+Z once reverts HR back to `---`.
             self.push_undo();
             self.blocks[b].kind = BlockKind::HorizontalRule;
-            self.blocks[b].text.clear();
-            self.blocks[b].spans.clear();
+            self.blocks[b].clear_content();
             self.recompute_block_counts(b);
             self.blocks.insert(b + 1, Block::paragraph(""));
             self.selection = Selection::collapsed(Position::new(b + 1, 0));
             self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: true,
-            };
+            return EditOutcome::mutated(true);
         }
 
         // Empty list/checklist/blockquote item exits the block back to Paragraph.
@@ -706,11 +738,11 @@ impl SlotDocument {
             self.blocks[b].kind = BlockKind::Paragraph;
             self.selection = Selection::collapsed(Position::new(b, 0));
             self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         let next_kind = self.blocks[b].kind.continuation();
@@ -724,16 +756,16 @@ impl SlotDocument {
         self.split_block_at(b, clamped_off, next_kind);
         self.selection = Selection::collapsed(Position::new(b + 1, 0));
         self.active_marks = InlineMarks::NONE;
-        self.dirty = true;
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
+        if !self.commit_or_rollback(edit) {
+            return EditOutcome::limit_exceeded();
         }
+        self.dirty = true;
+        EditOutcome::mutated(false)
     }
 
     pub fn insert_soft_break(&mut self) -> EditOutcome {
         // Inside flat-block model, Shift+Enter inserts a clean paragraph continuation without spawning list markers.
-        self.push_undo();
+        let edit = self.begin_checked_edit(16);
         self.marked_range = None;
         self.delete_selection_no_undo();
         let b = self.selection.head.block;
@@ -741,11 +773,11 @@ impl SlotDocument {
         self.split_block_at(b, off, BlockKind::Paragraph);
         self.selection = Selection::collapsed(Position::new(b + 1, 0));
         self.active_marks = InlineMarks::NONE;
-        self.dirty = true;
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
+        if !self.commit_or_rollback(edit) {
+            return EditOutcome::limit_exceeded();
         }
+        self.dirty = true;
+        EditOutcome::mutated(false)
     }
 
     pub fn backspace(&mut self) -> EditOutcome {
@@ -759,10 +791,7 @@ impl SlotDocument {
             }
             self.dirty = true;
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         let b = self.selection.head.block;
@@ -774,10 +803,7 @@ impl SlotDocument {
             self.blocks[b].kind = BlockKind::Paragraph;
             self.selection = Selection::collapsed(Position::new(b, 0));
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         if off > 0 {
@@ -794,10 +820,7 @@ impl SlotDocument {
             self.selection = Selection::collapsed(Position::new(b, prev));
             self.dirty = true;
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         // At column 0: demote formatted block to Paragraph before merging upward.
@@ -819,17 +842,11 @@ impl SlotDocument {
             };
             self.dirty = true;
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         if b == 0 {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
+            return EditOutcome::unchanged();
         }
 
         self.push_undo();
@@ -846,10 +863,7 @@ impl SlotDocument {
         }
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
-        }
+        EditOutcome::mutated(false)
     }
 
     pub fn delete(&mut self) -> EditOutcome {
@@ -863,10 +877,7 @@ impl SlotDocument {
             }
             self.dirty = true;
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         let b = self.selection.head.block;
@@ -877,10 +888,7 @@ impl SlotDocument {
             self.marked_range = None;
             self.blocks[b].kind = BlockKind::Paragraph;
             self.dirty = true;
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         if off < self.blocks[b].text.len() {
@@ -896,17 +904,11 @@ impl SlotDocument {
             self.recompute_block_counts(b);
             self.dirty = true;
             self.sync_active_marks();
-            return EditOutcome {
-                mutated: true,
-                trigger_fired: false,
-            };
+            return EditOutcome::mutated(false);
         }
 
         if b + 1 >= self.blocks.len() {
-            return EditOutcome {
-                mutated: false,
-                trigger_fired: false,
-            };
+            return EditOutcome::unchanged();
         }
 
         self.push_undo();
@@ -920,10 +922,7 @@ impl SlotDocument {
         }
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
-        }
+        EditOutcome::mutated(false)
     }
 
     pub fn backspace_word(&mut self) -> EditOutcome {
@@ -945,10 +944,7 @@ impl SlotDocument {
         self.delete_selection_no_undo();
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
-        }
+        EditOutcome::mutated(false)
     }
 
     pub fn delete_word(&mut self) -> EditOutcome {
@@ -970,10 +966,7 @@ impl SlotDocument {
         self.delete_selection_no_undo();
         self.dirty = true;
         self.sync_active_marks();
-        EditOutcome {
-            mutated: true,
-            trigger_fired: false,
-        }
+        EditOutcome::mutated(false)
     }
 
     pub fn toggle_mark(&mut self, mark: InlineMarks) -> bool {
@@ -1002,7 +995,8 @@ impl SlotDocument {
 
         let (start, end) = self.selection.ordered();
         let all_have_mark = self.selection_fully_has_mark(start, end, mark);
-        self.push_undo();
+        let worst_extra = (end.block - start.block + 1).saturating_mul(8);
+        let edit = self.begin_checked_edit(worst_extra);
         self.marked_range = None;
 
         for (b, block) in self.blocks[start.block..=end.block]
@@ -1023,6 +1017,9 @@ impl SlotDocument {
                 continue;
             }
             apply_mark_to_block_range(block, seg_start..seg_end, mark, !all_have_mark);
+        }
+        if !self.commit_or_rollback(edit) {
+            return false;
         }
         self.dirty = true;
         self.sync_active_marks();
@@ -1058,32 +1055,33 @@ impl SlotDocument {
     }
 
     pub fn apply_link(&mut self, url: &str) -> bool {
+        self.apply_link_checked(url) == ApplyLinkOutcome::Applied
+    }
+
+    pub fn apply_link_checked(&mut self, url: &str) -> ApplyLinkOutcome {
         let trimmed = url.trim();
         if !is_safe_url(trimmed) {
-            return false;
+            return ApplyLinkOutcome::InvalidUrl;
         }
         if self.selection.is_collapsed() {
             let b = self.selection.head.block;
             if matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
                 || self.blocks[b].kind == BlockKind::HorizontalRule
             {
-                return false;
+                return ApplyLinkOutcome::NotAllowedInContext;
             }
             let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
             if let Some(link_range) = enclosing_link_range(&self.blocks[b], off) {
-                if !self.can_accept_serialized_extra(trimmed.len() + 8) {
-                    return false;
-                }
-                self.push_undo();
+                let edit = self.begin_checked_edit(trimmed.len().saturating_add(8));
                 self.marked_range = None;
                 apply_link_to_block_range(&mut self.blocks[b], link_range, trimmed);
+                if !self.commit_or_rollback(edit) {
+                    return ApplyLinkOutcome::LimitExceeded;
+                }
                 self.dirty = true;
-                return true;
+                return ApplyLinkOutcome::Applied;
             }
-            if !self.can_accept_text_insert(trimmed, trimmed.len() + 16) {
-                return false;
-            }
-            self.push_undo();
+            let edit = self.begin_checked_edit(trimmed.len().saturating_mul(2).saturating_add(16));
             self.marked_range = None;
             self.blocks[b].text.insert_str(off, trimmed);
             self.blocks[b].update_footnote_refs_for_replace(off..off, trimmed.len());
@@ -1095,20 +1093,20 @@ impl SlotDocument {
             );
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(Position::new(b, off + trimmed.len()));
+            if !self.commit_or_rollback(edit) {
+                return ApplyLinkOutcome::LimitExceeded;
+            }
             self.dirty = true;
-            return true;
+            return ApplyLinkOutcome::Applied;
         }
 
         if self.is_selection_in_code_or_hr_only() {
-            return false;
+            return ApplyLinkOutcome::NotAllowedInContext;
         }
         let (start, end) = self.selection.ordered();
         let extra = (end.block - start.block + 1).saturating_mul(trimmed.len() + 8);
-        if !self.can_accept_serialized_extra(extra) {
-            return false;
-        }
+        let edit = self.begin_checked_edit(extra);
         let mut any_applied = false;
-        self.push_undo();
         self.marked_range = None;
         for (b, block) in self.blocks[start.block..=end.block]
             .iter_mut()
@@ -1132,18 +1130,22 @@ impl SlotDocument {
             }
         }
         if !any_applied {
-            self.undo_stack.pop();
-            return false;
+            self.rollback_edit(edit);
+            return ApplyLinkOutcome::NotAllowedInContext;
+        }
+        if !self.commit_or_rollback(edit) {
+            return ApplyLinkOutcome::LimitExceeded;
         }
         self.dirty = true;
-        true
+        ApplyLinkOutcome::Applied
     }
 
     pub fn toggle_block_kind(&mut self, target: BlockKind) -> bool {
         let (start, end) = self.selection.ordered();
         let all_match =
             (start.block..=end.block).all(|b| same_block_family(&self.blocks[b].kind, &target));
-        self.push_undo();
+        let worst_extra = (end.block - start.block + 1).saturating_mul(16);
+        let edit = self.begin_checked_edit(worst_extra);
         self.marked_range = None;
         for block in &mut self.blocks[start.block..=end.block] {
             if block.kind == BlockKind::HorizontalRule {
@@ -1158,6 +1160,9 @@ impl SlotDocument {
                     block.footnote_refs.clear();
                 }
             }
+        }
+        if !self.commit_or_rollback(edit) {
+            return false;
         }
         self.dirty = true;
         true
@@ -1212,10 +1217,10 @@ impl SlotDocument {
         });
         let any_list = (start.block..=end.block).any(|b| self.blocks[b].kind.is_list());
         if any_list {
-            if !can_indent || !self.can_accept_serialized_extra((end.block - start.block + 1) * 4) {
+            if !can_indent {
                 return false;
             }
-            self.push_undo();
+            let edit = self.begin_checked_edit((end.block - start.block + 1).saturating_mul(4));
             for block in &mut self.blocks[start.block..=end.block] {
                 match block.kind {
                     BlockKind::BulletList { indent } if indent < MAX_LIST_INDENT => {
@@ -1232,6 +1237,9 @@ impl SlotDocument {
                     }
                     _ => {}
                 }
+            }
+            if !self.commit_or_rollback(edit) {
+                return false;
             }
             self.dirty = true;
             return true;
@@ -2030,12 +2038,106 @@ impl SlotDocument {
             return false;
         }
         let url_owned = trimmed.to_owned();
-        self.push_undo();
+        let edit = self.begin_checked_edit(url_owned.len().saturating_add(8));
         apply_link_to_block_range(&mut self.blocks[block_idx], word_start..url_end, &url_owned);
-        true
+        self.commit_or_rollback(edit)
     }
 
     // --- Internal helpers ---
+
+    fn byte_len_between(&self, a: Position, b: Position) -> usize {
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        if start == end {
+            return 0;
+        }
+        if start.block == end.block {
+            return end.offset.saturating_sub(start.offset);
+        }
+        let mut total = 0usize;
+        for (i, blk) in self
+            .blocks
+            .iter()
+            .enumerate()
+            .take(end.block.min(self.blocks.len() - 1) + 1)
+            .skip(start.block)
+        {
+            let s = if i == start.block {
+                start.offset.min(blk.text.len())
+            } else {
+                0
+            };
+            let e = if i == end.block {
+                end.offset.min(blk.text.len())
+            } else {
+                blk.text.len()
+            };
+            total = total.saturating_add(e.saturating_sub(s));
+            if i < end.block {
+                total = total.saturating_add(1);
+            }
+        }
+        total
+    }
+
+    fn selected_raw_bytes(&self) -> usize {
+        if self.selection.is_collapsed() {
+            return 0;
+        }
+        let (start, end) = self.selection.ordered();
+        self.byte_len_between(start, end)
+    }
+
+    fn begin_checked_edit(&mut self, worst_extra: usize) -> CheckedEdit {
+        if self
+            .estimated_serialized_bytes()
+            .saturating_add(worst_extra)
+            <= crate::MAX_DOC_BYTES
+        {
+            self.push_undo();
+            return CheckedEdit { snapshot: None };
+        }
+        CheckedEdit {
+            snapshot: Some(CheckedEditSnapshot {
+                entry: self.capture_undo_entry(),
+                prev_dirty: self.dirty,
+                prev_marked: self.marked_range.clone(),
+                prev_undo_len: self.undo_stack.len(),
+            }),
+        }
+    }
+
+    fn rollback_edit(&mut self, edit: CheckedEdit) {
+        if let Some(snap) = edit.snapshot {
+            self.undo_stack.truncate(snap.prev_undo_len);
+            self.restore_undo_entry(snap.entry);
+            self.dirty = snap.prev_dirty;
+            self.marked_range = snap.prev_marked;
+        } else {
+            self.undo_stack.pop();
+        }
+    }
+
+    fn commit_or_rollback(&mut self, edit: CheckedEdit) -> bool {
+        let Some(snap) = edit.snapshot else {
+            return true;
+        };
+        if self.to_markdown().len() <= crate::MAX_DOC_BYTES {
+            if self.undo_stack.len() == snap.prev_undo_len {
+                if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(snap.entry);
+                self.redo_stack.clear();
+            }
+            true
+        } else {
+            self.undo_stack.truncate(snap.prev_undo_len);
+            self.restore_undo_entry(snap.entry);
+            self.dirty = snap.prev_dirty;
+            self.marked_range = snap.prev_marked;
+            false
+        }
+    }
 
     fn estimated_serialized_bytes(&self) -> usize {
         let mut total = self.blocks.len().saturating_mul(12);
@@ -2049,36 +2151,6 @@ impl SlotDocument {
             }
         }
         total
-    }
-
-    fn can_accept_serialized_extra(&self, extra_bytes: usize) -> bool {
-        if self
-            .estimated_serialized_bytes()
-            .saturating_add(extra_bytes)
-            <= crate::MAX_DOC_BYTES
-        {
-            return true;
-        }
-        self.to_markdown().len().saturating_add(extra_bytes) <= crate::MAX_DOC_BYTES
-    }
-
-    fn can_accept_text_insert(&self, raw_text: &str, overhead: usize) -> bool {
-        let worst_extra = raw_text.len().saturating_mul(2).saturating_add(overhead);
-        if self
-            .estimated_serialized_bytes()
-            .saturating_add(worst_extra)
-            <= crate::MAX_DOC_BYTES
-        {
-            return true;
-        }
-        let mut escaped_extra = 0usize;
-        for ch in raw_text.chars() {
-            escaped_extra = escaped_extra.saturating_add(match ch {
-                '\\' | '*' | '~' | '`' | '[' | ']' | '<' | '^' | '=' => 2,
-                _ => ch.len_utf8(),
-            });
-        }
-        self.to_markdown().len().saturating_add(escaped_extra) <= crate::MAX_DOC_BYTES
     }
 
     fn is_in_code_for_paste(&self) -> bool {
@@ -2095,7 +2167,6 @@ impl SlotDocument {
 
     fn is_selection_in_code_or_hr_only(&self) -> bool {
         let (start, end) = self.selection.ordered();
-        let mut any_editable = false;
         for (b, blk) in self
             .blocks
             .iter()
@@ -2114,17 +2185,11 @@ impl SlotDocument {
             } else {
                 blk.text.len()
             };
-            if s < e {
-                any_editable = true;
-                let all_code = blk.spans.iter().any(|sp| {
-                    sp.marks.contains(InlineMarks::CODE) && sp.range.start <= s && sp.range.end >= e
-                });
-                if all_code {
-                    return true;
-                }
+            if s < e && !block_range_fully_has_mark(blk, s, e, InlineMarks::CODE) {
+                return false;
             }
         }
-        !any_editable
+        true
     }
 
     fn selection_covers_entire_doc(&self) -> bool {
@@ -2275,23 +2340,7 @@ impl SlotDocument {
                 continue;
             }
             saw_any = true;
-            let mut covered = seg_start;
-            for span in &block.spans {
-                if span.range.end <= covered {
-                    continue;
-                }
-                if span.range.start > covered {
-                    return false;
-                }
-                if !span.marks.contains(mark) {
-                    return false;
-                }
-                covered = span.range.end.min(seg_end);
-                if covered >= seg_end {
-                    break;
-                }
-            }
-            if covered < seg_end {
+            if !block_range_fully_has_mark(block, seg_start, seg_end, mark) {
                 return false;
             }
         }
@@ -2496,6 +2545,7 @@ pub(crate) fn trim_autolink_trailing_punct(mut s: &str) -> &str {
 
 pub fn is_safe_url(url: &str) -> bool {
     if url.is_empty()
+        || url.len() > crate::MAX_URL_BYTES
         || url
             .chars()
             .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
@@ -2508,6 +2558,42 @@ pub fn is_safe_url(url: &str) -> bool {
         }
     }
     false
+}
+
+struct CheckedEditSnapshot {
+    entry: UndoEntry,
+    prev_dirty: bool,
+    prev_marked: Option<(usize, Range<usize>)>,
+    prev_undo_len: usize,
+}
+
+struct CheckedEdit {
+    snapshot: Option<CheckedEditSnapshot>,
+}
+
+fn block_range_fully_has_mark(
+    block: &Block,
+    seg_start: usize,
+    seg_end: usize,
+    mark: InlineMarks,
+) -> bool {
+    if seg_start >= seg_end {
+        return false;
+    }
+    let mut covered = seg_start;
+    for span in &block.spans {
+        if span.range.end <= covered {
+            continue;
+        }
+        if span.range.start > covered || !span.marks.contains(mark) {
+            return false;
+        }
+        covered = span.range.end.min(seg_end);
+        if covered >= seg_end {
+            return true;
+        }
+    }
+    covered >= seg_end
 }
 
 fn enclosing_link_range(block: &Block, offset: usize) -> Option<Range<usize>> {

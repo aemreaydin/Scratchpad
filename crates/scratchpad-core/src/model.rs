@@ -193,6 +193,12 @@ impl Block {
         self.char_count = self.text.graphemes(true).count();
     }
 
+    pub fn clear_content(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+        self.footnote_refs.clear();
+    }
+
     /// Normalizes inline spans: clamps to valid char boundaries, enforces code exclusivity,
     /// removes empty/unstyled spans, sorts, resolves overlaps (later span wins on conflict),
     /// and coalesces adjacent spans with identical marks and link.

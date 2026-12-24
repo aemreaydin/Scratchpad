@@ -700,7 +700,12 @@ pub fn parse_footnote_def_prefix(s: &str) -> Option<(&str, &str)> {
 
 fn parse_footnote_ref_at(s: &str) -> Option<(&str, usize)> {
     let after_open = s.strip_prefix("[^")?;
-    let close_rel = after_open.find(']')?;
+    // Valid footnote IDs are at most 64 ASCII bytes, so `]` must appear within 65 bytes.
+    let close_rel = after_open
+        .as_bytes()
+        .iter()
+        .take(65)
+        .position(|&b| b == b']')?;
     let id = &after_open[..close_rel];
     if !is_valid_footnote_id(id) {
         return None;

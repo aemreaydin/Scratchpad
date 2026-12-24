@@ -344,7 +344,7 @@ impl EditorLayoutSnapshot {
         &self,
         pt: Point<Pixels>,
         get_link: impl Fn(Position) -> Option<&'a str>,
-    ) -> Option<String> {
+    ) -> Option<&'a str> {
         if !self.canvas_bounds.contains(&pt) {
             return None;
         }
@@ -372,7 +372,7 @@ impl EditorLayoutSnapshot {
             return None;
         }
         let (idx, _) = target.closest_offset_on_row(row_ix, rel_x);
-        get_link(Position::new(target.block_index, idx)).map(str::to_owned)
+        get_link(Position::new(target.block_index, idx))
     }
 
     /// Single source of truth classifying a point into its hit region and text position.
@@ -2195,8 +2195,7 @@ mod tests {
             scrollbar_rect: None,
         };
         assert_eq!(
-            snap.link_at_point(point(px(40.0), px(18.0)), |_| Some("https://example.com"))
-                .as_deref(),
+            snap.link_at_point(point(px(40.0), px(18.0)), |_| Some("https://example.com")),
             Some("https://example.com")
         );
         // Past glyph width in right margin returns None.

@@ -19,9 +19,9 @@ use gpui_kit::{
 };
 use parking_lot::Mutex;
 use scratchpad_core::{
-    BlockKind, CancelReason, InlineMarks, LineAffinity, MatchSpan, PointerDownInput,
-    PointerEffects, PointerGestureMachine, PointerTarget, Position, TabId, WindowDragAction,
-    WorkspaceState,
+    ApplyLinkOutcome, BlockKind, CancelReason, InlineMarks, LineAffinity, MatchSpan,
+    PointerDownInput, PointerEffects, PointerGestureMachine, PointerTarget, Position, TabId,
+    WindowDragAction, WorkspaceState,
 };
 use scratchpad_platform::{
     APP_BAR_GAP_LOGICAL, APP_BAR_GROUP_GAP_LOGICAL, DRAG_BAR_HEIGHT_LOGICAL,
@@ -637,10 +637,20 @@ impl ScratchpadView {
             PopoverMode::Link => {
                 let url = current_value.trim().to_owned();
                 self.close_popover(window, cx);
-                if self.workspace.active_mut().apply_link(&url) {
-                    self.on_mutated(window, cx);
-                } else {
-                    self.set_status("Use an http://, https://, or mailto: link.", cx);
+                match self.workspace.active_mut().apply_link_checked(&url) {
+                    ApplyLinkOutcome::Applied => self.on_mutated(window, cx),
+                    ApplyLinkOutcome::InvalidUrl => {
+                        self.set_status("Use an http://, https://, or mailto: link.", cx);
+                    }
+                    ApplyLinkOutcome::NotAllowedInContext => {
+                        self.set_status(
+                            "Links can't be added inside code or horizontal rules.",
+                            cx,
+                        );
+                    }
+                    ApplyLinkOutcome::LimitExceeded => {
+                        self.set_status("Tab reached the 16 MB limit.", cx);
+                    }
                 }
             }
             PopoverMode::RenameTab => {
@@ -1126,14 +1136,20 @@ impl ScratchpadView {
         }
     }
 
-    fn jump_to_footnote(&mut self, id: &str, origin: Position, cx: &mut Context<Self>) {
+    fn jump_to_footnote(
+        &mut self,
+        id: &str,
+        origin: Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(def_block) = self.workspace.active().find_footnote_def(id) {
             self.last_footnote_origin = Some(origin);
             self.workspace
                 .active_mut()
                 .set_cursor(Position::new(def_block, 0), false);
             self.pending_scroll_to_caret = true;
-            cx.notify();
+            self.on_selection_changed(window, cx);
         } else {
             self.set_status(format!("Footnote [{id}] not found"), cx);
         }
@@ -1225,7 +1241,7 @@ impl ScratchpadView {
                     .map(|id| (id, target.pos))
             };
             if let Some((id, origin)) = ref_info {
-                self.jump_to_footnote(&id, origin, cx);
+                self.jump_to_footnote(&id, origin, window, cx);
             }
             return;
         }
@@ -1336,9 +1352,9 @@ impl ScratchpadView {
                 doc.blocks().get(p.block).and_then(|b| b.link_at(p.offset))
             })
         };
-        let hover_changed = self.hovered_link_url != next_hover;
+        let hover_changed = self.hovered_link_url.as_deref() != next_hover;
         if hover_changed {
-            self.hovered_link_url = next_hover;
+            self.hovered_link_url = next_hover.map(str::to_owned);
         }
         if self.gesture.is_idle() {
             if ctrl_changed || hover_changed {
@@ -1438,8 +1454,11 @@ impl ScratchpadView {
             self.commit_popover(window, cx);
             return;
         }
-        if self.workspace.active_mut().insert_newline().mutated {
+        let outcome = self.workspace.active_mut().insert_newline();
+        if outcome.mutated {
             self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
         }
     }
 
@@ -1488,8 +1507,11 @@ impl ScratchpadView {
         if self.has_open_popover() {
             return;
         }
-        if self.workspace.active_mut().paste_plain_text(&text).mutated {
+        let outcome = self.workspace.active_mut().paste_plain_text(&text);
+        if outcome.mutated {
             self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
         }
     }
 
@@ -1500,8 +1522,11 @@ impl ScratchpadView {
         if self.has_open_popover() {
             return;
         }
-        if self.workspace.active_mut().paste_raw_text(&text).mutated {
+        let outcome = self.workspace.active_mut().paste_raw_text(&text);
+        if outcome.mutated {
             self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
         }
     }
 
@@ -1690,13 +1715,14 @@ impl EntityInputHandler for ScratchpadView {
         if self.has_open_popover() {
             return;
         }
-        if self
+        let outcome = self
             .workspace
             .active_mut()
-            .replace_global_utf16_range(range_utf16, new_text)
-            .mutated
-        {
+            .replace_global_utf16_range(range_utf16, new_text);
+        if outcome.mutated {
             self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
         }
     }
 
@@ -1711,13 +1737,14 @@ impl EntityInputHandler for ScratchpadView {
         if self.has_open_popover() {
             return;
         }
-        if self
+        let outcome = self
             .workspace
             .active_mut()
-            .replace_and_mark_global_utf16_range(range_utf16, new_text, new_selected_range_utf16)
-            .mutated
-        {
+            .replace_and_mark_global_utf16_range(range_utf16, new_text, new_selected_range_utf16);
+        if outcome.mutated {
             self.on_mutated(window, cx);
+        } else if outcome.limit_exceeded {
+            self.set_status("Tab reached the 16 MB limit.", cx);
         }
     }
 
@@ -2190,7 +2217,7 @@ impl Render for ScratchpadView {
                 if let Some(id) = v.workspace.active().footnote_ref_at_caret() {
                     let id = id.to_owned();
                     let origin = v.workspace.active().selection().head;
-                    v.jump_to_footnote(&id, origin, cx);
+                    v.jump_to_footnote(&id, origin, w, cx);
                     return;
                 }
                 if let Some(url) = v.workspace.active().link_at_caret() {

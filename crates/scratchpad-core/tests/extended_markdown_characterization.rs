@@ -986,6 +986,8 @@ fn parser_dos_linear_scanners_and_max_doc_bytes() {
     }
     let _ = from_markdown(&ticks);
     let _ = from_markdown(&"<".repeat(200_000));
+    // Finding 1: 500 KiB of unclosed "[^" must stay O(n), never O(n^2).
+    let _ = from_markdown(&"[^".repeat(250_000));
     assert!(
         start.elapsed().as_secs_f32() < 5.0,
         "pathological parser inputs too slow: {:?}",
@@ -998,15 +1000,106 @@ fn parser_dos_linear_scanners_and_max_doc_bytes() {
     assert!(doc.paste_raw_text(&chunk).mutated);
     assert!(doc.paste_raw_text(&chunk).mutated);
     let before_len = doc.to_markdown().len();
-    assert!(!doc.paste_raw_text("overflow").mutated);
-    assert!(!doc.insert_text("overflow").mutated);
-    assert!(!doc.insert_newline().mutated);
+    let ov_raw = doc.paste_raw_text("overflow");
+    assert!(!ov_raw.mutated && ov_raw.limit_exceeded);
+    let ov_ins = doc.insert_text("overflow");
+    assert!(!ov_ins.mutated && ov_ins.limit_exceeded);
+    let ov_nl = doc.insert_newline();
+    assert!(!ov_nl.mutated && ov_nl.limit_exceeded);
     assert!(!doc.indent());
-    assert!(!doc.replace_global_utf16_range(None, "overflow").mutated);
-    assert!(
-        !doc.replace_and_mark_global_utf16_range(None, "overflow", None)
-            .mutated
-    );
+    let ov_ime = doc.replace_global_utf16_range(None, "overflow");
+    assert!(!ov_ime.mutated && ov_ime.limit_exceeded);
+    let ov_mark = doc.replace_and_mark_global_utf16_range(None, "overflow", None);
+    assert!(!ov_mark.mutated && ov_mark.limit_exceeded);
+    // Toggle block kind / bold near cap must not push serialized bytes over MAX_DOC_BYTES.
+    doc.select_all();
+    assert!(!doc.toggle_block_kind(BlockKind::Checklist {
+        indent: 0,
+        checked: false,
+    }));
+    assert!(!doc.toggle_mark(InlineMarks::BOLD));
     assert_eq!(doc.to_markdown().len(), before_len);
     doc.assert_invariants();
+
+    // Finding 3: Shrinking edit at cap must succeed.
+    let mut shrink_doc = SlotDocument::new();
+    assert!(shrink_doc.paste_raw_text(&chunk).mutated);
+    assert!(shrink_doc.paste_raw_text(&chunk).mutated);
+    shrink_doc.set_selection_range(
+        scratchpad_core::Position::new(0, 0),
+        scratchpad_core::Position::new(0, MAX_DOC_BYTES / 2),
+        scratchpad_core::LineAffinity::Downstream,
+    );
+    let shrunk = shrink_doc.paste_plain_text("hi");
+    assert!(shrunk.mutated && !shrunk.limit_exceeded);
+    assert!(shrink_doc.to_markdown().len() < MAX_DOC_BYTES);
+    shrink_doc.assert_invariants();
+
+    // Finding 3: Oversize pre-cap clipboard rejected without corrupting doc.
+    let mut pre = SlotDocument::new();
+    let too_big = "a".repeat(MAX_DOC_BYTES + 1024);
+    let rej = pre.paste_plain_text(&too_big);
+    assert!(!rej.mutated && rej.limit_exceeded);
+    assert_eq!(pre.to_markdown(), "");
+}
+
+#[test]
+fn review_fixes_code_fence_footnote_multiblock_link_and_url_cap() {
+    use scratchpad_core::{ApplyLinkOutcome, Position};
+
+    // Finding 2: Paragraph containing ``` followed by atomic FootnoteRef + Enter must clear
+    // footnote_refs (no OOB panic).
+    let mut fence_fn = SlotDocument::from_markdown("[^1]");
+    assert_eq!(fence_fn.blocks()[0].footnote_refs.len(), 1);
+    fence_fn.set_cursor(Position::new(0, 0), false);
+    fence_fn.paste_raw_text("```");
+    assert_eq!(fence_fn.blocks()[0].kind, BlockKind::Paragraph);
+    assert_eq!(fence_fn.blocks()[0].text, "```[1]");
+    assert_eq!(fence_fn.blocks()[0].footnote_refs.len(), 1);
+    fence_fn.set_cursor(Position::new(0, fence_fn.blocks()[0].text.len()), false);
+    assert!(fence_fn.insert_newline().mutated);
+    assert!(fence_fn.blocks()[0].footnote_refs.is_empty());
+    fence_fn.assert_invariants();
+    let _ = fence_fn.to_markdown();
+
+    // Finding 4: Multi-block selection across `code` + plain must link plain block.
+    let mut mb = SlotDocument::from_markdown("`code`\nplain");
+    mb.select_all();
+    assert_eq!(
+        mb.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::Applied
+    );
+    assert_eq!(mb.blocks()[1].link_at(0), Some("https://example.com"));
+    mb.assert_invariants();
+
+    // Finding 5: Distinct ApplyLinkOutcome variants.
+    let mut cb = SlotDocument::from_markdown("```rs\nlet x = 1;\n```");
+    assert_eq!(
+        cb.apply_link_checked("javascript:alert(1)"),
+        ApplyLinkOutcome::InvalidUrl
+    );
+    assert_eq!(
+        cb.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::NotAllowedInContext
+    );
+    let mut hr = SlotDocument::from_markdown("---");
+    assert_eq!(
+        hr.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::NotAllowedInContext
+    );
+    let mut full = SlotDocument::new();
+    let half = "a".repeat(scratchpad_core::MAX_DOC_BYTES / 2);
+    assert!(full.paste_raw_text(&half).mutated);
+    assert!(full.paste_raw_text(&half).mutated);
+    assert_eq!(
+        full.apply_link_checked("https://example.com"),
+        ApplyLinkOutcome::LimitExceeded
+    );
+
+    // Finding 7: Single URL length cap (8192 bytes).
+    let ok_url = format!("https://example.com/{}", "a".repeat(8192 - 20));
+    assert_eq!(ok_url.len(), 8192);
+    assert!(scratchpad_core::editor::is_safe_url(&ok_url));
+    let long_url = format!("https://example.com/{}", "a".repeat(8192));
+    assert!(!scratchpad_core::editor::is_safe_url(&long_url));
 }
