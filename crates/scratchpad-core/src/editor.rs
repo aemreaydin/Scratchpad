@@ -1112,9 +1112,29 @@ impl SlotDocument {
             return ApplyLinkOutcome::NotAllowedInContext;
         }
         let (start, end) = self.selection.ordered();
+        let has_eligible_segment = self.blocks[start.block..=end.block]
+            .iter()
+            .enumerate()
+            .map(|(i, blk)| (start.block + i, blk))
+            .any(|(b, block)| {
+                if block.kind == BlockKind::HorizontalRule
+                    || matches!(block.kind, BlockKind::CodeBlock { .. })
+                {
+                    return false;
+                }
+                let seg_start = if b == start.block { start.offset } else { 0 };
+                let seg_end = if b == end.block {
+                    end.offset
+                } else {
+                    block.text.len()
+                };
+                seg_start < seg_end
+            });
+        if !has_eligible_segment {
+            return ApplyLinkOutcome::NotAllowedInContext;
+        }
         let extra = (end.block - start.block + 1).saturating_mul(trimmed.len() + 8);
         let edit = self.begin_checked_edit(extra);
-        let mut any_applied = false;
         self.marked_range = None;
         for (b, block) in self.blocks[start.block..=end.block]
             .iter_mut()
@@ -1134,12 +1154,7 @@ impl SlotDocument {
             };
             if seg_start < seg_end {
                 apply_link_to_block_range(block, seg_start..seg_end, trimmed);
-                any_applied = true;
             }
-        }
-        if !any_applied {
-            self.rollback_edit(edit);
-            return ApplyLinkOutcome::NotAllowedInContext;
         }
         if !self.commit_or_rollback(edit) {
             return ApplyLinkOutcome::LimitExceeded;
@@ -2033,19 +2048,14 @@ impl SlotDocument {
         false
     }
 
-    fn try_autolink_trailing_url(&mut self, block_idx: usize, word_end: usize) -> bool {
-        let edit = self.begin_checked_edit(crate::MAX_URL_BYTES.saturating_add(8));
-        if !self.try_autolink_trailing_url_no_undo(block_idx, word_end) {
-            self.rollback_edit(edit);
-            return false;
-        }
-        self.commit_or_rollback(edit)
-    }
-
-    fn try_autolink_trailing_url_no_undo(&mut self, block_idx: usize, word_end: usize) -> bool {
+    fn find_trailing_autolink_candidate(
+        &self,
+        block_idx: usize,
+        word_end: usize,
+    ) -> Option<(Range<usize>, String)> {
         let text = &self.blocks[block_idx].text;
         if word_end == 0 || word_end > text.len() {
-            return false;
+            return None;
         }
         let prefix = &text[..word_end];
         let word_start = prefix.rfind(char::is_whitespace).map_or(0, |i| {
@@ -2054,7 +2064,7 @@ impl SlotDocument {
         let raw_token = &text[word_start..word_end];
         let trimmed = trim_autolink_trailing_punct(raw_token);
         if trimmed.is_empty() || !is_safe_url(trimmed) {
-            return false;
+            return None;
         }
         let url_end = word_start + trimmed.len();
         // Skip if any span overlapping the URL range carries CODE or an existing link,
@@ -2066,10 +2076,27 @@ impl SlotDocument {
                     && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
             });
         if blocked {
-            return false;
+            return None;
         }
-        let url_owned = trimmed.to_owned();
-        apply_link_to_block_range(&mut self.blocks[block_idx], word_start..url_end, &url_owned);
+        Some((word_start..url_end, trimmed.to_owned()))
+    }
+
+    fn try_autolink_trailing_url(&mut self, block_idx: usize, word_end: usize) -> bool {
+        let Some((range, url_owned)) = self.find_trailing_autolink_candidate(block_idx, word_end)
+        else {
+            return false;
+        };
+        let edit = self.begin_checked_edit(url_owned.len().saturating_add(8));
+        apply_link_to_block_range(&mut self.blocks[block_idx], range, &url_owned);
+        self.commit_or_rollback(edit)
+    }
+
+    fn try_autolink_trailing_url_no_undo(&mut self, block_idx: usize, word_end: usize) -> bool {
+        let Some((range, url_owned)) = self.find_trailing_autolink_candidate(block_idx, word_end)
+        else {
+            return false;
+        };
+        apply_link_to_block_range(&mut self.blocks[block_idx], range, &url_owned);
         true
     }
 
@@ -2144,16 +2171,6 @@ impl SlotDocument {
         }
     }
 
-    fn rollback_edit(&mut self, edit: CheckedEdit) {
-        if let Some(snap) = edit.snapshot {
-            self.restore_undo_entry(snap.entry);
-            self.dirty = snap.prev_dirty;
-            self.marked_range = snap.prev_marked;
-        } else {
-            self.undo_stack.pop();
-        }
-    }
-
     fn commit_or_rollback(&mut self, edit: CheckedEdit) -> bool {
         let Some(snap) = edit.snapshot else {
             return true;
@@ -2177,7 +2194,8 @@ impl SlotDocument {
         for b in &self.blocks {
             total = total.saturating_add(b.text.len().saturating_mul(2));
             for sp in &b.spans {
-                total = total.saturating_add(16 + sp.link.as_ref().map_or(0, String::len));
+                total = total
+                    .saturating_add(24 + sp.link.as_ref().map_or(0, |u| u.len().saturating_mul(2)));
             }
             for r in &b.footnote_refs {
                 total = total.saturating_add(r.id.len() + 4);

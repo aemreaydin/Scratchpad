@@ -1269,3 +1269,38 @@ fn review2_undo_limits_live_triggers_footnotes_and_email_cap() {
         "oversized email autolink must not become a link span"
     );
 }
+
+#[test]
+fn space_keystroke_at_full_undo_stack_does_not_evict_or_shrink() {
+    // 1 edit ("hello") + 255 single-char edits = 256 undo entries (MAX_UNDO_ENTRIES).
+    let mut doc = SlotDocument::new();
+    assert!(doc.insert_text("hello").mutated);
+    for _ in 0..255 {
+        assert!(doc.insert_text("x").mutated);
+    }
+    // Typing Space on a non-URL word triggers try_autolink_trailing_url; it must not push/evict/pop
+    // undo_stack (would shrink from 256 to 255 and drop an older entry).
+    let sp = doc.insert_text(" ");
+    assert!(sp.mutated && !sp.trigger_fired);
+    doc.assert_invariants();
+
+    let mut undos = 0usize;
+    while doc.undo() {
+        undos += 1;
+    }
+    assert_eq!(undos, 256, "expected full 256-entry undo depth after Space");
+    doc.assert_invariants();
+
+    // Real bare URL followed by Space must still autolink and undo cleanly.
+    let mut url_doc = SlotDocument::new();
+    assert!(url_doc.insert_text("https://example.com").mutated);
+    let url_sp = url_doc.insert_text(" ");
+    assert!(url_sp.mutated && url_sp.trigger_fired);
+    assert_eq!(url_doc.blocks()[0].link_at(0), Some("https://example.com"));
+    assert!(url_doc.undo());
+    assert_eq!(url_doc.blocks()[0].link_at(0), None);
+    assert_eq!(url_doc.blocks()[0].text, "https://example.com ");
+    assert!(url_doc.undo());
+    assert_eq!(url_doc.blocks()[0].text, "https://example.com");
+    url_doc.assert_invariants();
+}
