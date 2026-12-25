@@ -48,8 +48,8 @@ impl SlotDocument {
     }
 
     pub fn text_for_global_utf16_range(&self, range: Range<usize>) -> (String, Range<usize>) {
-        let start = self.global_utf16_to_pos(range.start);
-        let end = self.global_utf16_to_pos(range.end);
+        let start = self.clamp_position(self.global_utf16_to_pos(range.start));
+        let end = self.clamp_position(self.global_utf16_to_pos(range.end));
         let (lo, hi) = if start <= end {
             (start, end)
         } else {
@@ -62,8 +62,8 @@ impl SlotDocument {
     pub fn set_selection_from_global_utf16(&mut self, range: Range<usize>, reversed: bool) {
         self.marked_range = None;
         self.preferred_x = None;
-        let start = self.global_utf16_to_pos(range.start);
-        let end = self.global_utf16_to_pos(range.end);
+        let start = self.clamp_position(self.global_utf16_to_pos(range.start));
+        let end = self.clamp_position(self.global_utf16_to_pos(range.end));
         self.selection = if reversed {
             Selection {
                 anchor: end,
@@ -132,7 +132,13 @@ impl SlotDocument {
         self.marked_range = None;
 
         let is_marking = mark_after.is_some();
-        let start_pos = self.selection.ordered().0;
+        let raw_start = self.selection.ordered().0;
+        let start_pos = Position::new(
+            raw_start.block,
+            self.blocks[raw_start.block]
+                .expand_range_for_footnote_refs(raw_start.offset..raw_start.offset)
+                .start,
+        );
         let outcome = if is_marking {
             self.insert_text_internal(new_text, false, true)
         } else {
@@ -154,8 +160,8 @@ impl SlotDocument {
                     let marked_slice = &self.blocks[block_idx].text[start_off..end_off];
                     let s = start_off + utf16_to_utf8(marked_slice, rel_u16.start);
                     let e = start_off + utf16_to_utf8(marked_slice, rel_u16.end);
-                    let s = clamp_to_grapheme_boundary(&self.blocks[block_idx].text, s);
-                    let e = clamp_to_grapheme_boundary(&self.blocks[block_idx].text, e);
+                    let s = self.clamp_position(Position::new(block_idx, s)).offset;
+                    let e = self.clamp_position(Position::new(block_idx, e)).offset;
                     self.selection = Selection {
                         anchor: Position::new(block_idx, s),
                         head: Position::new(block_idx, e),

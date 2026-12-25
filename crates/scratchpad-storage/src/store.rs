@@ -175,7 +175,15 @@ impl DurableDocStore {
         // 4. Determine winning state
         let mut needs_materialize = false;
         let (winning_seq, winning_content) = match (&best_snap, &best_wal, &primary_external) {
-            (Some((s_seq, s_body, is_primary)), Some((w_seq, w_body)), _) => {
+            (Some((s_seq, s_body, is_primary)), Some((w_seq, w_body)), ext_opt) => {
+                if ext_opt.is_some() && fs.exists(&primary_path) {
+                    let quarantine = dir.join(format!(
+                        "{stem}.external.{}.{}.md",
+                        now_unix_ms(),
+                        std::process::id()
+                    ));
+                    let _ = fs.move_replace(&primary_path, &quarantine);
+                }
                 if *w_seq > *s_seq {
                     report.recovered_from_wal = true;
                     needs_materialize = true;
@@ -223,11 +231,18 @@ impl DurableDocStore {
 
         // 5. Quarantine corrupt primary before overwriting (never silently delete)
         if primary_corrupt && fs.exists(&primary_path) {
-            let quarantine = dir.join(format!("{stem}.corrupt.{}.md", now_unix_ms()));
-            let _ = retry_io("quarantine_corrupt", &config, false, || {
+            let quarantine = dir.join(format!(
+                "{stem}.corrupt.{}.{}.md",
+                now_unix_ms(),
+                std::process::id()
+            ));
+            if retry_io("quarantine_corrupt", &config, false, || {
                 fs.move_replace(&primary_path, &quarantine)
-            });
-            report.quarantined_corrupt_files += 1;
+            })
+            .is_ok()
+            {
+                report.quarantined_corrupt_files += 1;
+            }
             needs_materialize = true;
         }
 
@@ -490,6 +505,15 @@ pub(crate) fn ensure_safe_dir_and_lock(
     dir: &Path,
     acquire_lock: bool,
 ) -> StorageResult<Option<Box<dyn LockGuard>>> {
+    if fs.exists(dir)
+        && fs.is_reparse_point(dir).map_err(|e| {
+            StorageError::classify_io("is_reparse_point", e, Some(dir.to_path_buf()))
+        })?
+    {
+        return Err(StorageError::ReparsePointRejected {
+            path: dir.to_path_buf(),
+        });
+    }
     fs.ensure_dir(dir)
         .map_err(|e| StorageError::classify_io("ensure_dir", e, Some(dir.to_path_buf())))?;
     if fs
@@ -533,7 +557,7 @@ pub(crate) fn find_best_backup<T>(
     let mut best: Option<(u64, T)> = None;
     for generation in 1..=BACKUP_GENERATIONS {
         let bak = dir.join(format!("{stem}.md.bak.{generation}"));
-        if !fs.exists(&bak) {
+        if !fs.exists(&bak) || matches!(fs.is_reparse_point(&bak), Ok(true)) {
             continue;
         }
         let read_res = match retry_cfg {

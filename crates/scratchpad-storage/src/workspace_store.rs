@@ -87,10 +87,21 @@ fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
     !is_windows_reserved_device_name(&upper)
 }
 
+const MAX_TABS: usize = 256;
+const MAX_TAB_TITLE_CHARS: usize = 128;
+
 fn normalize_tab_title(title: Option<String>) -> Option<String> {
     title.and_then(|t| {
-        let norm = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!norm.is_empty()).then_some(norm)
+        let filtered: String = t
+            .chars()
+            .filter(|c| !is_disallowed_format_char(*c))
+            .collect();
+        let norm = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.is_empty() {
+            None
+        } else {
+            Some(norm.chars().take(MAX_TAB_TITLE_CHARS).collect())
+        }
     })
 }
 
@@ -434,7 +445,10 @@ impl AppSettings {
     pub fn sanitized(mut self) -> Self {
         self.version = SETTINGS_SCHEMA_VERSION;
         let trimmed = self.font_family.trim();
-        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) || trimmed.len() > 128 {
+        if trimmed.is_empty()
+            || trimmed.chars().any(is_disallowed_format_char)
+            || trimmed.len() > 128
+        {
             self.font_family = DEFAULT_FONT_FAMILY.to_owned();
         } else {
             self.font_family = trimmed.to_owned();
@@ -622,6 +636,9 @@ impl TabManifest {
         let mut clean_tabs = Vec::with_capacity(self.tabs.len());
         let mut max_seq = self.next_tab_seq.saturating_sub(1);
         for mut rec in self.tabs {
+            if clean_tabs.len() >= MAX_TABS {
+                break;
+            }
             if !is_safe_tab_id(&rec.id) || !seen.insert(rec.id.to_ascii_lowercase()) {
                 continue;
             }
@@ -639,7 +656,13 @@ impl TabManifest {
         }
         self.tabs = clean_tabs;
         self.next_tab_seq = max_seq.saturating_add(1).max(1);
-        if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+        if let Some(matched) = self
+            .tabs
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(&self.active_tab_id))
+        {
+            self.active_tab_id = matched.id.clone();
+        } else {
             self.active_tab_id = self.tabs[0].id.clone();
         }
         self

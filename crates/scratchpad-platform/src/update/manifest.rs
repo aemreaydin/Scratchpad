@@ -276,13 +276,21 @@ pub fn is_allowed_update_url(url: &str, allow_insecure_loopback: bool) -> bool {
         return false;
     }
     if host_lc == "github.com" {
-        let path = trimmed
-            .strip_prefix("https://github.com")
-            .unwrap_or("")
-            .split('?')
-            .next()
+        let after_scheme = trimmed
+            .get(8..)
+            .filter(|_| {
+                trimmed
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+            })
             .unwrap_or("");
-        return path.starts_with("/aemreaydin/Scratchpad/releases");
+        let path_start = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let path = after_scheme[path_start..].split('?').next().unwrap_or("");
+        if path.split('/').any(|seg| seg == "..") {
+            return false;
+        }
+        return path == "/aemreaydin/Scratchpad/releases"
+            || path.starts_with("/aemreaydin/Scratchpad/releases/");
     }
     ALLOWED_ASSET_HOSTS
         .iter()

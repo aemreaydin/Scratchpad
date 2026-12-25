@@ -50,7 +50,15 @@ struct Win32WalHandle {
 
 impl WalHandle for Win32WalHandle {
     fn read_all(&mut self) -> io::Result<Vec<u8>> {
-        let len = self.file_len()? as usize;
+        let len_u64 = self.file_len()?;
+        let max_bytes = (crate::format::MAX_DOC_BYTES as u64).saturating_mul(2);
+        if len_u64 > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WAL exceeds bounded read limit",
+            ));
+        }
+        let len = len_u64 as usize;
         let mut new_pos = 0i64;
         unsafe {
             SetFilePointerEx(self.handle.0, 0, Some(&mut new_pos), FILE_BEGIN)

@@ -64,6 +64,9 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run Clippy (driver feature)
+        run: cargo clippy -p scratchpad-app --features driver --all-targets --locked -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
@@ -142,5 +145,17 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Run Clippy (driver feature)
+        run: cargo clippy -p scratchpad-app --features driver --all-targets --locked -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace --locked
+
+      - name: Verify UI token and network isolation guards (when pwsh is installed)
+        run: |
+          if command -v pwsh >/dev/null 2>&1; then
+            pwsh -File ./scripts/release-ops.ps1 -Action ui-guard
+            pwsh -File ./scripts/check-network-isolation.ps1
+          else
+            echo "pwsh not installed; skipping PowerShell guards on macOS runner"
+          fi

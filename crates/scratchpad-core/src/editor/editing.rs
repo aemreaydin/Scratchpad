@@ -196,13 +196,13 @@ impl SlotDocument {
         if left_non_empty && !first_is_para {
             // Keep left prefix in its current block and insert pasted blocks after it.
             let insert_count = parsed.len();
-            for (k, mut blk) in parsed.into_iter().enumerate() {
+            for blk in &mut parsed {
                 blk.normalize_spans();
                 blk.recompute_counts();
                 self.total_words += blk.word_count;
                 self.total_chars += blk.char_count;
-                self.blocks.insert(b + 1 + k, blk);
             }
+            self.blocks.splice((b + 1)..(b + 1), parsed);
             last_idx = b + insert_count;
         } else {
             let mut iter = parsed.into_iter();
@@ -216,13 +216,17 @@ impl SlotDocument {
             self.blocks[b].append_from(&first);
             self.recompute_block_counts(b);
 
-            for (k, mut blk) in iter.enumerate() {
-                blk.normalize_spans();
-                blk.recompute_counts();
-                self.total_words += blk.word_count;
-                self.total_chars += blk.char_count;
-                self.blocks.insert(b + 1 + k, blk);
-                last_idx = b + 1 + k;
+            let mut rest: Vec<Block> = iter.collect();
+            if !rest.is_empty() {
+                let insert_count = rest.len();
+                for blk in &mut rest {
+                    blk.normalize_spans();
+                    blk.recompute_counts();
+                    self.total_words += blk.word_count;
+                    self.total_chars += blk.char_count;
+                }
+                self.blocks.splice((b + 1)..(b + 1), rest);
+                last_idx = b + insert_count;
             }
         }
 

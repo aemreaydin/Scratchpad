@@ -3,8 +3,9 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Styled as _,
-    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, accesskit, div,
+    prelude::FluentBuilder as _, rems,
 };
 use scratchpad_core::{ApplyLinkOutcome, CancelReason, TabId};
 
@@ -102,7 +103,7 @@ impl ScratchpadView {
     pub(super) fn switch_to_tab_by_id(
         &mut self,
         id: &TabId,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(ix) = (0..self.workspace.tab_count()).find(|&i| {
@@ -114,7 +115,20 @@ impl ScratchpadView {
         }
     }
 
-    pub(super) fn switch_to_tab(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) {
+    fn reset_view_for_tab_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_popover = self.popover != PopoverMode::None;
+        self.scroll_y = 0.0;
+        self.last_footnote_origin = None;
+        self.popover = PopoverMode::None;
+        self.find_matches.clear();
+        if had_popover {
+            window.focus(&self.focus_handle, cx);
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub(super) fn switch_to_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.workspace.tab_count() {
             return;
         }
@@ -123,12 +137,9 @@ impl ScratchpadView {
         let old_id = self.workspace.active_tab_id().as_str().to_owned();
         let old_md = self.workspace.active().to_markdown();
         if self.workspace.switch_tab(ix) {
-            self.scroll_y = 0.0;
-            self.last_footnote_origin = None;
-            self.popover = PopoverMode::None;
-            self.find_matches.clear();
             let new_id = self.workspace.active_tab_id().as_str().to_owned();
-            let storage = self.shared.storage.clone();
+            let tab_gen = self.shared.next_tab_save_gen(&old_id);
+            let active_gen = self.shared.next_active_tab_save_gen();
             *self.shared.active_tab_id.lock() = new_id.clone();
             self.metadata = self.shared.snapshot_metadata();
             let meta = self.metadata.clone();
@@ -136,27 +147,30 @@ impl ScratchpadView {
             let shared = self.shared.clone();
             cx.background_executor()
                 .spawn(async move {
+                    let _ = shared.commit_tab_ordered(&old_id, &old_md, tab_gen);
                     {
-                        let mut guard = storage.lock();
-                        let _ = guard.commit_tab(&old_id, &old_md);
-                        let _ = guard.set_active_tab(&new_id);
+                        let mut guard = shared.storage.lock();
+                        if shared.is_latest_active_tab_gen(active_gen) {
+                            let _ = guard.set_active_tab(&new_id);
+                        }
                     }
                     shared.save_metadata_ordered(&meta, save_gen);
                 })
                 .detach();
             self.tab_strip_scroll.scroll_to_item(ix);
             self.set_status(self.workspace.tab_title(ix), cx);
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
+            self.reset_view_for_tab_transition(window, cx);
         }
     }
 
-    pub(super) fn create_new_tab(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn create_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_pointer_gesture(CancelReason::TabChange);
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let old_id = self.workspace.active_tab_id().as_str().to_owned();
         let old_md = self.workspace.active().to_markdown();
         let rec = {
+            let _ = self.shared.next_tab_save_gen(&old_id);
+            let _ = self.shared.next_active_tab_save_gen();
             let mut store = self.shared.storage.lock();
             let _ = store.commit_tab(&old_id, &old_md);
             store.create_tab(None, "", true)
@@ -167,14 +181,9 @@ impl ScratchpadView {
                     self.workspace
                         .create_tab(TabId(new_rec.id), new_rec.title, "", true)
                 {
-                    self.scroll_y = 0.0;
-                    self.last_footnote_origin = None;
-                    self.popover = PopoverMode::None;
-                    self.find_matches.clear();
                     self.persist_metadata_bg(cx);
                     self.tab_strip_scroll.scroll_to_item(new_ix);
-                    window.notify_text_input_changed(&self.focus_handle);
-                    cx.notify();
+                    self.reset_view_for_tab_transition(window, cx);
                 }
             }
             Err(err) => {
@@ -183,7 +192,12 @@ impl ScratchpadView {
         }
     }
 
-    pub(super) fn close_tab_by_id(&mut self, id: &TabId, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tab_by_id(
+        &mut self,
+        id: &TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(ix) = (0..self.workspace.tab_count()).find(|&i| {
             self.workspace
                 .tab(i)
@@ -193,15 +207,28 @@ impl ScratchpadView {
         }
     }
 
-    pub(super) fn close_tab_at(&mut self, ix: usize, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn close_tab_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.workspace.tab(ix) else {
             return;
         };
         let closing_id = entry.id.as_str().to_owned();
+        let active_id = self.workspace.active_tab_id().as_str().to_owned();
+        let closing_active = closing_id == active_id;
+        let active_md = (!closing_active).then(|| self.workspace.active().to_markdown());
         self.cancel_pointer_gesture(CancelReason::TabChange);
-        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        if closing_active {
+            self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+            let _ = self.shared.next_tab_save_gen(&closing_id);
+        } else {
+            let _ = self.shared.next_tab_save_gen(&active_id);
+        }
         let res = {
+            let _ = self.shared.next_active_tab_save_gen();
+            let _ = self.shared.next_reorder_save_gen();
             let mut store = self.shared.storage.lock();
+            if let Some(ref md) = active_md {
+                let _ = store.commit_tab(&active_id, md);
+            }
             store.close_tab(&closing_id, true)
         };
         match res {
@@ -211,15 +238,10 @@ impl ScratchpadView {
                     .map(|r| TabId(r.id.clone()))
                     .unwrap_or_else(|| TabId::from_seq(1));
                 if self.workspace.close_tab(ix, repl_id).is_some() {
-                    self.scroll_y = 0.0;
-                    self.last_footnote_origin = None;
-                    self.popover = PopoverMode::None;
-                    self.find_matches.clear();
                     self.persist_metadata_bg(cx);
                     let active_ix = self.workspace.active_tab_index();
                     self.tab_strip_scroll.scroll_to_item(active_ix);
-                    window.notify_text_input_changed(&self.focus_handle);
-                    cx.notify();
+                    self.reset_view_for_tab_transition(window, cx);
                 }
             }
             Err(err) => {
@@ -244,11 +266,14 @@ impl ScratchpadView {
                 .map(|id| id.0)
                 .collect();
             let active_id = self.workspace.active_tab_id().as_str().to_owned();
-            let storage = self.shared.storage.clone();
+            let reorder_gen = self.shared.next_reorder_save_gen();
+            let shared = self.shared.clone();
             cx.background_executor()
                 .spawn(async move {
-                    let mut guard = storage.lock();
-                    let _ = guard.reorder_tabs(&ordered, &active_id);
+                    let mut guard = shared.storage.lock();
+                    if shared.is_latest_reorder_gen(reorder_gen) {
+                        let _ = guard.reorder_tabs(&ordered, &active_id);
+                    }
                 })
                 .detach();
             self.tab_strip_scroll.scroll_to_item(to);
@@ -262,11 +287,14 @@ impl ScratchpadView {
         self.workspace.rename_tab(ix, title_opt.clone());
         self.tab_manifest_dirty = true;
         let id = self.workspace.active_tab_id().as_str().to_owned();
-        let storage = self.shared.storage.clone();
+        let rename_gen = self.shared.next_rename_save_gen(&id);
+        let shared = self.shared.clone();
         cx.background_executor()
             .spawn(async move {
-                let mut guard = storage.lock();
-                let _ = guard.rename_tab(&id, title_opt);
+                let mut guard = shared.storage.lock();
+                if shared.is_latest_rename_gen(&id, rename_gen) {
+                    let _ = guard.rename_tab(&id, title_opt);
+                }
             })
             .detach();
         self.set_status(self.workspace.tab_title(ix), cx);
@@ -278,7 +306,7 @@ impl ScratchpadView {
         border_width: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let (id, icon, aria_label, suffix_text) = match self.popover {
+        let (id, icon, aria_label, role, suffix_text) = match self.popover {
             PopoverMode::None => return None,
             PopoverMode::Find => {
                 let total = self.find_matches.len();
@@ -291,6 +319,7 @@ impl ScratchpadView {
                     "popover-find",
                     gpui_kit::assets::IconName::Search,
                     "Find in tab",
+                    accesskit::Role::Search,
                     Some(format!("{cur}/{total}")),
                 )
             }
@@ -298,12 +327,14 @@ impl ScratchpadView {
                 "popover-link",
                 gpui_kit::assets::IconName::Link,
                 "Link URL",
+                accesskit::Role::Dialog,
                 None,
             ),
             PopoverMode::RenameTab => (
                 "popover-rename-tab",
                 gpui_kit::assets::IconName::Pencil,
                 "Rename tab",
+                accesskit::Role::Dialog,
                 None,
             ),
         };
@@ -322,6 +353,8 @@ impl ScratchpadView {
             h_flex()
                 .id(id)
                 .test_support()
+                .role(role)
+                .aria_label(aria_label)
                 .key_context("ScratchpadPopover")
                 .on_action(cx.listener(Self::handle_escape))
                 .max_w_full()
@@ -354,6 +387,9 @@ impl ScratchpadView {
                     el.child(
                         div()
                             .id("find-match-count")
+                            .test_support()
+                            .role(accesskit::Role::Status)
+                            .aria_label(format!("Match {count}"))
                             .flex_none()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)

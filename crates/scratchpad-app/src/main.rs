@@ -87,6 +87,14 @@ struct CliOptions {
     quit: bool,
 }
 
+fn is_driver_mode() -> bool {
+    cfg!(all(feature = "driver", debug_assertions))
+        && std::env::var("GPUI_KIT_DRIVER").ok().is_some_and(|v| {
+            let v = v.trim();
+            v == "stdin" || v.starts_with("socket:")
+        })
+}
+
 fn parse_cli() -> CliOptions {
     let mut opts = CliOptions {
         data_dir: None,
@@ -104,11 +112,13 @@ fn parse_cli() -> CliOptions {
             "--post-update" => opts.post_update = true,
             "--version" | "-V" => opts.version = true,
             "--quit" => opts.quit = true,
-            "--data-dir" => {
-                if let Some(p) = args.next() {
-                    opts.data_dir = Some(PathBuf::from(p));
+            "--data-dir" => match args.next() {
+                Some(p) if !p.is_empty() => opts.data_dir = Some(PathBuf::from(p)),
+                _ => {
+                    eprintln!("Error: --data-dir requires a non-empty directory path");
+                    std::process::exit(2);
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -320,7 +330,9 @@ async fn open_popup_window(
     // On macOS, create the window hidden first so `configure_popup_chrome` (which adjusts
     // `styleMask` and hides traffic lights) and `position_popup` run before the window appears,
     // avoiding center-flash and spurious `windowDidResignKey:` auto-hide on initial open.
-    let open_visible = if cfg!(target_os = "macos") {
+    let open_visible = if is_driver_mode() {
+        true
+    } else if cfg!(target_os = "macos") {
         false
     } else {
         show_initially
@@ -384,21 +396,24 @@ async fn open_popup_window(
         let win_in_size_move = Arc::new(AtomicBool::new(false));
         *shared.in_size_move.lock() = win_in_size_move.clone();
         install_popup_resize_hook(hwnd, resize_tx, win_in_size_move);
-        shared.controller.configure_popup_chrome(hwnd, false);
-        let corner = shared.settings.lock().window_corner.normalized();
-        let manual_pos = *shared.manual_window_pos.lock();
-        let live_size = *shared.window_size.lock();
-        position_popup(
-            shared.controller.as_ref(),
-            hwnd,
-            live_size,
-            corner,
-            manual_pos,
-        );
-        shared.controller.set_always_on_top(hwnd, pinned);
-        if show_initially {
-            *shared.suppress_blur_until.lock() = Some(Instant::now() + Duration::from_millis(600));
-            shared.controller.show_and_focus(hwnd);
+        if !is_driver_mode() {
+            shared.controller.configure_popup_chrome(hwnd, false);
+            let corner = shared.settings.lock().window_corner.normalized();
+            let manual_pos = *shared.manual_window_pos.lock();
+            let live_size = *shared.window_size.lock();
+            position_popup(
+                shared.controller.as_ref(),
+                hwnd,
+                live_size,
+                corner,
+                manual_pos,
+            );
+            shared.controller.set_always_on_top(hwnd, pinned);
+            if show_initially {
+                *shared.suppress_blur_until.lock() =
+                    Some(Instant::now() + Duration::from_millis(600));
+                shared.controller.show_and_focus(hwnd);
+            }
         }
     }
 
@@ -408,42 +423,44 @@ async fn open_popup_window(
             if show_initially {
                 window.focus(&view.focus_handle, cx);
             }
-            cx.observe_window_activation(window, move |view, window, cx| {
-                let in_grace = shared_blur
-                    .suppress_blur_until
-                    .lock()
-                    .is_some_and(|until| Instant::now() < until);
-                if !window.is_window_active() {
-                    view.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
-                    cx.notify();
-                }
-                if !window.is_window_active()
-                    && !in_grace
-                    && !view.pinned
-                    && !shared_blur.settings_open.load(Ordering::Acquire)
-                    && !shared_blur.is_dragging.load(Ordering::Acquire)
-                    && !shared_blur.in_size_move.lock().load(Ordering::Acquire)
-                {
-                    let h = shared_blur.raw_hwnd.load(Ordering::Acquire);
-                    if h != 0 {
-                        let tab_id = view.workspace.active_tab_id().as_str().to_owned();
-                        let md = view.workspace.active().to_markdown();
-                        let storage = shared_blur.storage.clone();
-                        cx.background_executor()
-                            .spawn(async move {
-                                let mut g = storage.lock();
-                                let _ = g.commit_tab(&tab_id, &md);
-                            })
-                            .detach();
-                        shared_blur.prev_foreground.store(0, Ordering::Release);
-                        shared_blur.controller.hide_and_restore_focus(h, None);
-                        shared_blur.controller.trim_working_set();
-                        *shared_blur.last_dismiss_instant.lock() = Some(Instant::now());
-                        let _ = shared_blur.idle_wake_tx.try_send(());
+            if !is_driver_mode() {
+                cx.observe_window_activation(window, move |view, window, cx| {
+                    let in_grace = shared_blur
+                        .suppress_blur_until
+                        .lock()
+                        .is_some_and(|until| Instant::now() < until);
+                    if !window.is_window_active() {
+                        view.cancel_pointer_gesture(scratchpad_core::CancelReason::Blur);
+                        cx.notify();
                     }
-                }
-            })
-            .detach();
+                    if !window.is_window_active()
+                        && !in_grace
+                        && !view.pinned
+                        && !shared_blur.settings_open.load(Ordering::Acquire)
+                        && !shared_blur.is_dragging.load(Ordering::Acquire)
+                        && !shared_blur.in_size_move.lock().load(Ordering::Acquire)
+                    {
+                        let h = shared_blur.raw_hwnd.load(Ordering::Acquire);
+                        if h != 0 {
+                            let tab_id = view.workspace.active_tab_id().as_str().to_owned();
+                            let md = view.workspace.active().to_markdown();
+                            let shared_bg = shared_blur.clone();
+                            let tab_gen = shared_blur.next_tab_save_gen(&tab_id);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = shared_bg.commit_tab_ordered(&tab_id, &md, tab_gen);
+                                })
+                                .detach();
+                            shared_blur.prev_foreground.store(0, Ordering::Release);
+                            shared_blur.controller.hide_and_restore_focus(h, None);
+                            shared_blur.controller.trim_working_set();
+                            *shared_blur.last_dismiss_instant.lock() = Some(Instant::now());
+                            let _ = shared_blur.idle_wake_tx.try_send(());
+                        }
+                    }
+                })
+                .detach();
+            }
             cx.notify();
         });
         window.refresh();
@@ -716,9 +733,12 @@ fn main() {
         return;
     }
 
-    // 2. Single-instance lock (skipped in --bench-latency so verification runs alongside any instance).
+    let driver_mode = is_driver_mode();
+    let skip_desktop_integration = cli.bench_latency || driver_mode;
+
+    // 2. Single-instance lock (skipped in --bench-latency / driver mode so tests run alongside any instance).
     // On --post-update relaunch, wait briefly for the exiting previous version to release its mutex.
-    let _single_instance = if cli.bench_latency {
+    let _single_instance = if skip_desktop_integration {
         None
     } else {
         let deadline = cli
@@ -774,7 +794,7 @@ fn main() {
     // On Windows, start the dedicated Win32 hidden host thread early; on macOS, AppKit NSStatusBar
     // and Carbon RegisterEventHotKey initialize on the main thread inside `app.run`.
     #[cfg(not(target_os = "macos"))]
-    if !cli.bench_latency {
+    if !skip_desktop_integration {
         match HotkeyService::start(hotkey_spec) {
             Ok(svc) => {
                 *hotkey_service_slot.lock() = Some(Arc::new(svc));
@@ -836,9 +856,10 @@ fn main() {
     let mut initial_update_state = UpdateState::Idle;
     let mut restore_settings_section: Option<SettingsSection> = None;
     let mut restore_popup_visible = false;
+    let mut restore_handoff = false;
     let mut post_update_balloon: Option<String> = None;
 
-    if !cli.bench_latency {
+    if !skip_desktop_integration {
         let handoff_cmp = consumed_handoff.as_ref().map(|h| PostUpdateHandoff {
             from_version: h.from_version.clone(),
             target_version: h.target_version.clone(),
@@ -882,6 +903,7 @@ fn main() {
                 };
                 post_update_balloon = Some(to_version);
                 if let Some(ref h) = consumed_handoff {
+                    restore_handoff = true;
                     restore_popup_visible = h.popup_visible;
                     if h.settings_open {
                         restore_settings_section = h
@@ -905,6 +927,7 @@ fn main() {
                     fallback_url: DEFAULT_RELEASES_PAGE_URL.to_owned(),
                 };
                 if let Some(ref h) = consumed_handoff {
+                    restore_handoff = true;
                     restore_popup_visible = h.popup_visible;
                     if h.settings_open {
                         restore_settings_section = Some(SettingsSection::Updates);
@@ -971,7 +994,9 @@ fn main() {
         settings: Mutex::new(initial_meta.settings),
         last_run_version: Mutex::new(initial_meta.last_run_version),
         pending_update_notice: Mutex::new(initial_meta.pending_update_notice_version),
+        pending_update_handoff: Mutex::new(None),
         meta_save_gen: AtomicU64::new(0),
+        save_gens: Mutex::new(scratchpad_app::view::SaveGenerations::default()),
         settings_open: AtomicBool::new(false),
         is_dragging: AtomicBool::new(false),
         in_size_move: Mutex::new(Arc::new(AtomicBool::new(false))),
@@ -1002,7 +1027,7 @@ fn main() {
         // On macOS, initialize the NSStatusBar icon & Carbon global hotkey on the main thread
         // now that NSApplication is running.
         #[cfg(target_os = "macos")]
-        if !cli.bench_latency {
+        if !skip_desktop_integration {
             let (svc, err) = HotkeyService::start_with_partial_fallback(hotkey_spec);
             if let Some(e) = err {
                 eprintln!("Global hotkey registration warning: {e}");
@@ -1146,6 +1171,7 @@ fn main() {
             if let Some((_, view)) = quit_window.lock().clone() {
                 view.update(cx, |v, _| v.flush_sync_all());
             } else {
+                let _ = quit_shared.next_meta_save_gen();
                 let meta = quit_shared.snapshot_metadata();
                 let mut store = quit_shared.storage.lock();
                 let _ = store.save_metadata(&meta);
@@ -1172,8 +1198,11 @@ fn main() {
         let win_slot = active_window.clone();
         let settings_slot = settings_window.clone();
         let hk_err_main = hk_err_for_run.clone();
-        let start_hidden =
-            cli.start_hidden || scratchpad_platform::current::launched_as_login_item();
+        let start_hidden = if driver_mode {
+            false
+        } else {
+            cli.start_hidden || scratchpad_platform::current::launched_as_login_item()
+        };
 
         let shared_set = shared.clone();
         let win_set = active_window.clone();
@@ -1232,6 +1261,10 @@ fn main() {
                             }
                             UpdateState::Idle | UpdateState::UpToDate { .. } => {
                                 *upd_offer_rx.lock() = None;
+                                *upd_shared_rx.pending_update_handoff.lock() = None;
+                            }
+                            UpdateState::Error { .. } => {
+                                *upd_shared_rx.pending_update_handoff.lock() = None;
                             }
                             _ => {}
                         }
@@ -1316,7 +1349,7 @@ fn main() {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .map(str::to_owned);
-                        meta.pending_update_handoff = Some(UpdateHandoffReceipt {
+                        let receipt = UpdateHandoffReceipt {
                             from_version: upd_ctrl_rx.current_version().to_owned(),
                             target_version: offer.version.to_string(),
                             staged_filename,
@@ -1327,13 +1360,16 @@ fn main() {
                             cursor_offset: editor_restore.as_ref().map(|r| r.1),
                             selection_anchor: editor_restore.as_ref().map(|r| r.2),
                             scroll_y: editor_restore.as_ref().map(|r| r.3),
-                        });
+                        };
+                        *upd_shared_rx.pending_update_handoff.lock() = Some(receipt.clone());
+                        meta.pending_update_handoff = Some(receipt);
                         let persist_res = {
                             let _ = upd_shared_rx.next_meta_save_gen();
                             let mut store = upd_shared_rx.storage.lock();
                             store.save_metadata(&meta)
                         };
                         if let Err(err) = persist_res {
+                            *upd_shared_rx.pending_update_handoff.lock() = None;
                             push_update_error(
                                 cx,
                                 &upd_state_rx,
@@ -1362,7 +1398,7 @@ fn main() {
         .detach();
 
         // Zero startup/background network traffic unless explicitly opted in.
-        if !cli.bench_latency {
+        if !skip_desktop_integration {
             let auto_armed = LiveUpdateController::should_auto_check(
                 &shared_for_quit.settings.lock(),
                 scratchpad_app::update_service::now_unix_secs(),
@@ -1387,7 +1423,7 @@ fn main() {
             }
         }
 
-        let startup_handoff = consumed_handoff;
+        let startup_handoff = restore_handoff.then_some(consumed_handoff).flatten();
         let startup_settings_sec = restore_settings_section;
         let startup_show_popup = !start_hidden || restore_popup_visible;
         cx.spawn(async move |cx| {
@@ -1435,13 +1471,13 @@ fn main() {
                 });
             }
             let init_hwnd = shared_main.raw_hwnd.load(Ordering::Acquire);
-            if init_hwnd != 0 {
+            if init_hwnd != 0 && !driver_mode {
                 let pinned = *shared_main.pinned.lock();
                 shared_main.controller.set_always_on_top(init_hwnd, pinned);
             }
             *win_slot.lock() = Some(slot);
 
-            if !startup_show_popup {
+            if !driver_mode && !startup_show_popup {
                 let h = shared_main.raw_hwnd.load(Ordering::Acquire);
                 if h != 0 {
                     shared_main.controller.hide_and_restore_focus(h, None);
@@ -1470,6 +1506,9 @@ fn main() {
             }
 
             // Event-driven Tier-2 Deep Idle monitor (0 timer wakeups while visible or headless).
+            if driver_mode {
+                return;
+            }
             let shared_idle = shared_main.clone();
             let win_idle = win_slot.clone();
             let set_idle = settings_slot.clone();
@@ -1611,6 +1650,11 @@ fn main() {
                             }
                             if hwnd != 0 {
                                 shared_main.controller.show_and_focus(hwnd);
+                            }
+                            if let Some((h, view)) = Some(&new_slot) {
+                                let _ = cx.update_window(*h, |_, _, cx| {
+                                    view.update(cx, |v, cx| v.show_pending_update_notice_if_any(cx));
+                                });
                             }
                             *shared_main.last_dismiss_instant.lock() = None;
                             *win_slot.lock() = Some(new_slot);

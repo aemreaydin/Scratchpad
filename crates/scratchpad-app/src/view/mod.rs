@@ -21,6 +21,7 @@ use scratchpad_core::{
 };
 use scratchpad_platform::{LogicalSize, WindowController};
 use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -43,6 +44,14 @@ pub enum PositionCommand {
     ApplyCorner(WindowCorner),
 }
 
+#[derive(Default)]
+pub struct SaveGenerations {
+    tabs: HashMap<String, u64>,
+    renames: HashMap<String, u64>,
+    active_tab: u64,
+    reorder: u64,
+}
+
 pub struct SharedAppState {
     pub storage: Arc<Mutex<Box<dyn StorageBackend>>>,
     pub controller: Arc<dyn WindowController>,
@@ -55,7 +64,9 @@ pub struct SharedAppState {
     pub settings: Mutex<AppSettings>,
     pub last_run_version: Mutex<Option<String>>,
     pub pending_update_notice: Mutex<Option<String>>,
+    pub pending_update_handoff: Mutex<Option<scratchpad_storage::UpdateHandoffReceipt>>,
     pub meta_save_gen: AtomicU64,
+    pub save_gens: Mutex<SaveGenerations>,
     pub settings_open: AtomicBool,
     pub is_dragging: AtomicBool,
     pub in_size_move: Mutex<Arc<AtomicBool>>,
@@ -80,7 +91,7 @@ impl SharedAppState {
             window_height: size.height,
             manual_window_pos: *self.manual_window_pos.lock(),
             last_run_version: self.last_run_version.lock().clone(),
-            pending_update_handoff: None,
+            pending_update_handoff: self.pending_update_handoff.lock().clone(),
             pending_update_notice_version: self.pending_update_notice.lock().clone(),
             settings: self.settings.lock().clone().sanitized(),
         }
@@ -96,6 +107,73 @@ impl SharedAppState {
 
     pub fn next_meta_save_gen(&self) -> u64 {
         self.meta_save_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn next_tab_save_gen(&self, tab_id: &str) -> u64 {
+        let mut gens = self.save_gens.lock();
+        let entry = gens.tabs.entry(tab_id.to_owned()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn next_rename_save_gen(&self, tab_id: &str) -> u64 {
+        let mut gens = self.save_gens.lock();
+        let entry = gens.renames.entry(tab_id.to_owned()).or_insert(0);
+        *entry += 1;
+        *entry
+    }
+
+    pub fn next_active_tab_save_gen(&self) -> u64 {
+        let mut gens = self.save_gens.lock();
+        gens.active_tab += 1;
+        gens.active_tab
+    }
+
+    pub fn next_reorder_save_gen(&self) -> u64 {
+        let mut gens = self.save_gens.lock();
+        gens.reorder += 1;
+        gens.reorder
+    }
+
+    pub fn bump_all_save_gens(&self) {
+        let mut gens = self.save_gens.lock();
+        for v in gens.tabs.values_mut() {
+            *v += 1;
+        }
+        for v in gens.renames.values_mut() {
+            *v += 1;
+        }
+        gens.active_tab += 1;
+        gens.reorder += 1;
+    }
+
+    pub fn commit_tab_ordered(&self, tab_id: &str, md: &str, save_gen: u64) -> Result<(), String> {
+        let mut guard = self.storage.lock();
+        if self.save_gens.lock().tabs.get(tab_id).copied().unwrap_or(0) != save_gen {
+            return Ok(());
+        }
+        guard
+            .commit_tab(tab_id, md)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn is_latest_rename_gen(&self, tab_id: &str, save_gen: u64) -> bool {
+        self.save_gens
+            .lock()
+            .renames
+            .get(tab_id)
+            .copied()
+            .unwrap_or(0)
+            == save_gen
+    }
+
+    pub fn is_latest_active_tab_gen(&self, save_gen: u64) -> bool {
+        self.save_gens.lock().active_tab == save_gen
+    }
+
+    pub fn is_latest_reorder_gen(&self, save_gen: u64) -> bool {
+        self.save_gens.lock().reorder == save_gen
     }
 }
 
@@ -124,6 +202,7 @@ pub struct ScratchpadView {
     pub find_matches: Vec<MatchSpan>,
     pub active_find_index: usize,
     pub status_pill: Option<(String, Instant)>,
+    status_gen: u64,
     pub hotkey_error: Option<String>,
     pub setup_banner_dismissed: bool,
     pub pinned: bool,
@@ -212,6 +291,7 @@ impl ScratchpadView {
             find_matches: Vec::new(),
             active_find_index: 0,
             status_pill: initial_status,
+            status_gen: 0,
             hotkey_error,
             setup_banner_dismissed: false,
             pending_save_generation: 0,
@@ -300,15 +380,14 @@ impl ScratchpadView {
         duration: Duration,
         cx: &mut Context<Self>,
     ) {
+        self.status_gen = self.status_gen.wrapping_add(1);
+        let status_gen = self.status_gen;
         self.status_pill = Some((msg.into(), Instant::now()));
         cx.notify();
-        let clear_after = duration.saturating_sub(Duration::from_millis(100));
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |view, cx| {
-                if let Some((_, ts)) = view.status_pill
-                    && ts.elapsed() >= clear_after
-                {
+                if view.status_gen == status_gen && view.status_pill.is_some() {
                     view.status_pill = None;
                     cx.notify();
                 }
@@ -339,6 +418,7 @@ impl ScratchpadView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let mut tab_matched = tab_id.is_none();
         if let Some(target_id) = tab_id
             && let Some(ix) = (0..self.workspace.tab_count()).find(|&i| {
                 self.workspace
@@ -347,8 +427,10 @@ impl ScratchpadView {
             })
         {
             self.workspace.switch_tab(ix);
+            *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
+            tab_matched = true;
         }
-        if let (Some(cursor), Some(anchor)) = (cursor_utf16, anchor_utf16) {
+        if tab_matched && let (Some(cursor), Some(anchor)) = (cursor_utf16, anchor_utf16) {
             let (start, end, reversed) = if cursor < anchor {
                 (cursor, anchor, true)
             } else {
@@ -394,6 +476,8 @@ impl ScratchpadView {
 
     pub fn flush_sync_all_checked(&mut self) -> Result<(), String> {
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        self.shared.bump_all_save_gens();
+        let _ = self.shared.next_meta_save_gen();
         let exported: Vec<(String, String)> = self
             .workspace
             .export_all_tabs()
@@ -459,8 +543,9 @@ impl ScratchpadView {
         self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let save_gen = self.pending_save_generation;
         let tab_id = self.workspace.active_tab_id().as_str().to_owned();
+        let tab_gen = self.shared.next_tab_save_gen(&tab_id);
         let snapshot = self.workspace.active().to_markdown();
-        let storage = self.shared.storage.clone();
+        let shared = self.shared.clone();
 
         cx.spawn(async move |this, cx| {
             // Short 180 ms debounce keeps typing at 0 ms disk latency on the UI thread.
@@ -473,13 +558,9 @@ impl ScratchpadView {
             if !still_latest {
                 return;
             }
-            let storage_bg = storage.clone();
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let mut guard = storage_bg.lock();
-                    guard.commit_tab(&tab_id, &snapshot)
-                })
+                .spawn(async move { shared.commit_tab_ordered(&tab_id, &snapshot, tab_gen) })
                 .await;
             if let Err(err) = res {
                 let _ = this.update(cx, |view, cx| {
@@ -527,14 +608,15 @@ impl ScratchpadView {
     }
 
     fn dismiss_self(&mut self, cx: &mut Context<Self>) {
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
         let tab_id = self.workspace.active_tab_id().as_str().to_owned();
+        let tab_gen = self.shared.next_tab_save_gen(&tab_id);
         let md = self.workspace.active().to_markdown();
-        let storage = self.shared.storage.clone();
         let shared = self.shared.clone();
+        let shared_bg = shared.clone();
         cx.background_executor()
             .spawn(async move {
-                let mut guard = storage.lock();
-                let _ = guard.commit_tab(&tab_id, &md);
+                let _ = shared_bg.commit_tab_ordered(&tab_id, &md, tab_gen);
             })
             .detach();
 

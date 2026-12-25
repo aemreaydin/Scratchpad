@@ -14,8 +14,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HOTKEY_ALREADY_REGISTERED,
-    FILETIME, GetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0,
-    WPARAM,
+    FILETIME, GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DWM_CLOAKED_SHELL, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
@@ -45,8 +45,8 @@ use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetProcessTimes, OpenMutexW, OpenProcess, PROCESS_SYNCHRONIZE,
@@ -1540,6 +1540,7 @@ pub fn write_clipboard_text(
                 })?;
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
                 return Err(PlatformError::Os {
                     op: "GlobalLock",
                     detail: "null pointer".to_owned(),
@@ -1551,7 +1552,9 @@ pub fn write_clipboard_text(
             for unit in &mut utf16 {
                 std::ptr::write_volatile(unit, 0);
             }
-            let _ = SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0)));
+            if SetClipboardData(CF_UNICODETEXT_FMT, Some(HANDLE(hmem.0))).is_err() {
+                let _ = GlobalFree(Some(hmem));
+            }
 
             if exclude_from_history {
                 for fmt_name in [
@@ -1693,7 +1696,7 @@ impl WindowsStartupRegistrar {
                     detail: format!("win32 error {}", q2.0),
                 });
             }
-            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            if val_type != REG_SZ {
                 return Ok(None);
             }
             let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());

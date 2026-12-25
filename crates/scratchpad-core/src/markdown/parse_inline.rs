@@ -433,7 +433,7 @@ fn find_unescaped(s: &str, needle: &str) -> Option<usize> {
 fn find_unescaped_pair_close(s: &str, ch: u8) -> Option<usize> {
     let bytes = s.as_bytes();
     if bytes.len() >= 2 && bytes[0] == ch && bytes[1] == ch {
-        return None;
+        return Some(0);
     }
     let mut i = 0;
     let mut in_single = false;

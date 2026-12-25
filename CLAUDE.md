@@ -11,6 +11,7 @@ cargo test --workspace --locked
 ```
 
 - **Live GUI/font/latency harness:** `cargo run --release --bin scratchpad -- --bench-latency` (not run by `cargo test`; verifies `font_count > 0` and latency/memory/idle budgets).
+- **E2E verification:** `.\scripts\run-e2e.ps1 -Live` (Windows) or `./scripts/run-e2e.sh --live` (macOS/Linux) runs static guards, Clippy (default + `--features driver`), Tier 1 headless E2E (`crates/scratchpad-app/tests/e2e/`), and Tier 2 live driver E2E (`crates/scratchpad-app/tests/e2e_driver.rs`).
 - **Cross-OS blind spot:** `#[cfg(windows)]` and `#[cfg(target_os = "macos")]` branches (plus `win32_platform`, `crash_harness`, and `macos_platform` tests) only compile on their host OS, while CI enforces `-D warnings` on both. Audit platform-gated blocks manually before pushing.
 
 ## Crate Boundaries

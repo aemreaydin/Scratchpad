@@ -39,9 +39,10 @@ impl Render for ScratchpadView {
             cx.theme().border
         };
         let border_width = if is_hc { px(2.0) } else { px(1.0) };
-        let corner_radius = scratchpad_platform::current::window_corner_radius(
-            self.shared.raw_hwnd.load(Ordering::Acquire),
-        );
+        let corner_radius = self
+            .shared
+            .controller
+            .window_corner_radius(self.shared.raw_hwnd.load(Ordering::Acquire));
         let typography = EditorTypography::from(&self.metadata.settings);
         let spacing = self.spacing;
         let mod_label = primary_mod_label();
@@ -158,6 +159,7 @@ impl Render for ScratchpadView {
         };
         let drag_handle = div()
             .id("window-drag-handle")
+            .test_support()
             .aria_label("Move window")
             .flex_none()
             .w(px(DRAG_GRIP_WIDTH_LOGICAL))
@@ -226,22 +228,34 @@ impl Render for ScratchpadView {
             }))
             .on_action(cx.listener(Self::handle_backspace))
             .on_action(cx.listener(|v, _: &Delete, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().delete().mutated {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &BackspaceWord, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().backspace_word().mutated {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &DeleteWord, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().delete_word().mutated {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(Self::handle_enter))
             .on_action(cx.listener(|v, _: &SoftBreak, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v.workspace.active_mut().insert_soft_break();
                 v.handle_edit_outcome(outcome, w, cx);
             }))
@@ -348,6 +362,9 @@ impl Render for ScratchpadView {
                 v.on_selection_changed(w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleBold, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -355,6 +372,9 @@ impl Render for ScratchpadView {
                 v.handle_mark_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleItalic, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -362,6 +382,9 @@ impl Render for ScratchpadView {
                 v.handle_mark_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleStrike, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -369,6 +392,9 @@ impl Render for ScratchpadView {
                 v.handle_mark_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleCode, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -376,11 +402,17 @@ impl Render for ScratchpadView {
                 v.handle_mark_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ClearFormatting, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().clear_inline_formatting() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &Heading1, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -388,6 +420,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading2, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -395,6 +430,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Heading3, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -402,6 +440,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Paragraph, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -409,6 +450,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &BulletList, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -416,6 +460,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &NumberedList, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -423,6 +470,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Checklist, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome =
                     v.workspace
                         .active_mut()
@@ -441,7 +491,7 @@ impl Render for ScratchpadView {
                 }
                 if let Some(url) = v.workspace.active().link_at_caret() {
                     let url = url.to_owned();
-                    scratchpad_platform::current::open_url_safe(&url);
+                    v.shared.controller.open_external_url(&url);
                     return;
                 }
                 if v.workspace.active_mut().toggle_checklist_checked() {
@@ -456,6 +506,9 @@ impl Render for ScratchpadView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Blockquote, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -463,6 +516,9 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleCodeBlock, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v
                     .workspace
                     .active_mut()
@@ -470,36 +526,57 @@ impl Render for ScratchpadView {
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Indent, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 let outcome = v.workspace.active_mut().indent_checked();
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &Outdent, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().outdent() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &MoveLineUp, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().move_line_up() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &MoveLineDown, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().move_line_down() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &DeleteLine, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().delete_current_line() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &Undo, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 v.cancel_pointer_gesture(CancelReason::DocMutated);
                 if v.workspace.active_mut().undo() {
                     v.on_mutated(w, cx);
                 }
             }))
             .on_action(cx.listener(|v, _: &Redo, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 v.cancel_pointer_gesture(CancelReason::DocMutated);
                 if v.workspace.active_mut().redo() {
                     v.on_mutated(w, cx);
@@ -520,6 +597,9 @@ impl Render for ScratchpadView {
                 v.set_status("Copied plain text", cx);
             }))
             .on_action(cx.listener(move |v, _: &ClearTab, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
                 if v.workspace.active_mut().clear_slot() {
                     v.last_footnote_origin = None;
                     v.on_mutated(w, cx);
@@ -530,12 +610,15 @@ impl Render for ScratchpadView {
                 v.open_popover(PopoverMode::Find, String::new(), "Find in tab…", w, cx);
             }))
             .on_action(cx.listener(|v, _: &OpenLinkPill, w, cx| {
-                let initial = v
-                    .workspace
-                    .active()
-                    .link_at_caret()
-                    .unwrap_or("")
-                    .to_owned();
+                let doc = v.workspace.active();
+                let initial = if doc.selection().is_collapsed()
+                    && doc.active_marks().contains(InlineMarks::CODE)
+                {
+                    ""
+                } else {
+                    doc.link_at_caret().unwrap_or("")
+                }
+                .to_owned();
                 v.open_popover(PopoverMode::Link, initial, "https://…", w, cx);
             }))
             .on_action(cx.listener(|v, _: &OpenSettings, _, _cx| {
@@ -595,6 +678,7 @@ impl Render for ScratchpadView {
             .child(
                 h_flex()
                     .id("scratchpad-app-bar")
+                    .test_support()
                     .h(px(DRAG_BAR_HEIGHT_LOGICAL))
                     .w_full()
                     .items_center()
@@ -605,7 +689,7 @@ impl Render for ScratchpadView {
                             .flex_none()
                             .w(px(spacing.app_bar_pad_x))
                             .h_full()
-                            .border_b_1()
+                            .border_b(border_width)
                             .border_color(cx.theme().border),
                     )
                     .child(tab_bar)
@@ -619,7 +703,7 @@ impl Render for ScratchpadView {
                             .pl(px(APP_BAR_GAP_LOGICAL))
                             .pr(px(spacing.app_bar_pad_x))
                             .gap(px(APP_BAR_GROUP_GAP_LOGICAL))
-                            .border_b_1()
+                            .border_b(border_width)
                             .border_color(cx.theme().border)
                             .child(new_tab_btn)
                             .child(
@@ -644,12 +728,13 @@ impl Render for ScratchpadView {
                     this.child(
                         h_flex()
                             .id("setup-attention-banner")
+                            .test_support()
                             .role(accesskit::Role::Alert)
                             .w_full()
                             .px_3()
                             .py(px(6.0))
                             .bg(cx.theme().popover)
-                            .border_b_1()
+                            .border_b(border_width)
                             .border_color(cx.theme().danger)
                             .items_center()
                             .justify_between()
@@ -694,6 +779,12 @@ impl Render for ScratchpadView {
                                             .on_click(move |_, _, cx| {
                                                 ent_dismiss.update(cx, |v, cx| {
                                                     v.setup_banner_dismissed = true;
+                                                    if let Some((ref msg, _)) = v.status_pill
+                                                        && v.hotkey_error.as_deref()
+                                                            == Some(msg.as_str())
+                                                    {
+                                                        v.status_pill = None;
+                                                    }
                                                     cx.notify();
                                                 });
                                             }),
@@ -706,6 +797,7 @@ impl Render for ScratchpadView {
             .child(
                 div()
                     .id("scratchpad-editor-canvas")
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .relative()
@@ -743,7 +835,7 @@ impl Render for ScratchpadView {
             .child(
                 h_flex()
                     .id("scratchpad-footer")
-                    .role(accesskit::Role::Status)
+                    .test_support()
                     .h(px(MICRO_FOOTER_HEIGHT_LOGICAL))
                     .w_full()
                     .min_w_0()
@@ -769,6 +861,8 @@ impl Render for ScratchpadView {
                         div()
                             .id("scratchpad-status-text")
                             .test_support()
+                            .role(accesskit::Role::Status)
+                            .aria_label(status_text.clone())
                             .min_w_0()
                             .truncate()
                             .text_xs()

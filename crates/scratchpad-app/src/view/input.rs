@@ -160,7 +160,7 @@ impl ScratchpadView {
                     .and_then(|b| b.link_at(target.pos.offset).map(str::to_owned))
             };
             if let Some(url) = url_opt {
-                scratchpad_platform::current::open_url_safe(&url);
+                self.shared.controller.open_external_url(&url);
             }
             return;
         }
@@ -308,6 +308,9 @@ impl ScratchpadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.has_open_popover() {
+            self.close_popover(window, cx);
+        }
         window.focus(&self.focus_handle, cx);
         self.sync_double_click_params(window);
         let link_mod = link_modifier_held(&event.modifiers);
@@ -373,6 +376,20 @@ impl ScratchpadView {
         }
     }
 
+    fn handle_ime_outcome(
+        &mut self,
+        had_marked: bool,
+        outcome: scratchpad_core::EditOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if had_marked && !outcome.mutated {
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        }
+        self.handle_edit_outcome(outcome, window, cx);
+    }
+
     pub(super) fn handle_mark_outcome(
         &mut self,
         outcome: scratchpad_core::EditOutcome,
@@ -432,6 +449,9 @@ impl ScratchpadView {
     }
 
     pub(super) fn handle_cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_open_popover() {
+            return;
+        }
         if let Some(md) = self.workspace.active().selected_markdown() {
             self.write_clipboard(&md, cx);
             if self.workspace.active_mut().backspace().mutated {
@@ -469,12 +489,11 @@ impl ScratchpadView {
 
     pub(super) fn write_clipboard(&self, text: &str, cx: &mut Context<Self>) {
         let hwnd = self.shared.raw_hwnd.load(Ordering::Acquire);
-        if scratchpad_platform::current::write_clipboard_text(
-            (hwnd != 0).then_some(hwnd),
-            text,
-            false,
-        )
-        .is_ok()
+        if self
+            .shared
+            .controller
+            .write_clipboard_text(hwnd, text, false)
+            .is_ok()
         {
             return;
         }
@@ -555,11 +574,12 @@ impl EntityInputHandler for ScratchpadView {
         if self.has_open_popover() {
             return;
         }
+        let had_marked = self.workspace.active().marked_range().is_some();
         let outcome = self
             .workspace
             .active_mut()
             .replace_global_utf16_range(range_utf16, new_text);
-        self.handle_edit_outcome(outcome, window, cx);
+        self.handle_ime_outcome(had_marked, outcome, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -573,11 +593,12 @@ impl EntityInputHandler for ScratchpadView {
         if self.has_open_popover() {
             return;
         }
+        let had_marked = self.workspace.active().marked_range().is_some();
         let outcome = self
             .workspace
             .active_mut()
             .replace_and_mark_global_utf16_range(range_utf16, new_text, new_selected_range_utf16);
-        self.handle_edit_outcome(outcome, window, cx);
+        self.handle_ime_outcome(had_marked, outcome, window, cx);
     }
 
     fn bounds_for_range(

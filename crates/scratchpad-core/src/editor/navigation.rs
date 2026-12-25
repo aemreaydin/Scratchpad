@@ -305,8 +305,8 @@ impl SlotDocument {
                 continue;
             }
             let lower = block.text.to_lowercase();
-            // Only map byte ranges directly when ASCII/length-preserving; fallback char-by-char otherwise.
-            if lower.len() == block.text.len() {
+            // Byte-offset fast path is only sound when both strings are pure ASCII.
+            if block.text.is_ascii() && q_lower.is_ascii() {
                 let mut from = 0;
                 while let Some(rel) = lower[from..].find(&q_lower) {
                     let s = from + rel;
@@ -361,6 +361,12 @@ impl SlotDocument {
                 }
             }
         }
+        matches.retain(|m| {
+            let text = &self.blocks[m.block].text;
+            clamp_to_grapheme_boundary(text, m.range.start) == m.range.start
+                && clamp_to_grapheme_boundary(text, m.range.end) == m.range.end
+                && m.range.start < m.range.end
+        });
         matches
     }
 

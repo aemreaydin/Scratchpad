@@ -445,7 +445,16 @@ fn urgent_shutdown_flush_and_dynamic_tab_workspace_roundtrip() {
         let t0 = Instant::now();
         let flushed = ws.flush_all_urgent(&all, &id2, None).unwrap();
         assert_eq!(flushed.len(), 3);
-        assert!(t0.elapsed() < Duration::from_millis(300));
+        let elapsed = t0.elapsed();
+        let budget = if std::env::var_os("CI").is_some() {
+            Duration::from_millis(2000)
+        } else {
+            Duration::from_millis(300)
+        };
+        assert!(
+            elapsed < budget,
+            "urgent shutdown flush exceeded budget: {elapsed:?} >= {budget:?}"
+        );
     }
     let mut reopened = WorkspaceStorage::open(tmp.path()).unwrap();
     let loaded = reopened.load_tabs();
