@@ -39,9 +39,10 @@ impl Render for ScratchpadView {
             cx.theme().border
         };
         let border_width = if is_hc { px(2.0) } else { px(1.0) };
-        let corner_radius = scratchpad_platform::current::window_corner_radius(
-            self.shared.raw_hwnd.load(Ordering::Acquire),
-        );
+        let corner_radius = self
+            .shared
+            .controller
+            .window_corner_radius(self.shared.raw_hwnd.load(Ordering::Acquire));
         let typography = EditorTypography::from(&self.metadata.settings);
         let spacing = self.spacing;
         let mod_label = primary_mod_label();

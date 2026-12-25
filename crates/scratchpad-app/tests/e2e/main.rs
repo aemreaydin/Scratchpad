@@ -114,6 +114,9 @@ impl WindowController for HermeticWindowController {
             .push((text.to_owned(), exclude_from_history));
         Ok(())
     }
+    fn window_corner_radius(&self, _raw_handle: isize) -> f32 {
+        if cfg!(target_os = "macos") { 16.0 } else { 8.0 }
+    }
 }
 
 pub struct MockStartupRegistrar {

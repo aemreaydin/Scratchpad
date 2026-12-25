@@ -946,6 +946,33 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
         });
         window.render_frame(cx);
 
+        let (
+            word_right,
+            word_left,
+            select_word_right,
+            select_word_left,
+            backspace_word,
+            delete_word,
+        ) = if cfg!(target_os = "macos") {
+            (
+                "alt-right",
+                "alt-left",
+                "alt-shift-right",
+                "alt-shift-left",
+                "alt-backspace",
+                "alt-delete",
+            )
+        } else {
+            (
+                "secondary-right",
+                "secondary-left",
+                "secondary-shift-right",
+                "secondary-shift-left",
+                "secondary-backspace",
+                "secondary-delete",
+            )
+        };
+
         // DocStart/DocEnd, Move*/Select*, LineEnd/SelectLineStart
         window.press("secondary-home", cx);
         assert_eq!(
@@ -962,9 +989,9 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
             view.read(cx).workspace.active().selection().head,
             Position::new(0, 0)
         );
-        window.press("secondary-right", cx);
+        window.press(word_right, cx);
         assert_eq!(view.read(cx).workspace.active().selection().head.offset, 5);
-        window.press("secondary-left", cx);
+        window.press(word_left, cx);
         assert_eq!(view.read(cx).workspace.active().selection().head.offset, 0);
         window.press("down", cx);
         assert_eq!(view.read(cx).workspace.active().selection().head.block, 1);
@@ -975,7 +1002,7 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
         assert!(!view.read(cx).workspace.active().selection().is_collapsed());
         window.press("shift-left", cx);
         assert!(view.read(cx).workspace.active().selection().is_collapsed());
-        window.press("secondary-shift-right", cx);
+        window.press(select_word_right, cx);
         assert_eq!(
             view.read(cx)
                 .workspace
@@ -984,7 +1011,7 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
                 .as_deref(),
             Some("alpha")
         );
-        window.press("secondary-shift-left", cx);
+        window.press(select_word_left, cx);
         assert!(view.read(cx).workspace.active().selection().is_collapsed());
         window.press("shift-down", cx);
         assert_eq!(view.read(cx).workspace.active().selection().head.block, 1);
@@ -1012,7 +1039,7 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
             view.read(cx).workspace.active().selection().head,
             Position::new(1, 11)
         );
-        window.press("secondary-backspace", cx);
+        window.press(backspace_word, cx);
         assert_eq!(view.read(cx).workspace.active().blocks()[1].text, "gamma ");
         window.press("secondary-home", cx);
         window.press("delete", cx);
@@ -1020,7 +1047,7 @@ async fn remaining_navigation_delete_and_escape_actions(cx: &mut TestAppContext)
             view.read(cx).workspace.active().blocks()[0].text,
             "lpha beta"
         );
-        window.press("secondary-delete", cx);
+        window.press(delete_word, cx);
         assert_eq!(view.read(cx).workspace.active().blocks()[0].text, " beta");
 
         // Open popover must block destructive editor actions.

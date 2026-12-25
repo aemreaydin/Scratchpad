@@ -589,6 +589,9 @@ pub trait WindowController: Send + Sync {
             exclude_from_history,
         )
     }
+    fn window_corner_radius(&self, raw_handle: isize) -> f32 {
+        crate::current::window_corner_radius(raw_handle)
+    }
 }
 
 /// Pure anchor-aware positioning calculation inside `rcWork` with DPI-scaled margin.
