@@ -166,7 +166,11 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 let ckind = *kind;
                 let start = idx;
                 while idx < blocks.len()
-                    && matches!(blocks[idx].kind, BlockKind::Callout { kind: k } if k == ckind)
+                    && match blocks[idx].kind {
+                        BlockKind::Callout { kind: k } => k == ckind,
+                        BlockKind::Blockquote { depth } => depth <= 1,
+                        _ => false,
+                    }
                 {
                     idx += 1;
                 }

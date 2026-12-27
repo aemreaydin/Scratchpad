@@ -1357,4 +1357,18 @@ fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
     let fmd1 = fence.to_markdown();
     let fmd2 = to_markdown(&from_markdown(&fmd1));
     assert_eq!(fmd1, fmd2);
+
+    // Depth-1 blockquote between same-kind callouts must round-trip without a duplicate header.
+    let mut callout = SlotDocument::new();
+    callout.paste_plain_text("> ");
+    callout.insert_text("a");
+    callout.replace_and_mark_global_utf16_range(None, "にほんご", None);
+    callout.insert_text("a");
+    callout.paste_plain_text("> [!NOTE] ");
+    callout.insert_soft_break();
+    callout.move_word_left(false);
+    callout.move_line_up();
+    let cmd1 = callout.to_markdown();
+    let cmd2 = to_markdown(&from_markdown(&cmd1));
+    assert_eq!(cmd1, cmd2);
 }
