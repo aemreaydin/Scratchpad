@@ -824,18 +824,17 @@ fn is_reparse_or_symlink(path: &std::path::Path) -> Result<bool, PlatformError> 
         op: "validate_safe_local_image_path",
         detail: e.to_string(),
     })?;
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Ok(true);
-        }
+        Ok(meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
 }
 
 /// Validates a relative local image path against `base_dir`, enforcing lexical safety,
