@@ -50,18 +50,34 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         Just("hello ".to_owned()),
         Just("# ".to_owned()),
         Just("## ".to_owned()),
+        Just("#### ".to_owned()),
+        Just("###### ".to_owned()),
         Just("- ".to_owned()),
         Just("- [ ] ".to_owned()),
         Just("1. ".to_owned()),
         Just("> ".to_owned()),
+        Just(">> ".to_owned()),
+        Just("> [!NOTE] ".to_owned()),
         Just("---".to_owned()),
+        Just("***".to_owned()),
         Just("**bold**".to_owned()),
+        Just("__dunder__".to_owned()),
         Just("*ital*".to_owned()),
+        Just("_under_".to_owned()),
+        Just("foo_bar_baz".to_owned()),
         Just("~~cut~~".to_owned()),
         Just("`code`".to_owned()),
         Just("==hi==".to_owned()),
         Just("~2~".to_owned()),
         Just("^2^".to_owned()),
+        Just("$x^2$".to_owned()),
+        Just("$$".to_owned()),
+        Just(":smile:".to_owned()),
+        Just("![pic](https://example.com/a.png)".to_owned()),
+        Just("<span>hi</span>".to_owned()),
+        Just("| a | b |\n| --- | --- |\n| 1 | 2 |".to_owned()),
+        Just("[r]: https://example.com\n[go][r]".to_owned()),
+        Just("    indented".to_owned()),
         Just("[^1]".to_owned()),
         Just("[^1]: ".to_owned()),
         Just(": ".to_owned()),
@@ -70,7 +86,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         Just("[docs](https://example.com)".to_owned()),
         Just("https://rust-lang.org ".to_owned()),
         Just("café 👨‍👩‍👧‍👦 日本語 👍🏽".to_owned()),
-        Just("line1\r\nline2\nline3".to_owned()),
+        Just("line1  \nline2\r\nline3".to_owned()),
         Just("\\*escaped\\*".to_owned()),
     ];
 
@@ -94,10 +110,10 @@ fn op_strategy() -> impl Strategy<Value = Op> {
         1 => any::<bool>().prop_map(Op::DocStart),
         1 => any::<bool>().prop_map(Op::DocEnd),
         1 => Just(Op::SelectAll),
-        3 => (0u8..7).prop_map(Op::ToggleMark),
+        3 => (0u8..9).prop_map(Op::ToggleMark),
         1 => Just(Op::ClearFormatting),
         1 => Just(Op::ApplyLink("https://example.org/a(b)".to_owned())),
-        2 => (0u8..7).prop_map(Op::ToggleBlock),
+        2 => (0u8..12).prop_map(Op::ToggleBlock),
         2 => Just(Op::ToggleChecklist),
         1 => Just(Op::Indent),
         1 => Just(Op::Outdent),
@@ -157,7 +173,9 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                 3 => InlineMarks::CODE,
                 4 => InlineMarks::HIGHLIGHT,
                 5 => InlineMarks::SUBSCRIPT,
-                _ => InlineMarks::SUPERSCRIPT,
+                6 => InlineMarks::SUPERSCRIPT,
+                7 => InlineMarks::MATH,
+                _ => InlineMarks::RAW_HTML,
             };
             doc.toggle_mark(m);
         }
@@ -178,6 +196,13 @@ fn apply_op(doc: &mut SlotDocument, op: &Op) {
                     indent: 0,
                     checked: false,
                 },
+                6 => BlockKind::Heading(4),
+                7 => BlockKind::Heading(6),
+                8 => BlockKind::Blockquote { depth: 2 },
+                9 => BlockKind::Callout {
+                    kind: scratchpad_core::CalloutKind::Note,
+                },
+                10 => BlockKind::MathBlock,
                 _ => BlockKind::DefinitionDesc,
             };
             doc.toggle_block_kind(kind);
@@ -804,18 +829,13 @@ fn paragraph_code_fence_prefix_round_trips_and_reopens_cleanly() {
     }
 
     // Styled paragraphs starting with `* ` round-trip cleanly without turning `* ` into italic.
-    let star_para = vec![Block {
-        kind: BlockKind::Paragraph,
-        text: "* cpp`".to_owned(),
-        spans: vec![scratchpad_core::InlineSpan {
-            range: 5..6,
-            marks: InlineMarks::ITALIC,
-            link: None,
-        }],
-        footnote_refs: Vec::new(),
-        word_count: 2,
-        char_count: 6,
-    }];
+    let mut sp_blk = Block::paragraph("* cpp`");
+    sp_blk.spans = vec![scratchpad_core::InlineSpan::new(
+        5..6,
+        InlineMarks::ITALIC,
+        None,
+    )];
+    let star_para = vec![sp_blk];
     let star_md = to_markdown(&star_para);
     let star_reloaded = from_markdown(&star_md);
     assert_eq!(to_markdown(&star_reloaded), star_md);

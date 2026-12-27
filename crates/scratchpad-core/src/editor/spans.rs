@@ -22,23 +22,24 @@ pub(crate) fn trim_autolink_trailing_punct(s: &str) -> &str {
     &s[..end]
 }
 
+fn has_forbidden_url_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        c == '\0'
+            || c == '\\'
+            || c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
 pub fn is_safe_url(url: &str) -> bool {
-    if url.is_empty()
-        || url.len() > crate::MAX_URL_BYTES
-        || url.chars().any(|c| {
-            c == '\0'
-                || c == '\\'
-                || c.is_control()
-                || c.is_whitespace()
-                || matches!(
-                    c,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{2028}'..='\u{202E}'
-                        | '\u{2060}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
-    {
+    if url.is_empty() || url.len() > crate::MAX_URL_BYTES || has_forbidden_url_char(url) {
         return false;
     }
     for prefix in ["https://", "http://", "mailto:"] {
@@ -47,6 +48,100 @@ pub fn is_safe_url(url: &str) -> bool {
         }
     }
     false
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+/// Validates an image `src` URL or safe relative local image path (zero OS I/O).
+/// Accepts `https://`/`http://` (never fetched automatically) or relative forward-slash paths
+/// with raster extensions (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`), rejecting traversal,
+/// backslashes, drive prefixes, schemes, trailing dots, and Windows reserved device names.
+pub fn is_safe_image_source(src: &str) -> bool {
+    if src.is_empty() || src.len() > crate::MAX_URL_BYTES || has_forbidden_url_char(src) {
+        return false;
+    }
+    for prefix in ["https://", "http://"] {
+        if let Some(rest) = src.strip_prefix(prefix) {
+            return !rest.is_empty();
+        }
+    }
+    // Reject any scheme or Windows drive letter, leading/trailing slash, or pipe.
+    if src.contains(':') || src.starts_with('/') || src.ends_with('/') {
+        return false;
+    }
+    let mut last_seg = "";
+    for seg in src.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return false;
+        }
+        let stem = seg.split('.').next().unwrap_or("");
+        if stem.is_empty() || is_windows_reserved_stem(stem) {
+            return false;
+        }
+        last_seg = seg;
+    }
+    let Some((_, ext)) = last_seg.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp"
+    )
+}
+
+/// Normalizes a CommonMark link reference label: trim, collapse internal whitespace to single space, case-fold.
+pub fn normalize_link_ref_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            prev_ws = false;
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn block_range_fully_has_mark(
@@ -118,8 +213,7 @@ pub(super) fn enclosing_link_range(block: &Block, offset: usize) -> Option<Range
 }
 
 pub(super) fn autolink_block_bare_urls(block: &mut Block) {
-    if matches!(block.kind, BlockKind::CodeBlock { .. }) || block.kind == BlockKind::HorizontalRule
-    {
+    if block.kind.is_raw_text() {
         return;
     }
     let mut ranges_to_link: Vec<(Range<usize>, String)> = Vec::new();
@@ -145,11 +239,11 @@ pub(super) fn autolink_block_bare_urls(block: &mut Block) {
             continue;
         }
         let url_end = tok_start + trimmed.len();
-        let blocked = block.has_footnote_ref_overlapping(tok_start..url_end)
+        let blocked = block.has_atomic_range_overlapping(tok_start..url_end)
             || block.spans.iter().any(|sp| {
                 sp.range.start < url_end
                     && sp.range.end > tok_start
-                    && (sp.marks.contains(InlineMarks::CODE) || sp.link.is_some())
+                    && (sp.marks.is_exclusive() || sp.link.is_some())
             });
         if !blocked {
             ranges_to_link.push((tok_start..url_end, trimmed.to_owned()));
@@ -163,6 +257,7 @@ pub(super) fn autolink_block_bare_urls(block: &mut Block) {
             range: r,
             marks: InlineMarks::NONE,
             link: Some(url),
+            link_ref: None,
         });
     }
     block.normalize_spans();
@@ -171,14 +266,20 @@ pub(super) fn autolink_block_bare_urls(block: &mut Block) {
 pub(super) fn same_block_family(a: &BlockKind, b: &BlockKind) -> bool {
     match (a, b) {
         (BlockKind::Paragraph, BlockKind::Paragraph)
-        | (BlockKind::Blockquote, BlockKind::Blockquote)
+        | (BlockKind::Blockquote { .. }, BlockKind::Blockquote { .. })
         | (BlockKind::DefinitionDesc, BlockKind::DefinitionDesc)
         | (BlockKind::HorizontalRule, BlockKind::HorizontalRule)
         | (BlockKind::BulletList { .. }, BlockKind::BulletList { .. })
         | (BlockKind::NumberedList { .. }, BlockKind::NumberedList { .. })
-        | (BlockKind::Checklist { .. }, BlockKind::Checklist { .. }) => true,
+        | (BlockKind::Checklist { .. }, BlockKind::Checklist { .. })
+        | (BlockKind::MathBlock, BlockKind::MathBlock)
+        | (BlockKind::HtmlBlock, BlockKind::HtmlBlock)
+        | (BlockKind::TableRow { .. }, BlockKind::TableRow { .. }) => true,
         (BlockKind::Heading(x), BlockKind::Heading(y)) => x == y,
+        (BlockKind::Callout { kind: x }, BlockKind::Callout { kind: y }) => x == y,
         (BlockKind::FootnoteDef { id: x }, BlockKind::FootnoteDef { id: y }) => x == y,
+        (BlockKind::FootnoteCont { id: x }, BlockKind::FootnoteCont { id: y }) => x == y,
+        (BlockKind::LinkRefDef { label: x, .. }, BlockKind::LinkRefDef { label: y, .. }) => x == y,
         (BlockKind::CodeBlock { .. }, BlockKind::CodeBlock { .. }) => true,
         _ => false,
     }
@@ -195,10 +296,18 @@ pub(super) fn apply_mark_to_block_range(
         boundaries.push(s.range.start);
         boundaries.push(s.range.end);
     }
-    if enable && mark == InlineMarks::CODE {
+    if enable && mark.is_exclusive() {
         for r in &block.footnote_refs {
             boundaries.push(r.range.start);
             boundaries.push(r.range.end);
+        }
+        for img in &block.images {
+            boundaries.push(img.range.start);
+            boundaries.push(img.range.end);
+        }
+        for em in &block.emojis {
+            boundaries.push(em.range.start);
+            boundaries.push(em.range.end);
         }
     }
     boundaries.sort_unstable();
@@ -221,13 +330,15 @@ pub(super) fn apply_mark_to_block_range(
             .filter(|sp| sp.range.start <= s && sp.range.end >= e);
         let mut marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
+        let mut link_ref = existing.and_then(|sp| sp.link_ref.clone());
 
         if s >= range.start && e <= range.end {
             if enable {
-                if mark == InlineMarks::CODE {
-                    if !block.has_footnote_ref_overlapping(s..e) {
-                        marks = InlineMarks::CODE;
+                if mark.is_exclusive() {
+                    if !block.has_atomic_range_overlapping(s..e) {
+                        marks = mark.with_exclusivity();
                         link = None;
+                        link_ref = None;
                     }
                 } else {
                     marks = marks.insert_exclusive(mark);
@@ -241,6 +352,7 @@ pub(super) fn apply_mark_to_block_range(
                 range: s..e,
                 marks,
                 link,
+                link_ref,
             });
         }
     }
@@ -257,6 +369,10 @@ pub(super) fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, 
     for r in &block.footnote_refs {
         boundaries.push(r.range.start);
         boundaries.push(r.range.end);
+    }
+    for img in &block.images {
+        boundaries.push(img.range.start);
+        boundaries.push(img.range.end);
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -278,18 +394,22 @@ pub(super) fn apply_link_to_block_range(block: &mut Block, range: Range<usize>, 
             .filter(|sp| sp.range.start <= s && sp.range.end >= e);
         let marks = existing.map_or(InlineMarks::NONE, |sp| sp.marks);
         let mut link = existing.and_then(|sp| sp.link.clone());
+        let mut link_ref = existing.and_then(|sp| sp.link_ref.clone());
         if s >= range.start
             && e <= range.end
-            && !marks.contains(InlineMarks::CODE)
+            && !marks.is_exclusive()
             && !block.has_footnote_ref_overlapping(s..e)
+            && !block.has_image_overlapping(s..e)
         {
             link = Some(url.to_owned());
+            link_ref = None;
         }
         if !marks.is_empty() || link.is_some() {
             rebuilt.push(InlineSpan {
                 range: s..e,
                 marks,
                 link,
+                link_ref,
             });
         }
     }
@@ -308,6 +428,7 @@ pub(super) fn clear_spans_in_range(block: &mut Block, range: Range<usize>) {
                     range: span.range.start..range.start,
                     marks: span.marks,
                     link: span.link.clone(),
+                    link_ref: span.link_ref.clone(),
                 });
             }
             if span.range.end > range.end {
@@ -315,6 +436,7 @@ pub(super) fn clear_spans_in_range(block: &mut Block, range: Range<usize>) {
                     range: range.end..span.range.end,
                     marks: span.marks,
                     link: span.link,
+                    link_ref: span.link_ref,
                 });
             }
         }
