@@ -216,7 +216,11 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 if is_thematic_break(&out[line_start..])
                     || parse_table_delimiter_row(&out[line_start..]).is_some()
                 {
-                    out.insert(body_start, '\\');
+                    let lead_ws = out[body_start..]
+                        .bytes()
+                        .take_while(u8::is_ascii_whitespace)
+                        .count();
+                    out.insert(body_start + lead_ws, '\\');
                 }
             }
             BlockKind::Checklist { indent, checked } => {
@@ -347,7 +351,8 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     fallback.push_str(label);
                     fallback.push_str("]: ");
                     fallback.push_str(&block.text);
-                    escape_inline_text(&fallback, true, &mut out);
+                    let esc_dollar = fallback.bytes().filter(|&b| b == b'$').count() >= 2;
+                    escape_inline_text(&fallback, esc_dollar, &mut out);
                 }
             }
             BlockKind::HorizontalRule => {

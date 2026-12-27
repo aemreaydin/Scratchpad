@@ -1371,4 +1371,23 @@ fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
     let cmd1 = callout.to_markdown();
     let cmd2 = to_markdown(&from_markdown(&cmd1));
     assert_eq!(cmd1, cmd2);
+
+    // Bullet list whose body starts with spaces + `---` must escape `-`, not the leading space.
+    let mut bullet_hr = SlotDocument::new();
+    bullet_hr.indent();
+    bullet_hr.insert_text("---");
+    bullet_hr.toggle_block_kind(BlockKind::BulletList { indent: 0 });
+    let bmd1 = bullet_hr.to_markdown();
+    let bmd2 = to_markdown(&from_markdown(&bmd1));
+    assert_eq!(bmd1, bmd2);
+
+    // Invalid LinkRefDef fallback with a single `$` must match Paragraph dollar escaping.
+    let mut linkref = SlotDocument::new();
+    linkref.paste_plain_text("[r]: https://example.com\n[go][r]");
+    linkref.move_up(false);
+    linkref.paste_plain_text("$x^2$");
+    linkref.backspace();
+    let lmd1 = linkref.to_markdown();
+    let lmd2 = to_markdown(&from_markdown(&lmd1));
+    assert_eq!(lmd1, lmd2);
 }
