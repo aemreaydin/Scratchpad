@@ -439,6 +439,36 @@ impl Render for ScratchpadView {
                     .toggle_block_kind_checked(BlockKind::Heading(3));
                 v.handle_edit_outcome(outcome, w, cx);
             }))
+            .on_action(cx.listener(|v, _: &Heading4, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_block_kind_checked(BlockKind::Heading(4));
+                v.handle_edit_outcome(outcome, w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &Heading5, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_block_kind_checked(BlockKind::Heading(5));
+                v.handle_edit_outcome(outcome, w, cx);
+            }))
+            .on_action(cx.listener(|v, _: &Heading6, w, cx| {
+                if v.has_open_popover() {
+                    return;
+                }
+                let outcome = v
+                    .workspace
+                    .active_mut()
+                    .toggle_block_kind_checked(BlockKind::Heading(6));
+                v.handle_edit_outcome(outcome, w, cx);
+            }))
             .on_action(cx.listener(|v, _: &Paragraph, w, cx| {
                 if v.has_open_popover() {
                     return;
@@ -494,6 +524,19 @@ impl Render for ScratchpadView {
                     v.shared.controller.open_external_url(&url);
                     return;
                 }
+                let img_url = {
+                    let doc = v.workspace.active();
+                    let pos = doc.selection().head;
+                    doc.blocks()
+                        .get(pos.block)
+                        .and_then(|b| b.image_at(pos.offset))
+                        .map(|img| img.url.clone())
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                };
+                if let Some(url) = img_url {
+                    v.shared.controller.open_external_url(&url);
+                    return;
+                }
                 if v.workspace.active_mut().toggle_checklist_checked() {
                     v.on_mutated(w, cx);
                 }
@@ -512,7 +555,7 @@ impl Render for ScratchpadView {
                 let outcome = v
                     .workspace
                     .active_mut()
-                    .toggle_block_kind_checked(BlockKind::Blockquote);
+                    .toggle_block_kind_checked(BlockKind::Blockquote { depth: 1 });
                 v.handle_edit_outcome(outcome, w, cx);
             }))
             .on_action(cx.listener(|v, _: &ToggleCodeBlock, w, cx| {

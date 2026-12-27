@@ -1,16 +1,17 @@
 mod layout;
+mod math_render;
 mod paint;
 mod runs;
 #[cfg(test)]
 mod tests;
 
-pub use layout::{EditorLayoutSnapshot, LaidOutBlock, VisualRow};
+pub use layout::{EditorLayoutSnapshot, LaidOutBlock, TableCellLayout, VisualRow};
 
 use crate::theme::Theme;
 use crate::view::ScratchpadView;
 use gpui_kit::{
     Bounds, CursorStyle, Entity, FontWeight, Hitbox, Hsla, Modifiers, PaintQuad, Path, Pixels,
-    Point, ShapedLine, SharedString, WrappedLine,
+    Point, ShapedLine, SharedString, TextAlign, WrappedLine,
 };
 use scratchpad_core::{EditorCursor, EditorHitRegion};
 use scratchpad_storage::AppSettings;
@@ -76,10 +77,10 @@ pub struct WysiwygEditorElement {
 }
 
 pub(super) struct PaintedBlockLine {
-    block_index: usize,
     origin: Point<Pixels>,
     line_height: Pixels,
     wrap_width: Pixels,
+    text_align: TextAlign,
     block_bounds: Bounds<Pixels>,
     wrapped: WrappedLine,
 }
@@ -89,6 +90,7 @@ pub struct EditorPrepaint {
     quads: Vec<PaintQuad>,
     paths: Vec<(Path, Hsla)>,
     markers: Vec<(Point<Pixels>, ShapedLine, Pixels)>,
+    clipped_markers: Vec<(Bounds<Pixels>, Point<Pixels>, ShapedLine, Pixels)>,
     painted_lines: Vec<PaintedBlockLine>,
     scrollbar: Option<PaintQuad>,
     canvas_hitbox: Hitbox,

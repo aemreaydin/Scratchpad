@@ -341,11 +341,11 @@ fn inline_marks_highlight_subscript_superscript_roundtrip_and_escaping() {
 
     // STRIKETHROUGH | SUBSCRIPT ("~~~x~~~") round-trips cleanly.
     let mut combo = Block::paragraph("x");
-    combo.spans = vec![InlineSpan {
-        range: 0..1,
-        marks: InlineMarks::STRIKETHROUGH.union(InlineMarks::SUBSCRIPT),
-        link: None,
-    }];
+    combo.spans = vec![InlineSpan::new(
+        0..1,
+        InlineMarks::STRIKETHROUGH.union(InlineMarks::SUBSCRIPT),
+        None,
+    )];
     let combo_md = to_markdown(&[combo.clone()]);
     assert_eq!(from_markdown(&combo_md), vec![combo]);
 
@@ -355,58 +355,31 @@ fn inline_marks_highlight_subscript_superscript_roundtrip_and_escaping() {
 
     // Interior/boundary `=` escaping cases.
     let cases = [
-        Block {
-            kind: BlockKind::Paragraph,
-            text: "foobar".to_owned(),
-            spans: vec![InlineSpan {
-                range: 0..4,
-                marks: InlineMarks::HIGHLIGHT,
-                link: None,
-            }],
-            footnote_refs: Vec::new(),
-            word_count: 1,
-            char_count: 6,
+        {
+            let mut b = Block::paragraph("foobar");
+            b.spans = vec![InlineSpan::new(0..4, InlineMarks::HIGHLIGHT, None)];
+            b
         },
         {
             let mut b = Block::paragraph("foo=bar");
-            b.spans = vec![InlineSpan {
-                range: 0..4,
-                marks: InlineMarks::HIGHLIGHT,
-                link: None,
-            }];
+            b.spans = vec![InlineSpan::new(0..4, InlineMarks::HIGHLIGHT, None)];
             b
         },
         {
             let mut b = Block::paragraph("=");
-            b.spans = vec![InlineSpan {
-                range: 0..1,
-                marks: InlineMarks::HIGHLIGHT,
-                link: None,
-            }];
+            b.spans = vec![InlineSpan::new(0..1, InlineMarks::HIGHLIGHT, None)];
             b
         },
         {
             let mut b = Block::paragraph("a=foo");
-            b.spans = vec![InlineSpan {
-                range: 2..5,
-                marks: InlineMarks::HIGHLIGHT,
-                link: None,
-            }];
+            b.spans = vec![InlineSpan::new(2..5, InlineMarks::HIGHLIGHT, None)];
             b
         },
         {
             let mut b = Block::paragraph("a=b");
             b.spans = vec![
-                InlineSpan {
-                    range: 0..2,
-                    marks: InlineMarks::BOLD.union(InlineMarks::HIGHLIGHT),
-                    link: None,
-                },
-                InlineSpan {
-                    range: 2..3,
-                    marks: InlineMarks::HIGHLIGHT,
-                    link: None,
-                },
+                InlineSpan::new(0..2, InlineMarks::BOLD.union(InlineMarks::HIGHLIGHT), None),
+                InlineSpan::new(2..3, InlineMarks::HIGHLIGHT, None),
             ];
             b
         },
@@ -436,11 +409,11 @@ fn inline_marks_highlight_subscript_superscript_roundtrip_and_escaping() {
     }));
 
     let mut both = Block::paragraph("x");
-    both.spans = vec![InlineSpan {
-        range: 0..1,
-        marks: InlineMarks::SUBSCRIPT.union(InlineMarks::SUPERSCRIPT),
-        link: None,
-    }];
+    both.spans = vec![InlineSpan::new(
+        0..1,
+        InlineMarks::SUBSCRIPT.union(InlineMarks::SUPERSCRIPT),
+        None,
+    )];
     both.normalize_spans();
     assert_eq!(both.spans[0].marks, InlineMarks::SUBSCRIPT);
 
@@ -526,11 +499,7 @@ fn inline_marks_dos_bounds_normalize_and_delimiters() {
     // 50,000 disjoint spans through normalize_spans().
     let mut big = Block::paragraph("a".repeat(100_000));
     big.spans = (0..50_000)
-        .map(|i| InlineSpan {
-            range: (i * 2)..(i * 2 + 1),
-            marks: InlineMarks::BOLD,
-            link: None,
-        })
+        .map(|i| InlineSpan::new((i * 2)..(i * 2 + 1), InlineMarks::BOLD, None))
         .collect();
     big.normalize_spans();
     assert_eq!(big.spans.len(), 50_000);
@@ -863,9 +832,10 @@ fn paste_markdown_splicing_code_guards_and_raw_fixes() {
     left.assert_invariants();
 
     // Right-tail splice: non-empty right tail after HR or CodeBlock goes into new trailing Paragraph.
+    // (`top\n---` is a CommonMark Setext H2 heading; `top\n***` is a paragraph + HorizontalRule.)
     let mut right_hr = SlotDocument::from_markdown("ab");
     right_hr.set_cursor(Position::new(0, 1), false);
-    right_hr.paste_plain_text("top\n---");
+    right_hr.paste_plain_text("top\n***");
     assert_eq!(right_hr.blocks()[0].text, "atop");
     assert_eq!(right_hr.blocks()[1].kind, BlockKind::HorizontalRule);
     assert_eq!(right_hr.blocks()[2].kind, BlockKind::Paragraph);
@@ -1335,4 +1305,451 @@ fn apply_link_collapsed_inside_inline_code_is_rejected() {
     );
     assert_eq!(doc.blocks()[0].link_at(0), Some("https://example.com"));
     doc.assert_invariants();
+}
+
+#[test]
+fn section5_full_parity_headings_setext_blockquotes_callouts_indented_code() {
+    use scratchpad_core::{CalloutKind, Position, to_plain_text};
+
+    // H4-H6 ATX headings + live triggers
+    let md = "#### H4\n##### H5\n###### H6";
+    let blocks = from_markdown(md);
+    assert_eq!(blocks[0].kind, BlockKind::Heading(4));
+    assert_eq!(blocks[1].kind, BlockKind::Heading(5));
+    assert_eq!(blocks[2].kind, BlockKind::Heading(6));
+    assert_eq!(to_markdown(&blocks), md);
+
+    let mut typed = SlotDocument::new();
+    for ch in "#### ".chars() {
+        typed.insert_text(&ch.to_string());
+    }
+    assert_eq!(typed.blocks()[0].kind, BlockKind::Heading(4));
+    typed.assert_invariants();
+
+    // Setext headings vs HorizontalRule disambiguation
+    let setext = from_markdown("Title 1\n===\nTitle 2\n---\n\n---\nPara\n***");
+    assert_eq!(setext[0].kind, BlockKind::Heading(1));
+    assert_eq!(setext[0].text, "Title 1");
+    assert_eq!(setext[1].kind, BlockKind::Heading(2));
+    assert_eq!(setext[1].text, "Title 2");
+    assert_eq!(setext[2].kind, BlockKind::Paragraph);
+    assert_eq!(setext[3].kind, BlockKind::HorizontalRule);
+    assert_eq!(setext[4].kind, BlockKind::Paragraph);
+    assert_eq!(setext[4].text, "Para");
+    assert_eq!(setext[5].kind, BlockKind::HorizontalRule);
+    let ser = to_markdown(&setext);
+    assert_eq!(to_markdown(&from_markdown(&ser)), ser);
+
+    // Nested blockquotes (`>> `, `>>> `) + leading `>` escaping + Tab/Backspace depth
+    let bq = from_markdown("> one\n>> two\n> > > three");
+    assert_eq!(bq[0].kind, BlockKind::Blockquote { depth: 1 });
+    assert_eq!(bq[1].kind, BlockKind::Blockquote { depth: 2 });
+    assert_eq!(bq[2].kind, BlockKind::Blockquote { depth: 3 });
+    assert_eq!(to_markdown(&bq), "> one\n>> two\n>>> three");
+
+    let mut bq_doc = SlotDocument::from_markdown("> hello");
+    bq_doc.set_cursor(Position::new(0, 0), false);
+    bq_doc.indent();
+    assert_eq!(bq_doc.blocks()[0].kind, BlockKind::Blockquote { depth: 2 });
+    bq_doc.backspace();
+    assert_eq!(bq_doc.blocks()[0].kind, BlockKind::Blockquote { depth: 1 });
+    bq_doc.assert_invariants();
+
+    // Callouts / Admonitions (all 5 kinds + contiguous different kinds + plain text)
+    let callout_md = "> [!NOTE]\n> First line\n> Second line\n> [!WARNING]\n> Watch out";
+    let cb = from_markdown(callout_md);
+    assert_eq!(cb.len(), 3);
+    assert_eq!(
+        cb[0].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Note
+        }
+    );
+    assert_eq!(
+        cb[1].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Note
+        }
+    );
+    assert_eq!(
+        cb[2].kind,
+        BlockKind::Callout {
+            kind: CalloutKind::Warning
+        }
+    );
+    assert_eq!(to_markdown(&cb), callout_md);
+    assert!(to_plain_text(&cb).contains("[NOTE] First line"));
+    assert!(to_plain_text(&cb).contains("[WARNING] Watch out"));
+
+    // 4-space indented code vs 4-space nested list (`MAX_LIST_INDENT`)
+    let ind = from_markdown(
+        "    let x = 1;\n\n    - nested bullet\n    1. nested num\n    - [x] nested check",
+    );
+    assert_eq!(ind[0].kind, BlockKind::CodeBlock { language: None });
+    assert_eq!(ind[0].text, "let x = 1;");
+    assert_eq!(ind[2].kind, BlockKind::BulletList { indent: 2 });
+    assert_eq!(ind[3].kind, BlockKind::NumberedList { indent: 2 });
+    assert_eq!(
+        ind[4].kind,
+        BlockKind::Checklist {
+            indent: 2,
+            checked: true
+        }
+    );
+    let ind_ser = to_markdown(&ind);
+    assert_eq!(to_markdown(&from_markdown(&ind_ser)), ind_ser);
+}
+
+#[test]
+fn section5_full_parity_footnotes_math_html_hard_breaks() {
+    use scratchpad_core::Position;
+
+    // Multi-paragraph / indented footnote definitions
+    let fn_md = "Text[^1]\n[^1]: First para.\n\n    Second para.\n    Third line.";
+    let blocks = from_markdown(fn_md);
+    assert_eq!(
+        blocks[1].kind,
+        BlockKind::FootnoteDef { id: "1".to_owned() }
+    );
+    assert_eq!(blocks[2].kind, BlockKind::Paragraph);
+    assert_eq!(
+        blocks[3].kind,
+        BlockKind::FootnoteCont { id: "1".to_owned() }
+    );
+    assert_eq!(
+        blocks[4].kind,
+        BlockKind::FootnoteCont { id: "1".to_owned() }
+    );
+    assert_eq!(to_markdown(&blocks), fn_md);
+
+    // Shift+Enter inside FootnoteDef creates FootnoteCont
+    let mut fn_doc = SlotDocument::from_markdown("[^a]: body");
+    fn_doc.set_cursor(Position::new(0, 4), false);
+    fn_doc.insert_soft_break();
+    assert_eq!(
+        fn_doc.blocks()[1].kind,
+        BlockKind::FootnoteCont { id: "a".to_owned() }
+    );
+    fn_doc.assert_invariants();
+
+    // Block math (`$$...$$`) + dynamic fence escalation + live trigger
+    let math_md = "$$\nE = mc^2\n$$";
+    let mb = from_markdown(math_md);
+    assert_eq!(mb.len(), 1);
+    assert_eq!(mb[0].kind, BlockKind::MathBlock);
+    assert_eq!(mb[0].text, "E = mc^2");
+    assert_eq!(to_markdown(&mb), math_md);
+
+    let esc_math = vec![Block::new(BlockKind::MathBlock, "$$")];
+    let esc_md = to_markdown(&esc_math);
+    assert!(esc_md.starts_with("$$$\n"));
+    assert_eq!(from_markdown(&esc_md), esc_math);
+
+    // Block raw HTML (strictly inert, round-trips losslessly)
+    let html_md = "<div class=\"box\">\n<script>alert(1)</script>\n</div>";
+    let hb = from_markdown(html_md);
+    assert!(hb.iter().all(|b| b.kind == BlockKind::HtmlBlock));
+    assert_eq!(to_markdown(&hb), html_md);
+
+    // Hard line breaks (two trailing spaces and trailing `\`)
+    let hbr = from_markdown("line one  \nline two\\\nline three");
+    assert!(hbr[0].hard_break);
+    assert_eq!(hbr[0].text, "line one");
+    assert!(hbr[1].hard_break);
+    assert_eq!(hbr[1].text, "line two");
+    assert!(!hbr[2].hard_break);
+    let hbr_ser = to_markdown(&hbr);
+    assert_eq!(hbr_ser, "line one  \nline two  \nline three");
+    assert_eq!(to_markdown(&from_markdown(&hbr_ser)), hbr_ser);
+}
+
+#[test]
+fn section5_full_parity_inline_underscore_math_emoji_images_reflinks_html() {
+    use scratchpad_core::is_safe_image_source;
+
+    // Underscore emphasis + intraword preservation
+    let under = from_markdown("foo_bar_baz _italic_ __bold__");
+    assert_eq!(under[0].text, "foo_bar_baz italic bold");
+    assert!(
+        under[0]
+            .spans
+            .iter()
+            .any(|s| s.marks.contains(InlineMarks::ITALIC))
+    );
+    assert!(
+        under[0]
+            .spans
+            .iter()
+            .any(|s| s.marks.contains(InlineMarks::BOLD))
+    );
+    let under_ser = to_markdown(&under);
+    assert_eq!(under_ser, "foo_bar_baz *italic* **bold**");
+    assert_eq!(to_markdown(&from_markdown(&under_ser)), under_ser);
+
+    // Inline math `$...$` vs currency `$5`
+    let im = from_markdown("Costs $5 and $x^2 + y_1$ works.");
+    assert_eq!(im[0].text, "Costs $5 and x^2 + y_1 works.");
+    assert!(im[0].spans.iter().any(|s| s.marks == InlineMarks::MATH));
+    let im_ser = to_markdown(&im);
+    assert_eq!(to_markdown(&from_markdown(&im_ser)), im_ser);
+
+    // Emoji shortcodes `:smile:` (atomic + lossless round-trip + adjacency guard)
+    let em = from_markdown("Hello :smile: and :rocket:!");
+    assert_eq!(em[0].text, "Hello 😄 and 🚀!");
+    assert_eq!(em[0].emojis.len(), 2);
+    assert_eq!(to_markdown(&em), "Hello :smile: and :rocket:!");
+
+    // Images (`![alt](url)`, `![alt](url "title")`, `![alt][ref]`) + security validation
+    let img = from_markdown(
+        "See ![diagram](https://example.com/a.png \"Arch\") and ![local](assets/pic.png)",
+    );
+    assert_eq!(img[0].images.len(), 2);
+    assert_eq!(img[0].images[0].alt, "diagram");
+    assert_eq!(img[0].images[0].title.as_deref(), Some("Arch"));
+    assert_eq!(img[0].images[1].url, "assets/pic.png");
+    let img_ser = to_markdown(&img);
+    assert_eq!(to_markdown(&from_markdown(&img_ser)), img_ser);
+
+    // Unsafe image sources rejected
+    for bad in [
+        "javascript:alert(1)",
+        "data:image/png;base64,AAA",
+        "file:///etc/passwd.png",
+        "../secret.png",
+        "a/../../b.png",
+        r"foo\..\bar.png",
+        "C:/Windows/win.png",
+        "CON.png",
+        "dir/NUL.jpg",
+        "icon.svg",
+        "mailto:a@b.com",
+    ] {
+        assert!(!is_safe_image_source(bad), "should reject {bad:?}");
+    }
+
+    // Reference-style links (`[text][ref]`, `[text][]`, `[ref]`)
+    let refs = from_markdown(
+        "[docs][d] and [d] and [Rust][]\n[d]: https://example.com/d \"Docs\"\n[rust]: https://rust-lang.org",
+    );
+    assert_eq!(refs[0].spans.len(), 3);
+    assert_eq!(
+        refs[0].spans[0].link.as_deref(),
+        Some("https://example.com/d")
+    );
+    assert_eq!(
+        refs[0].spans[2].link.as_deref(),
+        Some("https://rust-lang.org")
+    );
+    assert!(matches!(refs[1].kind, BlockKind::LinkRefDef { .. }));
+    let refs_ser = to_markdown(&refs);
+    assert_eq!(to_markdown(&from_markdown(&refs_ser)), refs_ser);
+
+    // Inline raw HTML (`<span>`, `<br>`, `<!-- comment -->`)
+    let raw = from_markdown("Hello <span class=\"x\">world</span><br><!-- note -->");
+    assert!(
+        raw[0]
+            .spans
+            .iter()
+            .any(|s| s.marks == InlineMarks::RAW_HTML)
+    );
+    let raw_ser = to_markdown(&raw);
+    assert_eq!(
+        raw_ser,
+        "Hello <span class=\"x\">world</span><br><!-- note -->"
+    );
+    assert_eq!(to_markdown(&from_markdown(&raw_ser)), raw_ser);
+}
+
+#[test]
+fn section5_full_parity_gfm_tables_and_pathological_dos_bounds() {
+    use scratchpad_core::{Position, TableAlign, to_plain_text};
+    use std::time::Instant;
+
+    let tbl_md = "| Name | Score | Notes |\n| :--- | :---: | ---: |\n| Alice | **10** | a\\|b |\n| Bob | `9` | ok |";
+    let blocks = from_markdown(tbl_md);
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(
+        blocks[0].kind,
+        BlockKind::TableRow {
+            is_header: true,
+            alignments: vec![TableAlign::Left, TableAlign::Center, TableAlign::Right],
+        }
+    );
+    assert_eq!(blocks[1].text, "Alice\t10\ta|b");
+    assert_eq!(to_markdown(&blocks), tbl_md);
+    assert_eq!(
+        to_plain_text(&blocks),
+        "Name | Score | Notes\nAlice | 10 | a|b\nBob | 9 | ok"
+    );
+
+    // Keyboard navigation & editing inside table (`Tab`, `Shift+Tab`, `Enter`, `Backspace`)
+    let mut doc = SlotDocument::from_markdown(tbl_md);
+    doc.set_cursor(Position::new(1, 0), false);
+    doc.indent(); // moves to cell 1 ("10")
+    assert_eq!(doc.selection().head, Position::new(1, 6));
+    doc.backspace(); // at cell start right after \t: jumps to end of cell 0 without deleting \t
+    assert_eq!(doc.selection().head, Position::new(1, 5));
+    doc.assert_invariants();
+
+    // Paragraph containing `|` immediately after table stays Paragraph
+    let mut after_tbl = SlotDocument::from_markdown("| A | B |\n| --- | --- |\n| 1 | 2 |");
+    after_tbl.set_cursor(Position::new(1, after_tbl.blocks()[1].text.len()), false);
+    after_tbl.insert_newline(); // empty row
+    after_tbl.insert_newline(); // exits table to Paragraph
+    after_tbl.insert_text("x | y");
+    let after_md = after_tbl.to_markdown();
+    assert_eq!(to_markdown(&from_markdown(&after_md)), after_md);
+    after_tbl.assert_invariants();
+
+    // 100 KiB pathological inputs must parse in < 50 ms each (O(n) guarantee).
+    let payloads: [(&str, String); 6] = [
+        ("unclosed_underscore", "_a ".repeat(34_000)),
+        ("unclosed_dollar_digit", "$a$5 ".repeat(20_000)),
+        ("unclosed_html_comment", "<!-- ".repeat(20_000)),
+        (
+            "unclosed_nested_brackets",
+            "[a ".repeat(34_000) + "[ok][ok]\n[ok]: https://example.com",
+        ),
+        ("deep_blockquotes", "> ".repeat(50_000)),
+        (
+            "wide_malformed_table",
+            "| a ".repeat(25_000) + "\n" + &"| --- ".repeat(25_000),
+        ),
+    ];
+    for (name, payload) in payloads {
+        let t0 = Instant::now();
+        let parsed = from_markdown(&payload);
+        let elapsed = t0.elapsed();
+        assert!(!parsed.is_empty());
+        assert!(
+            elapsed.as_millis() < 250, // generous debug-mode bound; release benchmark enforces < 50 ms
+            "pathological payload {name} took {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn security_raw_html_image_sources_amplification_and_redos_hardening() {
+    use scratchpad_core::is_safe_image_source;
+    use std::time::Instant;
+
+    // 1. Raw HTML payloads stay strictly inert without creating links or InlineImages.
+    for md in [
+        "<script>alert(1)</script>",
+        "<img src=\"https://evil.test/x.png\" onerror=\"alert(1)\">",
+        "<!-- <script>alert(1)</script> -->",
+        "<iframe src=\"https://evil.test\"></iframe>",
+        "<svg onload=\"alert(1)\"><script>alert(1)</script></svg>",
+        "prefix <img src=x onerror=alert(1)> suffix",
+        "[<script>alert(1)</script>](https://example.com)",
+    ] {
+        let blocks = from_markdown(md);
+        for b in &blocks {
+            assert!(b.images.is_empty(), "raw HTML parsed as image: {md:?}");
+            for sp in &b.spans {
+                if sp.marks.contains(InlineMarks::RAW_HTML) {
+                    assert!(sp.link.is_none(), "RAW_HTML carried link: {md:?}");
+                }
+            }
+        }
+        let rt = to_markdown(&blocks);
+        assert_eq!(to_markdown(&from_markdown(&rt)), rt, "drift on {md:?}");
+    }
+
+    // 2. Image source traversal, Windows superscript device names, ADS, BiDi, and schemes rejected.
+    for bad in [
+        "../secret.png",
+        "assets/../../secret.png",
+        "..\\/secret.png",
+        r"assets\pic.png",
+        "/etc/passwd.png",
+        "C:/Windows/win.png",
+        "file:///etc/passwd.png",
+        "data:image/png;base64,AAAA",
+        "javascript:alert(1).png",
+        "assets/CON.png",
+        "assets/COM0.png",
+        "assets/COM\u{00B9}.png",
+        "assets/LPT\u{00B2}.png",
+        "assets/pic.png:ads",
+        "assets/pic.png.",
+        "assets/pic.svg",
+        "assets/\u{202E}gnp.exe",
+    ] {
+        assert!(!is_safe_image_source(bad), "expected reject for {bad:?}");
+        let blocks = from_markdown(&format!("![alt]({bad})"));
+        assert!(blocks[0].images.is_empty(), "unsafe image parsed: {bad:?}");
+    }
+
+    // 3. Span-splitting ref-link amplification bomb bounded by MAX_EXPANDED_REF_LINK_BYTES.
+    let long_url = format!("https://example.com/{}", "a".repeat(8000));
+    let styled_label = "a*b*".repeat(250);
+    let mut bomb = format!("[r]: {long_url}\n");
+    for _ in 0..100 {
+        bomb.push_str(&format!("[{styled_label}][r] "));
+    }
+    let blocks = from_markdown(&bomb);
+    let total_link_bytes: usize = blocks
+        .iter()
+        .flat_map(|b| b.spans.iter())
+        .filter_map(|s| s.link.as_deref().map(str::len))
+        .sum();
+    assert!(
+        total_link_bytes <= scratchpad_core::MAX_EXPANDED_REF_LINK_BYTES * 2,
+        "ref-link span-splitting amplification exceeded cap: {total_link_bytes}"
+    );
+
+    // 4. Expanded ref-image paste cannot bypass MAX_DOC_BYTES.
+    let img_url = format!("https://example.com/{}.png", "a".repeat(8000));
+    let title = "t".repeat(1000);
+    let mut img_paste = format!("[i]: {img_url} \"{title}\"\n");
+    for _ in 0..110 {
+        img_paste.push_str("![x][i] ");
+    }
+    let mut doc = SlotDocument::from_markdown(&"x".repeat(scratchpad_core::MAX_DOC_BYTES - 32_768));
+    let outcome = doc.paste_plain_text(&img_paste);
+    assert!(
+        outcome.limit_exceeded,
+        "expanded ref-image paste bypassed MAX_DOC_BYTES"
+    );
+    assert!(doc.to_markdown().len() <= scratchpad_core::MAX_DOC_BYTES);
+
+    // 5. Distinct-length backticks + wide pipes + HTML PI/Decl/CDATA/quoted attrs + nested image recovery.
+    let mut distinct_ticks = String::new();
+    for k in 1..=250 {
+        for _ in 0..k {
+            distinct_ticks.push('`');
+        }
+        distinct_ticks.push('a');
+    }
+    let redos_cases: [(&str, String); 7] = [
+        ("unclosed_html_pi", "<? ".repeat(20_000)),
+        ("unclosed_html_decl", "<!A ".repeat(20_000)),
+        ("unclosed_html_cdata", "<![CDATA[ ".repeat(20_000)),
+        ("quoted_html_attrs", "<a \"".repeat(20_000)),
+        ("wide_table_pipes", "|".repeat(100_000)),
+        (
+            "wide_table_body",
+            format!("| a | b |\n| - | - |\n{}", "|".repeat(100_000)),
+        ),
+        (
+            "distinct_backtick_pipe_scan",
+            format!("{distinct_ticks}\n| --- |"),
+        ),
+    ];
+    for (name, payload) in redos_cases {
+        let t0 = Instant::now();
+        let parsed = from_markdown(&payload);
+        let elapsed = t0.elapsed();
+        assert!(!parsed.is_empty(), "{name}");
+        assert!(elapsed.as_millis() < 250, "{name} took {elapsed:?}");
+    }
+
+    // 6. Edge-case regression checks from code review: `![foo ![alt](url)` and `$$a$`.
+    let nested_img = from_markdown("![foo ![alt](https://example.com/a.png)");
+    assert_eq!(nested_img[0].images.len(), 1);
+    assert_eq!(nested_img[0].images[0].alt, "alt");
+    let dbl_dollar = from_markdown("$$a$");
+    assert!(dbl_dollar[0].spans.is_empty());
+    assert_eq!(dbl_dollar[0].text, "$$a$");
 }

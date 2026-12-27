@@ -54,20 +54,30 @@ impl SlotDocument {
             if self.blocks[b].kind == BlockKind::HorizontalRule {
                 self.blocks[b].kind = BlockKind::Paragraph;
             }
+            let sanitized_storage;
+            let insert_str = if matches!(self.blocks[b].kind, BlockKind::TableRow { .. })
+                && lines[0].contains('\t')
+            {
+                sanitized_storage = lines[0].replace('\t', " ");
+                sanitized_storage.as_str()
+            } else {
+                lines[0]
+            };
             let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
-            let replace_range = self.blocks[b].expand_range_for_footnote_refs(off..off);
+            let replace_range = self.blocks[b].expand_range_for_atomic_ranges(off..off);
             let marks = if preserve_active_marks {
                 self.active_marks
             } else {
                 InlineMarks::NONE
             };
-            let insert_len = lines[0].len();
+            let insert_len = insert_str.len();
             self.blocks[b]
                 .text
-                .replace_range(replace_range.clone(), lines[0]);
-            self.blocks[b].update_footnote_refs_for_replace(replace_range.clone(), insert_len);
+                .replace_range(replace_range.clone(), insert_str);
+            self.blocks[b].update_atomic_ranges_for_replace(replace_range.clone(), insert_len);
             self.blocks[b].update_spans_for_replace(replace_range.clone(), insert_len, marks, None);
             self.recompute_block_counts(b);
+            self.repair_structural_invariants();
             let new_off =
                 clamp_to_grapheme_boundary(&self.blocks[b].text, replace_range.start + insert_len);
             self.selection = Selection::collapsed(Position::new(b, new_off));
@@ -85,7 +95,44 @@ impl SlotDocument {
             return EditOutcome::mutated(trigger_fired);
         }
 
-        // Multi-line insertion: preserve CodeBlock language on continuation lines 2..N.
+        // Multi-line insertion inside a TableRow flattens newlines/tabs into spaces to preserve columns.
+        if matches!(
+            self.blocks[self.selection.head.block].kind,
+            BlockKind::TableRow { .. }
+        ) {
+            let b = self.selection.head.block;
+            let flat: String = text
+                .chars()
+                .map(|c| {
+                    if matches!(c, '\n' | '\r' | '\t') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
+            let rr = self.blocks[b].expand_range_for_atomic_ranges(off..off);
+            self.blocks[b].text.replace_range(rr.clone(), &flat);
+            self.blocks[b].update_atomic_ranges_for_replace(rr.clone(), flat.len());
+            self.blocks[b].update_spans_for_replace(
+                rr.clone(),
+                flat.len(),
+                InlineMarks::NONE,
+                None,
+            );
+            self.recompute_block_counts(b);
+            let new_off = clamp_to_grapheme_boundary(&self.blocks[b].text, rr.start + flat.len());
+            self.selection = Selection::collapsed(Position::new(b, new_off));
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            self.sync_active_marks();
+            return EditOutcome::mutated(false);
+        }
+
+        // Multi-line insertion: preserve CodeBlock/MathBlock/HtmlBlock continuation on lines 2..N.
         let mut cur_block = self.selection.head.block;
         let mut cur_off =
             clamp_to_grapheme_boundary(&self.blocks[cur_block].text, self.selection.head.offset);
@@ -93,6 +140,8 @@ impl SlotDocument {
             BlockKind::CodeBlock { language } => BlockKind::CodeBlock {
                 language: language.clone(),
             },
+            BlockKind::MathBlock => BlockKind::MathBlock,
+            BlockKind::HtmlBlock => BlockKind::HtmlBlock,
             _ => BlockKind::Paragraph,
         };
         for (i, part) in lines.iter().enumerate() {
@@ -105,9 +154,9 @@ impl SlotDocument {
                 if self.blocks[cur_block].kind == BlockKind::HorizontalRule {
                     self.blocks[cur_block].kind = BlockKind::Paragraph;
                 }
-                let rr = self.blocks[cur_block].expand_range_for_footnote_refs(cur_off..cur_off);
+                let rr = self.blocks[cur_block].expand_range_for_atomic_ranges(cur_off..cur_off);
                 self.blocks[cur_block].text.replace_range(rr.clone(), part);
-                self.blocks[cur_block].update_footnote_refs_for_replace(rr.clone(), part.len());
+                self.blocks[cur_block].update_atomic_ranges_for_replace(rr.clone(), part.len());
                 self.blocks[cur_block].update_spans_for_replace(
                     rr.clone(),
                     part.len(),
@@ -152,6 +201,10 @@ impl SlotDocument {
         if normalized.is_empty()
             || normalized.len() > crate::MAX_MARKDOWN_PASTE_BYTES
             || self.is_in_code_for_paste()
+            || matches!(
+                self.blocks[self.selection.head.block].kind,
+                BlockKind::TableRow { .. }
+            )
         {
             return self.insert_normalized_internal(&normalized, false, true);
         }
@@ -164,8 +217,10 @@ impl SlotDocument {
             autolink_block_bare_urls(block);
         }
 
-        // Exact post-edit MAX_DOC_BYTES enforcement via atomic rollback when near the cap.
-        let worst_extra = normalized.len().saturating_mul(2).saturating_add(64);
+        // Exact post-edit MAX_DOC_BYTES enforcement via atomic rollback, accounting for expanded refs/images.
+        let worst_extra = Self::estimate_blocks_bytes(&parsed)
+            .max(normalized.len().saturating_mul(2))
+            .saturating_add(64);
         let edit = self.begin_checked_edit(worst_extra);
         self.marked_range = None;
         self.delete_selection_no_undo();
@@ -180,9 +235,11 @@ impl SlotDocument {
             let mut rt = Block::new(BlockKind::Paragraph, &self.blocks[b].text[off..]);
             rt.spans = self.blocks[b].slice_spans(off..len);
             rt.footnote_refs = self.blocks[b].slice_footnote_refs(off..len);
+            rt.images = self.blocks[b].slice_images(off..len);
+            rt.emojis = self.blocks[b].slice_emojis(off..len);
             rt.normalize_spans();
             self.blocks[b].text.truncate(off);
-            self.blocks[b].update_footnote_refs_for_replace(off..len, 0);
+            self.blocks[b].update_atomic_ranges_for_replace(off..len, 0);
             self.blocks[b].update_spans_for_replace(off..len, 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
             Some(rt)
@@ -232,8 +289,8 @@ impl SlotDocument {
 
         let caret_pos = Position::new(last_idx, self.blocks[last_idx].text.len());
         if let Some(rt) = right_part {
-            if self.blocks[last_idx].kind == BlockKind::HorizontalRule
-                || matches!(self.blocks[last_idx].kind, BlockKind::CodeBlock { .. })
+            if self.blocks[last_idx].kind.is_raw_text()
+                || matches!(self.blocks[last_idx].kind, BlockKind::TableRow { .. })
             {
                 let mut trailing = rt;
                 trailing.recompute_counts();
@@ -246,6 +303,7 @@ impl SlotDocument {
             }
         }
 
+        self.repair_structural_invariants();
         self.selection = Selection::collapsed(caret_pos);
         if !self.commit_or_rollback(edit) {
             return EditOutcome::limit_exceeded();
@@ -303,6 +361,105 @@ impl SlotDocument {
             return EditOutcome::mutated(true);
         }
 
+        // Math block trigger: `$$` + Enter on a plain paragraph.
+        if self.blocks[b].kind == BlockKind::Paragraph && self.blocks[b].text.trim() == "$$" {
+            self.push_secondary_undo(&mut edit);
+            self.blocks[b].kind = BlockKind::MathBlock;
+            self.blocks[b].clear_content();
+            self.recompute_block_counts(b);
+            self.selection = Selection::collapsed(Position::new(b, 0));
+            self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            return EditOutcome::mutated(true);
+        }
+
+        // Closing `$$` + Enter exits a MathBlock back to Paragraph.
+        if self.blocks[b].kind == BlockKind::MathBlock && self.blocks[b].text.trim() == "$$" {
+            self.push_secondary_undo(&mut edit);
+            self.blocks[b].kind = BlockKind::Paragraph;
+            self.blocks[b].clear_content();
+            self.recompute_block_counts(b);
+            self.selection = Selection::collapsed(Position::new(b, 0));
+            self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            return EditOutcome::mutated(true);
+        }
+
+        // Table live trigger: delimiter row (`| --- | --- |`) + Enter below a pipe Paragraph.
+        if self.blocks[b].kind == BlockKind::Paragraph
+            && b > 0
+            && self.blocks[b - 1].kind == BlockKind::Paragraph
+            && crate::markdown::parse_block::parse_table_delimiter_row(&self.blocks[b].text)
+                .is_some()
+        {
+            let combined = format!("{}\n{}", self.blocks[b - 1].text, self.blocks[b].text);
+            let parsed_tbl = from_markdown(&combined);
+            if parsed_tbl.len() == 1
+                && let BlockKind::TableRow { ref alignments, .. } = parsed_tbl[0].kind
+            {
+                let empty_body = Block::new(
+                    BlockKind::TableRow {
+                        is_header: false,
+                        alignments: alignments.clone(),
+                    },
+                    "",
+                );
+                self.push_secondary_undo(&mut edit);
+                self.blocks[b - 1] = parsed_tbl.into_iter().next().unwrap();
+                self.blocks[b] = empty_body;
+                self.total_words = self.blocks.iter().map(|blk| blk.word_count).sum();
+                self.total_chars = self.blocks.iter().map(|blk| blk.char_count).sum();
+                self.selection = Selection::collapsed(Position::new(b, 0));
+                self.active_marks = InlineMarks::NONE;
+                if !self.commit_or_rollback(edit) {
+                    return EditOutcome::limit_exceeded();
+                }
+                self.dirty = true;
+                return EditOutcome::mutated(true);
+            }
+        }
+
+        // TableRow Enter: empty row exits to Paragraph; non-empty inserts a new empty body TableRow below.
+        if let BlockKind::TableRow { ref alignments, .. } = self.blocks[b].kind {
+            let aligns = alignments.clone();
+            if self.blocks[b].text.bytes().all(|ch| ch == b'\t') {
+                self.blocks[b].kind = BlockKind::Paragraph;
+                self.blocks[b].clear_content();
+                self.recompute_block_counts(b);
+                self.repair_structural_invariants();
+                self.selection = Selection::collapsed(Position::new(b, 0));
+                self.active_marks = InlineMarks::NONE;
+                if !self.commit_or_rollback(edit) {
+                    return EditOutcome::limit_exceeded();
+                }
+                self.dirty = true;
+                return EditOutcome::mutated(false);
+            }
+            let new_row = Block::new(
+                BlockKind::TableRow {
+                    is_header: false,
+                    alignments: aligns,
+                },
+                "",
+            );
+            self.total_words += new_row.word_count;
+            self.total_chars += new_row.char_count;
+            self.blocks.insert(b + 1, new_row);
+            self.selection = Selection::collapsed(Position::new(b + 1, 0));
+            self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            return EditOutcome::mutated(false);
+        }
+
         // Horizontal rule trigger: `---` + Enter on a plain paragraph
         if self.blocks[b].kind == BlockKind::Paragraph && self.blocks[b].text == "---" {
             // Push second undo snapshot so Ctrl+Z once reverts HR back to `---`.
@@ -320,15 +477,33 @@ impl SlotDocument {
             return EditOutcome::mutated(true);
         }
 
-        // Empty list/checklist/blockquote item exits the block back to Paragraph.
+        // Empty nested blockquote decrements depth by 1 before exiting to Paragraph.
+        if self.blocks[b].text.is_empty()
+            && let BlockKind::Blockquote { depth } = self.blocks[b].kind
+            && depth > 1
+        {
+            self.blocks[b].kind = BlockKind::Blockquote { depth: depth - 1 };
+            self.selection = Selection::collapsed(Position::new(b, 0));
+            self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            return EditOutcome::mutated(false);
+        }
+
+        // Empty list/checklist/blockquote/callout/html item exits the block back to Paragraph.
         if self.blocks[b].text.is_empty()
             && matches!(
                 self.blocks[b].kind,
                 BlockKind::BulletList { .. }
                     | BlockKind::NumberedList { .. }
                     | BlockKind::Checklist { .. }
-                    | BlockKind::Blockquote
+                    | BlockKind::Blockquote { .. }
+                    | BlockKind::Callout { .. }
                     | BlockKind::DefinitionDesc
+                    | BlockKind::FootnoteCont { .. }
+                    | BlockKind::HtmlBlock
             )
         {
             self.blocks[b].kind = BlockKind::Paragraph;
@@ -360,13 +535,37 @@ impl SlotDocument {
     }
 
     pub fn insert_soft_break(&mut self) -> EditOutcome {
-        // Inside flat-block model, Shift+Enter inserts a clean paragraph continuation without spawning list markers.
+        let (sel_start, _) = self.selection.ordered();
+        if matches!(
+            self.blocks[sel_start.block].kind,
+            BlockKind::TableRow { .. }
+        ) {
+            return self.insert_newline();
+        }
         let edit = self.begin_checked_edit(crate::MAX_URL_BYTES.saturating_add(64));
         self.marked_range = None;
         self.delete_selection_no_undo();
         let b = self.selection.head.block;
         let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
-        self.split_block_at(b, off, BlockKind::Paragraph);
+        let next_kind = match &self.blocks[b].kind {
+            BlockKind::FootnoteDef { id } | BlockKind::FootnoteCont { id } => {
+                BlockKind::FootnoteCont { id: id.clone() }
+            }
+            BlockKind::Callout { kind } => BlockKind::Callout { kind: *kind },
+            BlockKind::Blockquote { depth } => BlockKind::Blockquote { depth: *depth },
+            _ => BlockKind::Paragraph,
+        };
+        let set_hb = self.blocks[b].kind.allows_hard_break()
+            && !matches!(
+                self.blocks[b].kind,
+                BlockKind::FootnoteDef { .. } | BlockKind::FootnoteCont { .. }
+            )
+            && off > 0;
+        self.split_block_at(b, off, next_kind);
+        if set_hb {
+            self.blocks[b].hard_break = true;
+        }
+        self.repair_structural_invariants();
         self.selection = Selection::collapsed(Position::new(b + 1, 0));
         self.active_marks = InlineMarks::NONE;
         if !self.commit_or_rollback(edit) {
@@ -385,6 +584,7 @@ impl SlotDocument {
             if full_doc {
                 self.blocks[0].kind = BlockKind::Paragraph;
             }
+            self.repair_structural_invariants();
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome::mutated(false);
@@ -403,20 +603,45 @@ impl SlotDocument {
         }
 
         if off > 0 {
+            if matches!(self.blocks[b].kind, BlockKind::TableRow { .. })
+                && self.blocks[b].text.as_bytes().get(off - 1) == Some(&b'\t')
+            {
+                // Never delete `\t` cell delimiter; jump to end of previous cell instead.
+                self.selection = Selection::collapsed(Position::new(b, off - 1));
+                self.sync_active_marks();
+                return EditOutcome::unchanged();
+            }
             let mut prev = prev_grapheme_boundary(&self.blocks[b].text, off);
-            if let Some(r) = self.blocks[b].footnote_ref_containing_strict(prev) {
-                prev = r.range.start;
+            if let Some(r) = self.blocks[b].atomic_range_containing_strict(prev) {
+                prev = r.start;
             }
             self.push_undo();
             self.marked_range = None;
             self.blocks[b].text.replace_range(prev..off, "");
-            self.blocks[b].update_footnote_refs_for_replace(prev..off, 0);
+            self.blocks[b].update_atomic_ranges_for_replace(prev..off, 0);
             self.blocks[b].update_spans_for_replace(prev..off, 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
+            self.repair_structural_invariants();
             self.selection = Selection::collapsed(Position::new(b, prev));
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome::mutated(false);
+        }
+
+        // At column 0 of TableRow: only demote when all cells are empty.
+        if matches!(self.blocks[b].kind, BlockKind::TableRow { .. }) {
+            if self.blocks[b].text.bytes().all(|ch| ch == b'\t') {
+                self.push_undo();
+                self.marked_range = None;
+                self.blocks[b].kind = BlockKind::Paragraph;
+                self.blocks[b].clear_content();
+                self.recompute_block_counts(b);
+                self.repair_structural_invariants();
+                self.dirty = true;
+                self.sync_active_marks();
+                return EditOutcome::mutated(false);
+            }
+            return EditOutcome::unchanged();
         }
 
         // At column 0: demote formatted block to Paragraph before merging upward.
@@ -434,14 +659,18 @@ impl SlotDocument {
                     indent: indent - 1,
                     checked,
                 },
+                BlockKind::Blockquote { depth } if depth > 1 => {
+                    BlockKind::Blockquote { depth: depth - 1 }
+                }
                 _ => BlockKind::Paragraph,
             };
+            self.repair_structural_invariants();
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome::mutated(false);
         }
 
-        if b == 0 {
+        if b == 0 || matches!(self.blocks[b - 1].kind, BlockKind::TableRow { .. }) {
             return EditOutcome::unchanged();
         }
 
@@ -457,6 +686,7 @@ impl SlotDocument {
             self.recompute_block_counts(b - 1);
             self.selection = Selection::collapsed(Position::new(b - 1, join_off));
         }
+        self.repair_structural_invariants();
         self.dirty = true;
         self.sync_active_marks();
         EditOutcome::mutated(false)
@@ -471,6 +701,7 @@ impl SlotDocument {
             if full_doc {
                 self.blocks[0].kind = BlockKind::Paragraph;
             }
+            self.repair_structural_invariants();
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome::mutated(false);
@@ -488,19 +719,35 @@ impl SlotDocument {
         }
 
         if off < self.blocks[b].text.len() {
+            if matches!(self.blocks[b].kind, BlockKind::TableRow { .. })
+                && self.blocks[b].text.as_bytes().get(off) == Some(&b'\t')
+            {
+                // Never delete `\t` cell delimiter; jump to start of next cell instead.
+                self.selection = Selection::collapsed(Position::new(b, off + 1));
+                self.sync_active_marks();
+                return EditOutcome::unchanged();
+            }
             let mut next = next_grapheme_boundary(&self.blocks[b].text, off);
-            if let Some(r) = self.blocks[b].footnote_ref_containing_strict(next) {
-                next = r.range.end;
+            if let Some(r) = self.blocks[b].atomic_range_containing_strict(next) {
+                next = r.end;
             }
             self.push_undo();
             self.marked_range = None;
             self.blocks[b].text.replace_range(off..next, "");
-            self.blocks[b].update_footnote_refs_for_replace(off..next, 0);
+            self.blocks[b].update_atomic_ranges_for_replace(off..next, 0);
             self.blocks[b].update_spans_for_replace(off..next, 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
+            self.repair_structural_invariants();
             self.dirty = true;
             self.sync_active_marks();
             return EditOutcome::mutated(false);
+        }
+
+        if matches!(self.blocks[b].kind, BlockKind::TableRow { .. })
+            || (b + 1 < self.blocks.len()
+                && matches!(self.blocks[b + 1].kind, BlockKind::TableRow { .. }))
+        {
+            return EditOutcome::unchanged();
         }
 
         if b + 1 >= self.blocks.len() {
@@ -516,6 +763,7 @@ impl SlotDocument {
             self.blocks[b].append_from(&next_block);
             self.recompute_block_counts(b);
         }
+        self.repair_structural_invariants();
         self.dirty = true;
         self.sync_active_marks();
         EditOutcome::mutated(false)
@@ -530,7 +778,14 @@ impl SlotDocument {
         if off == 0 {
             return self.backspace();
         }
-        let prev = prev_word_boundary(&self.blocks[b].text, off);
+        let mut prev = prev_word_boundary(&self.blocks[b].text, off);
+        if matches!(self.blocks[b].kind, BlockKind::TableRow { .. }) {
+            let cell = self.blocks[b].table_cell_range_at(off);
+            if off == cell.start {
+                return EditOutcome::unchanged();
+            }
+            prev = prev.max(cell.start);
+        }
         self.push_undo();
         self.marked_range = None;
         self.selection = Selection {
@@ -552,7 +807,14 @@ impl SlotDocument {
         if off >= self.blocks[b].text.len() {
             return self.delete();
         }
-        let next = next_word_boundary(&self.blocks[b].text, off);
+        let mut next = next_word_boundary(&self.blocks[b].text, off);
+        if matches!(self.blocks[b].kind, BlockKind::TableRow { .. }) {
+            let cell = self.blocks[b].table_cell_range_at(off);
+            if off == cell.end {
+                return EditOutcome::unchanged();
+            }
+            next = next.min(cell.end);
+        }
         self.push_undo();
         self.marked_range = None;
         self.selection = Selection {
@@ -571,10 +833,7 @@ impl SlotDocument {
 
     pub fn toggle_mark_checked(&mut self, mark: InlineMarks) -> EditOutcome {
         if self.selection.is_collapsed()
-            && matches!(
-                self.blocks[self.selection.head.block].kind,
-                BlockKind::CodeBlock { .. }
-            )
+            && self.blocks[self.selection.head.block].kind.is_raw_text()
         {
             return EditOutcome::unchanged();
         }
@@ -666,16 +925,11 @@ impl SlotDocument {
         if self.selection.is_collapsed() {
             let b = self.selection.head.block;
             let off = clamp_to_grapheme_boundary(&self.blocks[b].text, self.selection.head.offset);
-            let inside_inline_code = self.active_marks.contains(InlineMarks::CODE)
+            let inside_exclusive = self.active_marks.is_exclusive()
                 || self.blocks[b].spans.iter().any(|sp| {
-                    sp.marks.contains(InlineMarks::CODE)
-                        && off > sp.range.start
-                        && off < sp.range.end
+                    sp.marks.is_exclusive() && off > sp.range.start && off < sp.range.end
                 });
-            if matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
-                || self.blocks[b].kind == BlockKind::HorizontalRule
-                || inside_inline_code
-            {
+            if self.blocks[b].kind.is_raw_text() || inside_exclusive {
                 return ApplyLinkOutcome::NotAllowedInContext;
             }
             if let Some(link_range) = enclosing_link_range(&self.blocks[b], off) {
@@ -691,7 +945,7 @@ impl SlotDocument {
             let edit = self.begin_checked_edit(trimmed.len().saturating_mul(2).saturating_add(16));
             self.marked_range = None;
             self.blocks[b].text.insert_str(off, trimmed);
-            self.blocks[b].update_footnote_refs_for_replace(off..off, trimmed.len());
+            self.blocks[b].update_atomic_ranges_for_replace(off..off, trimmed.len());
             self.blocks[b].update_spans_for_replace(
                 off..off,
                 trimmed.len(),
@@ -719,9 +973,7 @@ impl SlotDocument {
             .enumerate()
             .map(|(i, blk)| (start.block + i, blk))
         {
-            if block.kind == BlockKind::HorizontalRule
-                || matches!(block.kind, BlockKind::CodeBlock { .. })
-            {
+            if block.kind.is_raw_text() {
                 continue;
             }
             let seg_start = if b == start.block { start.offset } else { 0 };
@@ -746,6 +998,9 @@ impl SlotDocument {
     }
 
     pub fn toggle_block_kind_checked(&mut self, target: BlockKind) -> EditOutcome {
+        if matches!(target, BlockKind::TableRow { .. }) {
+            return EditOutcome::unchanged();
+        }
         let (start, end) = self.selection.ordered();
         let all_match =
             (start.block..=end.block).all(|b| same_block_family(&self.blocks[b].kind, &target));
@@ -760,12 +1015,16 @@ impl SlotDocument {
                 block.kind = BlockKind::Paragraph;
             } else {
                 block.kind = target.clone();
-                if matches!(block.kind, BlockKind::CodeBlock { .. }) {
+                if block.kind.is_raw_text() {
                     block.spans.clear();
                     block.footnote_refs.clear();
+                    block.images.clear();
+                    block.emojis.clear();
+                    block.hard_break = false;
                 }
             }
         }
+        self.repair_structural_invariants();
         if !self.commit_or_rollback(edit) {
             return EditOutcome::limit_exceeded();
         }
@@ -818,14 +1077,54 @@ impl SlotDocument {
     pub fn indent_checked(&mut self) -> EditOutcome {
         self.marked_range = None;
         let (start, end) = self.selection.ordered();
+        // TableRow Tab: navigate to next cell, or next row's cell 0, or append a new body row.
+        if start.block == end.block
+            && let BlockKind::TableRow { ref alignments, .. } = self.blocks[start.block].kind
+        {
+            let b = start.block;
+            let aligns = alignments.clone();
+            let cell = self.blocks[b].table_cell_range_at(self.selection.head.offset);
+            if cell.end < self.blocks[b].text.len() {
+                self.set_cursor(Position::new(b, cell.end + 1), false);
+                return EditOutcome::unchanged();
+            }
+            if b + 1 < self.blocks.len()
+                && matches!(self.blocks[b + 1].kind, BlockKind::TableRow { .. })
+            {
+                self.set_cursor(Position::new(b + 1, 0), false);
+                return EditOutcome::unchanged();
+            }
+            let edit = self.begin_checked_edit(aligns.len().saturating_mul(8));
+            let new_row = Block::new(
+                BlockKind::TableRow {
+                    is_header: false,
+                    alignments: aligns,
+                },
+                "",
+            );
+            self.total_words += new_row.word_count;
+            self.total_chars += new_row.char_count;
+            self.blocks.insert(b + 1, new_row);
+            self.selection = Selection::collapsed(Position::new(b + 1, 0));
+            self.active_marks = InlineMarks::NONE;
+            if !self.commit_or_rollback(edit) {
+                return EditOutcome::limit_exceeded();
+            }
+            self.dirty = true;
+            return EditOutcome::mutated(false);
+        }
         let can_indent = (start.block..=end.block).any(|b| match self.blocks[b].kind {
             BlockKind::BulletList { indent }
             | BlockKind::NumberedList { indent }
             | BlockKind::Checklist { indent, .. } => indent < MAX_LIST_INDENT,
+            BlockKind::Blockquote { depth } => depth < crate::MAX_BLOCKQUOTE_DEPTH,
             _ => false,
         });
-        let any_list = (start.block..=end.block).any(|b| self.blocks[b].kind.is_list());
-        if any_list {
+        let any_indentable = (start.block..=end.block).any(|b| {
+            self.blocks[b].kind.is_list()
+                || matches!(self.blocks[b].kind, BlockKind::Blockquote { .. })
+        });
+        if any_indentable {
             if !can_indent {
                 return EditOutcome::unchanged();
             }
@@ -844,6 +1143,9 @@ impl SlotDocument {
                             checked,
                         };
                     }
+                    BlockKind::Blockquote { depth } if depth < crate::MAX_BLOCKQUOTE_DEPTH => {
+                        block.kind = BlockKind::Blockquote { depth: depth + 1 };
+                    }
                     _ => {}
                 }
             }
@@ -859,9 +1161,30 @@ impl SlotDocument {
     pub fn outdent(&mut self) -> bool {
         self.marked_range = None;
         let (start, end) = self.selection.ordered();
-        let changed = self.blocks[start.block..=end.block]
-            .iter()
-            .any(|blk| blk.kind.indent() > 0 || blk.text.starts_with("  "));
+        // TableRow Shift+Tab: navigate to previous cell (or previous row's last cell).
+        if start.block == end.block
+            && matches!(self.blocks[start.block].kind, BlockKind::TableRow { .. })
+        {
+            let b = start.block;
+            let cell = self.blocks[b].table_cell_range_at(self.selection.head.offset);
+            if cell.start > 0 {
+                let prev_cell = self.blocks[b].table_cell_range_at(cell.start - 1);
+                self.set_cursor(Position::new(b, prev_cell.start), false);
+                return false;
+            }
+            if b > 0 && matches!(self.blocks[b - 1].kind, BlockKind::TableRow { .. }) {
+                let last_len = self.blocks[b - 1].text.len();
+                let prev_cell = self.blocks[b - 1].table_cell_range_at(last_len);
+                self.set_cursor(Position::new(b - 1, prev_cell.start), false);
+                return false;
+            }
+            return false;
+        }
+        let changed = self.blocks[start.block..=end.block].iter().any(|blk| {
+            blk.kind.indent() > 0
+                || matches!(blk.kind, BlockKind::Blockquote { depth } if depth > 1)
+                || blk.text.starts_with("  ")
+        });
         if !changed {
             return false;
         }
@@ -880,10 +1203,13 @@ impl SlotDocument {
                         checked,
                     };
                 }
+                BlockKind::Blockquote { depth } if depth > 1 => {
+                    self.blocks[b].kind = BlockKind::Blockquote { depth: depth - 1 };
+                }
                 _ => {
                     if self.blocks[b].text.starts_with("  ") {
                         self.blocks[b].text.replace_range(0..2, "");
-                        self.blocks[b].update_footnote_refs_for_replace(0..2, 0);
+                        self.blocks[b].update_atomic_ranges_for_replace(0..2, 0);
                         self.blocks[b].update_spans_for_replace(0..2, 0, InlineMarks::NONE, None);
                         self.recompute_block_counts(b);
                         if self.selection.anchor.block == b {
@@ -912,6 +1238,7 @@ impl SlotDocument {
         self.marked_range = None;
         let above = self.blocks.remove(start.block - 1);
         self.blocks.insert(end.block, above);
+        self.repair_structural_invariants();
         self.selection.anchor.block -= 1;
         self.selection.head.block -= 1;
         self.dirty = true;
@@ -927,6 +1254,7 @@ impl SlotDocument {
         self.marked_range = None;
         let below = self.blocks.remove(end.block + 1);
         self.blocks.insert(start.block, below);
+        self.repair_structural_invariants();
         self.selection.anchor.block += 1;
         self.selection.head.block += 1;
         self.dirty = true;
@@ -945,6 +1273,7 @@ impl SlotDocument {
             self.total_words = 0;
             self.total_chars = 0;
         }
+        self.repair_structural_invariants();
         let target = start.block.min(self.blocks.len() - 1);
         self.selection = Selection::collapsed(Position::new(target, 0));
         self.dirty = true;
@@ -970,13 +1299,14 @@ impl SlotDocument {
     fn is_in_code_for_paste(&self) -> bool {
         if self.selection.is_collapsed() {
             let b = self.selection.head.block;
-            return matches!(self.blocks[b].kind, BlockKind::CodeBlock { .. })
-                || self.active_marks.contains(InlineMarks::CODE);
+            return self.blocks[b].kind.is_raw_text() || self.active_marks.is_exclusive();
         }
         let (start, end) = self.selection.ordered();
-        matches!(self.blocks[start.block].kind, BlockKind::CodeBlock { .. })
-            || matches!(self.blocks[end.block].kind, BlockKind::CodeBlock { .. })
+        self.blocks[start.block].kind.is_raw_text()
+            || self.blocks[end.block].kind.is_raw_text()
             || self.selection_fully_has_mark(start, end, InlineMarks::CODE)
+            || self.selection_fully_has_mark(start, end, InlineMarks::MATH)
+            || self.selection_fully_has_mark(start, end, InlineMarks::RAW_HTML)
     }
 
     fn is_selection_in_code_or_hr_only(&self) -> bool {
@@ -988,9 +1318,7 @@ impl SlotDocument {
             .take(end.block + 1)
             .skip(start.block)
         {
-            if matches!(blk.kind, BlockKind::CodeBlock { .. })
-                || blk.kind == BlockKind::HorizontalRule
-            {
+            if blk.kind.is_raw_text() {
                 continue;
             }
             let s = if b == start.block { start.offset } else { 0 };

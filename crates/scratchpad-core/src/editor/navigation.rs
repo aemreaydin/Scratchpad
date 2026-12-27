@@ -1,5 +1,5 @@
 use super::{LineAffinity, MatchSpan, Position, Selection, SlotDocument, VisualLayout};
-use crate::markdown::{serialize_inline_with_footnotes, to_markdown};
+use crate::markdown::{serialize_inline_with_atoms, to_markdown};
 use crate::model::{
     Block, clamp_to_grapheme_boundary, next_grapheme_boundary, next_word_boundary,
     prev_grapheme_boundary, prev_word_boundary, word_range_at,
@@ -46,7 +46,16 @@ impl SlotDocument {
 
     pub fn word_range_at(&self, pos: Position) -> (Position, Position) {
         let clamped = self.clamp_position(pos);
-        let (lo, hi) = word_range_at(&self.blocks[clamped.block].text, clamped.offset);
+        let blk = &self.blocks[clamped.block];
+        if matches!(blk.kind, crate::model::BlockKind::TableRow { .. }) {
+            let cell = blk.table_cell_range_at(clamped.offset);
+            let (lo, hi) = word_range_at(&blk.text[cell.clone()], clamped.offset - cell.start);
+            return (
+                Position::new(clamped.block, cell.start + lo),
+                Position::new(clamped.block, cell.start + hi),
+            );
+        }
+        let (lo, hi) = word_range_at(&blk.text, clamped.offset);
         (
             Position::new(clamped.block, lo),
             Position::new(clamped.block, hi),
@@ -99,8 +108,8 @@ impl SlotDocument {
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
             let mut off = prev_grapheme_boundary(&self.blocks[pos.block].text, pos.offset);
-            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
-                off = r.range.start;
+            if let Some(r) = self.blocks[pos.block].atomic_range_containing_strict(off) {
+                off = r.start;
             }
             Position::new(pos.block, off)
         } else if pos.block > 0 {
@@ -122,8 +131,8 @@ impl SlotDocument {
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
             let mut off = next_grapheme_boundary(&self.blocks[pos.block].text, pos.offset);
-            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
-                off = r.range.end;
+            if let Some(r) = self.blocks[pos.block].atomic_range_containing_strict(off) {
+                off = r.end;
             }
             Position::new(pos.block, off)
         } else if pos.block + 1 < self.blocks.len() {
@@ -138,8 +147,8 @@ impl SlotDocument {
         let pos = self.selection.head;
         let target = if pos.offset > 0 {
             let mut off = prev_word_boundary(&self.blocks[pos.block].text, pos.offset);
-            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
-                off = r.range.start;
+            if let Some(r) = self.blocks[pos.block].atomic_range_containing_strict(off) {
+                off = r.start;
             }
             Position::new(pos.block, off)
         } else if pos.block > 0 {
@@ -156,8 +165,8 @@ impl SlotDocument {
         let block_len = self.blocks[pos.block].text.len();
         let target = if pos.offset < block_len {
             let mut off = next_word_boundary(&self.blocks[pos.block].text, pos.offset);
-            if let Some(r) = self.blocks[pos.block].footnote_ref_containing_strict(off) {
-                off = r.range.end;
+            if let Some(r) = self.blocks[pos.block].atomic_range_containing_strict(off) {
+                off = r.end;
             }
             Position::new(pos.block, off)
         } else if pos.block + 1 < self.blocks.len() {
@@ -194,11 +203,40 @@ impl SlotDocument {
     }
 
     pub fn move_line_start(&mut self, extend: bool) {
-        self.set_cursor(Position::new(self.selection.head.block, 0), extend);
+        let pos = self.selection.head;
+        let b = pos.block;
+        if matches!(
+            self.blocks[b].kind,
+            crate::model::BlockKind::TableRow { .. }
+        ) {
+            let cell = self.blocks[b].table_cell_range_at(pos.offset);
+            let target = if pos.offset > cell.start {
+                cell.start
+            } else {
+                0
+            };
+            self.set_cursor(Position::new(b, target), extend);
+            return;
+        }
+        self.set_cursor(Position::new(b, 0), extend);
     }
 
     pub fn move_line_end(&mut self, extend: bool) {
-        let b = self.selection.head.block;
+        let pos = self.selection.head;
+        let b = pos.block;
+        if matches!(
+            self.blocks[b].kind,
+            crate::model::BlockKind::TableRow { .. }
+        ) {
+            let cell = self.blocks[b].table_cell_range_at(pos.offset);
+            let target = if pos.offset < cell.end {
+                cell.end
+            } else {
+                self.blocks[b].text.len()
+            };
+            self.set_cursor(Position::new(b, target), extend);
+            return;
+        }
         self.set_cursor(Position::new(b, self.blocks[b].text.len()), extend);
     }
 
@@ -230,11 +268,27 @@ impl SlotDocument {
     }
 
     pub fn move_line_start_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let pos = self.selection.head;
+        if matches!(
+            self.blocks[pos.block].kind,
+            crate::model::BlockKind::TableRow { .. }
+        ) {
+            self.move_line_start(extend);
+            return;
+        }
         let next = layout.visual_line_start(self.visual_caret());
         self.set_cursor_with_affinity(next.position, extend, next.affinity);
     }
 
     pub fn move_line_end_visual(&mut self, extend: bool, layout: &dyn VisualLayout) {
+        let pos = self.selection.head;
+        if matches!(
+            self.blocks[pos.block].kind,
+            crate::model::BlockKind::TableRow { .. }
+        ) {
+            self.move_line_end(extend);
+            return;
+        }
         let next = layout.visual_line_end(self.visual_caret());
         self.set_cursor_with_affinity(next.position, extend, next.affinity);
     }
@@ -258,11 +312,24 @@ impl SlotDocument {
             let slice_text = &b.text[start.offset..end.offset];
             let slice_spans = b.slice_spans(start.offset..end.offset);
             let slice_fns = b.slice_footnote_refs(start.offset..end.offset);
-            if slice_spans.is_empty() && slice_fns.is_empty() {
+            let slice_imgs = b.slice_images(start.offset..end.offset);
+            let slice_ems = b.slice_emojis(start.offset..end.offset);
+            if slice_spans.is_empty()
+                && slice_fns.is_empty()
+                && slice_imgs.is_empty()
+                && slice_ems.is_empty()
+            {
                 return Some(slice_text.to_owned());
             }
             let mut out = String::new();
-            serialize_inline_with_footnotes(slice_text, &slice_spans, &slice_fns, &mut out);
+            serialize_inline_with_atoms(
+                slice_text,
+                &slice_spans,
+                &slice_fns,
+                &slice_imgs,
+                &slice_ems,
+                &mut out,
+            );
             return Some(out);
         }
         let mut sub_blocks = Vec::new();
@@ -280,6 +347,8 @@ impl SlotDocument {
             let mut blk = Block::new(block.kind.clone(), &block.text[seg_s..seg_e]);
             blk.spans = block.slice_spans(seg_s..seg_e);
             blk.footnote_refs = block.slice_footnote_refs(seg_s..seg_e);
+            blk.images = block.slice_images(seg_s..seg_e);
+            blk.emojis = block.slice_emojis(seg_s..seg_e);
             blk.normalize_spans();
             sub_blocks.push(blk);
         }
