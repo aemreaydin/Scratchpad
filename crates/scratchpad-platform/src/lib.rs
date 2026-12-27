@@ -785,9 +785,212 @@ pub fn is_allowed_external_url(url: &str) -> bool {
     false
 }
 
+fn is_windows_reserved_device_stem(stem: &str) -> bool {
+    let upper = stem.to_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM0"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "COM\u{00B9}"
+            | "COM\u{00B2}"
+            | "COM\u{00B3}"
+            | "LPT0"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "LPT\u{00B9}"
+            | "LPT\u{00B2}"
+            | "LPT\u{00B3}"
+    )
+}
+
+fn is_reparse_or_symlink(path: &std::path::Path) -> Result<bool, PlatformError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| PlatformError::Os {
+        op: "validate_safe_local_image_path",
+        detail: e.to_string(),
+    })?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        Ok(meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
+/// Validates a relative local image path against `base_dir`, enforcing lexical safety,
+/// strict containment inside canonical `base_dir`, and zero symlinks/junctions/reparse points
+/// on any relative path component.
+pub fn validate_safe_local_image_path(
+    base_dir: &std::path::Path,
+    rel_path: &str,
+) -> Result<std::path::PathBuf, PlatformError> {
+    if rel_path.is_empty()
+        || rel_path.len() > MAX_EXTERNAL_URL_BYTES
+        || rel_path.contains(['\0', '\\', ':'])
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{2028}'..='\u{202E}'
+                        | '\u{2060}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+    {
+        return Err(PlatformError::Os {
+            op: "validate_safe_local_image_path",
+            detail: "unsafe local image path".to_owned(),
+        });
+    }
+    let mut last_seg = "";
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(PlatformError::Os {
+                op: "validate_safe_local_image_path",
+                detail: "unsafe path segment".to_owned(),
+            });
+        }
+        let stem = seg.split('.').next().unwrap_or("");
+        if stem.is_empty() || is_windows_reserved_device_stem(stem) {
+            return Err(PlatformError::Os {
+                op: "validate_safe_local_image_path",
+                detail: "reserved device name in image path".to_owned(),
+            });
+        }
+        last_seg = seg;
+    }
+    let Some((_, ext)) = last_seg.rsplit_once('.') else {
+        return Err(PlatformError::Os {
+            op: "validate_safe_local_image_path",
+            detail: "missing image extension".to_owned(),
+        });
+    };
+    if !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp"
+    ) {
+        return Err(PlatformError::Os {
+            op: "validate_safe_local_image_path",
+            detail: "disallowed image extension".to_owned(),
+        });
+    }
+
+    let canon_base = std::fs::canonicalize(base_dir).map_err(|e| PlatformError::Os {
+        op: "validate_safe_local_image_path",
+        detail: e.to_string(),
+    })?;
+    let mut current = canon_base.clone();
+    for seg in rel_path.split('/') {
+        current.push(seg);
+        if is_reparse_or_symlink(&current)? {
+            return Err(PlatformError::Os {
+                op: "validate_safe_local_image_path",
+                detail: "ReparsePointRejected".to_owned(),
+            });
+        }
+    }
+    let canon_target = std::fs::canonicalize(&current).map_err(|e| PlatformError::Os {
+        op: "validate_safe_local_image_path",
+        detail: e.to_string(),
+    })?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(PlatformError::Os {
+            op: "validate_safe_local_image_path",
+            detail: "path escapes base directory".to_owned(),
+        });
+    }
+    let final_meta = std::fs::symlink_metadata(&canon_target).map_err(|e| PlatformError::Os {
+        op: "validate_safe_local_image_path",
+        detail: e.to_string(),
+    })?;
+    if !final_meta.file_type().is_file() {
+        return Err(PlatformError::Os {
+            op: "validate_safe_local_image_path",
+            detail: "image target is not a regular file".to_owned(),
+        });
+    }
+    Ok(canon_target)
+}
+
 #[cfg(test)]
 mod url_tests {
-    use super::is_allowed_external_url;
+    use super::{is_allowed_external_url, validate_safe_local_image_path};
+
+    #[test]
+    fn local_image_path_guard_rejects_traversal_reserved_and_allows_valid_relative() {
+        let dir = std::env::temp_dir().join(format!("scratchpad_img_guard_{}", std::process::id()));
+        let assets = dir.join("assets");
+        let _ = std::fs::create_dir_all(&assets);
+        let pic = assets.join("ok.png");
+        let _ = std::fs::write(&pic, b"\x89PNG\r\n\x1a\n");
+
+        assert!(validate_safe_local_image_path(&dir, "assets/ok.png").is_ok());
+        let fake_dir = assets.join("dir.png");
+        let _ = std::fs::create_dir_all(&fake_dir);
+        assert!(validate_safe_local_image_path(&dir, "assets/dir.png").is_err());
+
+        for bad in [
+            "",
+            "../ok.png",
+            "assets/../../ok.png",
+            "/etc/passwd.png",
+            r"assets\ok.png",
+            "C:/assets/ok.png",
+            "https://example.com/a.png",
+            "assets/CON.png",
+            "assets/COM0.png",
+            "assets/COM\u{00B9}.png",
+            "assets/LPT\u{00B2}.png",
+            "assets/\u{202E}gnp.png",
+            "assets/ok.png:ads",
+            "assets/ok.svg",
+            "assets/ok.png.",
+        ] {
+            assert!(
+                validate_safe_local_image_path(&dir, bad).is_err(),
+                "expected reject for {bad:?}"
+            );
+        }
+        #[cfg(windows)]
+        {
+            let outside = std::env::temp_dir()
+                .join(format!("scratchpad_img_outside_{}.png", std::process::id()));
+            let _ = std::fs::write(&outside, b"\x89PNG\r\n\x1a\n");
+            let link = assets.join("escape.png");
+            if std::os::windows::fs::symlink_file(&outside, &link).is_ok() {
+                assert!(validate_safe_local_image_path(&dir, "assets/escape.png").is_err());
+            }
+            let _ = std::fs::remove_file(&outside);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn allowed_external_url_rejects_whitespace_and_bare_schemes() {

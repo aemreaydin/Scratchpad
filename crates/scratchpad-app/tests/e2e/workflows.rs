@@ -146,7 +146,8 @@ async fn extended_markdown_features_and_pointer_hit_testing(cx: &mut TestAppCont
         assert!(matches!(&blocks[7].kind, BlockKind::CodeBlock { language: Some(l) } if l == "rust"));
         assert!(matches!(&blocks[8].kind, BlockKind::CodeBlock { language: Some(l) } if l == "rust"));
         assert!(matches!(&blocks[9].kind, BlockKind::CodeBlock { language: Some(l) } if l == "rust"));
-        assert_eq!(blocks[10].kind, BlockKind::Paragraph);
+        assert_eq!(blocks[10].kind, BlockKind::CodeBlock { language: None });
+        assert_eq!(blocks[10].text, "```notfence");
         let fn_def_ix = view
             .read(cx)
             .workspace
@@ -399,7 +400,7 @@ async fn all_editing_formatting_tab_and_clipboard_actions_roundtrip_hermetically
         window.press("secondary-shift-.", cx);
         assert_eq!(
             view.read(cx).workspace.active().blocks()[0].kind,
-            BlockKind::Blockquote
+            BlockKind::Blockquote { depth: 1 }
         );
         window.press("secondary-shift-e", cx);
         assert!(matches!(
@@ -409,7 +410,7 @@ async fn all_editing_formatting_tab_and_clipboard_actions_roundtrip_hermetically
         window.press("secondary-z", cx);
         assert_eq!(
             view.read(cx).workspace.active().blocks()[0].kind,
-            BlockKind::Blockquote
+            BlockKind::Blockquote { depth: 1 }
         );
         window.press("secondary-shift-z", cx);
         assert!(matches!(
@@ -1151,4 +1152,153 @@ async fn find_matches_skips_grapheme_splitting_and_sanitizers_hold(cx: &mut Test
         "https://github.com:443/aemreaydin/Scratchpad/releases/tag/v1.0.0",
         false
     ));
+}
+
+#[gpui_kit::test]
+async fn section5_full_markdown_parity_e2e_workflow(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, _controller) = make_shared_hermetic(dir.path());
+    let (handle, view) =
+        open_scratchpad_window(cx, shared.clone(), 740.0, 520.0, false, None).await;
+
+    cx.update_window(handle, |_, window, cx| {
+        let md = [
+            "#### Heading 4",
+            "##### Heading 5",
+            "###### Heading 6",
+            "Setext Title",
+            "===",
+            "foo_bar_baz _italic_ __bold__ $x^2$ :smile: <span>raw</span> ![img](https://example.com/a.png) [ref][r]",
+            "[r]: https://example.com/r",
+            ">> nested quote",
+            "> [!NOTE]",
+            "> Callout body",
+            "[^fn1]: Footnote para 1",
+            "",
+            "    Footnote para 2",
+            "$$",
+            "a^2 + b^2 = c^2",
+            "$$",
+            "<div>",
+            "inert html",
+            "</div>",
+            "| Col A | Col B |",
+            "| :--- | ---: |",
+            "| 1 | 2 |",
+            "hard break line  ",
+            "next line",
+        ]
+        .join("\n");
+
+        view.update(cx, |v, cx| {
+            v.workspace.active_mut().paste_plain_text(&md);
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let doc = view.read(cx).workspace.active();
+        doc.assert_invariants();
+        let ser = doc.to_markdown();
+        assert_eq!(
+            scratchpad_core::to_markdown(&scratchpad_core::from_markdown(&ser)),
+            ser
+        );
+        let plain = doc.to_plain_text();
+        assert!(plain.contains("[NOTE] Callout body"));
+        assert!(plain.contains("Col A | Col B"));
+        assert!(plain.contains("😄"));
+
+        // Verify Heading4..6 keyboard shortcuts
+        view.update(cx, |v, cx| {
+            v.workspace.active_mut().set_cursor(Position::new(0, 0), false);
+            cx.notify();
+        });
+        window.press("secondary-alt-5", cx);
+        assert_eq!(
+            view.read(cx).workspace.active().blocks()[0].kind,
+            BlockKind::Heading(5)
+        );
+        window.press("secondary-alt-6", cx);
+        assert_eq!(
+            view.read(cx).workspace.active().blocks()[0].kind,
+            BlockKind::Heading(6)
+        );
+        window.press("secondary-alt-4", cx);
+        assert_eq!(
+            view.read(cx).workspace.active().blocks()[0].kind,
+            BlockKind::Heading(4)
+        );
+        view.read(cx).workspace.active().assert_invariants();
+
+        // Verify GFM pipe table column alignment (Left, Center, Right) across header + inline code cells
+        let tbl_md = "| Feature | Alignment | Status |\n| :--- | :---: | ---: |\n| Parser | Centered | **Done** |\n| Cell Editing (`Tab`) | Centered | _Verified_ |\n| Escaped Pipe \\| Literal | Centered | `100%` |";
+        view.update(cx, |v, cx| {
+            v.workspace.active_mut().select_all();
+            v.workspace.active_mut().backspace();
+            v.workspace.active_mut().paste_plain_text(tbl_md);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let snap = view.read(cx).last_layout.clone();
+        assert_eq!(snap.blocks.len(), 4);
+        for (row_idx, lob) in snap.blocks.iter().enumerate() {
+            assert_eq!(lob.table_cells.len(), 3, "row {row_idx} should have 3 cells");
+            let c0 = &lob.table_cells[0];
+            let c1 = &lob.table_cells[1];
+            let c2 = &lob.table_cells[2];
+            // Left column starts at left padding with TextAlign::Left
+            assert!(
+                (f32::from(c0.text_origin.x - c0.cell_bounds.left()) - 10.0).abs() < 1.5,
+                "row {row_idx} col 0 not left-aligned"
+            );
+            assert_eq!(c0.text_align, gpui_kit::TextAlign::Left);
+            // Center column uses TextAlign::Center and centers caret rect
+            assert_eq!(c1.text_align, gpui_kit::TextAlign::Center);
+            let c1_w = f32::from(c1.rows[0].width());
+            let c1_start = f32::from(
+                snap.caret_bounds(Position::new(row_idx, c1.byte_start), LineAffinity::Downstream)
+                    .unwrap()
+                    .left(),
+            );
+            let c1_left_gap = c1_start - f32::from(c1.cell_bounds.left());
+            let c1_right_gap = f32::from(c1.cell_bounds.right()) - (c1_start + c1_w);
+            assert!(
+                (c1_left_gap - c1_right_gap).abs() < 2.0,
+                "row {row_idx} col 1 not centered: left_gap={c1_left_gap} right_gap={c1_right_gap}"
+            );
+            // Right column uses TextAlign::Right and aligns caret rect to right padding
+            assert_eq!(c2.text_align, gpui_kit::TextAlign::Right);
+            let c2_w = f32::from(c2.rows[0].width());
+            let c2_start = f32::from(
+                snap.caret_bounds(Position::new(row_idx, c2.byte_start), LineAffinity::Downstream)
+                    .unwrap()
+                    .left(),
+            );
+            let c2_right_gap = f32::from(c2.cell_bounds.right()) - (c2_start + c2_w);
+            assert!(
+                (c2_right_gap - 10.0).abs() < 2.0,
+                "row {row_idx} col 2 not right-aligned: right_gap={c2_right_gap} c2_w={c2_w}"
+            );
+        }
+
+        // Verify Up/Down VisualLayout preserves column inside TableRow
+        let col2_row1_start = snap.blocks[1].table_cells[2].byte_start;
+        let down = scratchpad_core::VisualLayout::visual_line_down(
+            &snap,
+            scratchpad_core::VisualCaret {
+                position: Position::new(1, col2_row1_start),
+                affinity: LineAffinity::Downstream,
+            },
+            None,
+        )
+        .expect("down from row 1 col 2");
+        assert_eq!(down.0.position.block, 2);
+        assert!(
+            down.0.position.offset >= snap.blocks[2].table_cells[2].byte_start
+                && down.0.position.offset <= snap.blocks[2].table_cells[2].byte_end,
+            "visual_line_down should stay in column 2, got offset {}",
+            down.0.position.offset
+        );
+    })
+    .unwrap();
 }

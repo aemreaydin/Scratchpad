@@ -3,6 +3,15 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-27
+
+### Added
+- **Full CommonMark, GFM, and Extended Markdown parity:** GFM tables with column alignment and pipe-safe serialization, inline and display LaTeX math (`$...$` / `$$...$$`) with native math layout and rendering, GFM callouts/alerts (`> [!NOTE]` / `TIP` / `IMPORTANT` / `WARNING` / `CAUTION`), nested blockquotes, Setext headings, reference-style links (`[text][ref]` / `[ref]: url`), inline images, emoji shortcodes (`:shortcode:`), hard line breaks, multi-paragraph footnote continuations, and raw HTML blocks/inlines.
+
+### Fixed
+- **Markdown serialization round-trip edge cases:** absorbed adjacent depth-1 blockquotes in callout runs, escaped bullet-list thematic-break/table-delimiter bodies after leading whitespace, and matched invalid `LinkRefDef` fallback dollar escaping to `Paragraph` rules.
+- Resolved Linux clippy `needless_bool` warning in platform symlink check.
+
 ## [0.8.1] - 2026-12-24
 
 ### Added

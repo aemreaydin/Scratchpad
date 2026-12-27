@@ -73,6 +73,8 @@ fn synthetic_wrapped_block(
         is_code: false,
         is_hr: false,
         checkbox_hit_rect: None,
+        table_cells: Vec::new(),
+        math_offset_map: Vec::new(),
     }
 }
 
@@ -234,31 +236,19 @@ fn build_block_runs_applies_highlight_sub_sup_precedence_and_pass_split() {
 
     let mut block = Block::new(BlockKind::Paragraph, "hi cd lk sb sp");
     block.spans = vec![
-        scratchpad_core::InlineSpan {
-            range: 0..2,
-            marks: InlineMarks::HIGHLIGHT,
-            link: Some("https://example.com".to_owned()),
-        },
-        scratchpad_core::InlineSpan {
-            range: 3..5,
-            marks: InlineMarks::CODE,
-            link: None,
-        },
-        scratchpad_core::InlineSpan {
-            range: 6..8,
-            marks: InlineMarks::NONE,
-            link: Some("https://example.com".to_owned()),
-        },
-        scratchpad_core::InlineSpan {
-            range: 9..11,
-            marks: InlineMarks::SUBSCRIPT,
-            link: None,
-        },
-        scratchpad_core::InlineSpan {
-            range: 12..14,
-            marks: InlineMarks::SUPERSCRIPT,
-            link: None,
-        },
+        scratchpad_core::InlineSpan::new(
+            0..2,
+            InlineMarks::HIGHLIGHT,
+            Some("https://example.com".to_owned()),
+        ),
+        scratchpad_core::InlineSpan::new(3..5, InlineMarks::CODE, None),
+        scratchpad_core::InlineSpan::new(
+            6..8,
+            InlineMarks::NONE,
+            Some("https://example.com".to_owned()),
+        ),
+        scratchpad_core::InlineSpan::new(9..11, InlineMarks::SUBSCRIPT, None),
+        scratchpad_core::InlineSpan::new(12..14, InlineMarks::SUPERSCRIPT, None),
     ];
     let find_matches = vec![
         MatchSpan {
@@ -295,11 +285,11 @@ fn build_block_runs_applies_highlight_sub_sup_precedence_and_pass_split() {
 
     // Highlight without find match: highlight_text beats link_color, bg is None (Pass 1 quad).
     let mut hl_only = Block::new(BlockKind::Paragraph, "hi");
-    hl_only.spans = vec![scratchpad_core::InlineSpan {
-        range: 0..2,
-        marks: InlineMarks::HIGHLIGHT,
-        link: Some("https://example.com".to_owned()),
-    }];
+    hl_only.spans = vec![scratchpad_core::InlineSpan::new(
+        0..2,
+        InlineMarks::HIGHLIGHT,
+        Some("https://example.com".to_owned()),
+    )];
     let (_, hl_runs) = build_block_runs(
         &hl_only,
         &base_font,
@@ -323,11 +313,11 @@ fn build_block_runs_applies_highlight_sub_sup_precedence_and_pass_split() {
         },
         "hi",
     );
-    checked_hl.spans = vec![scratchpad_core::InlineSpan {
-        range: 0..2,
-        marks: InlineMarks::HIGHLIGHT,
-        link: None,
-    }];
+    checked_hl.spans = vec![scratchpad_core::InlineSpan::new(
+        0..2,
+        InlineMarks::HIGHLIGHT,
+        None,
+    )];
     let (_, ch_runs) = build_block_runs(
         &checked_hl,
         &base_font,
@@ -486,4 +476,120 @@ fn link_at_point_is_ctrl_independent_and_50k_links_fast() {
         let _ = wide_lob.span_rects(10, 14);
     }
     assert!(t0.elapsed().as_secs_f32() < 2.0);
+}
+
+#[test]
+fn section5_metrics_and_inline_runs_for_h4_h6_callout_math_html_table_image() {
+    use scratchpad_core::{CalloutKind, InlineImage, TableAlign};
+
+    let typo = EditorTypography::from(&AppSettings::default());
+    let (h1_sz, ..) = block_metrics(&BlockKind::Heading(1), &typo);
+    let (h4_sz, ..) = block_metrics(&BlockKind::Heading(4), &typo);
+    let (h5_sz, ..) = block_metrics(&BlockKind::Heading(5), &typo);
+    let (h6_sz, ..) = block_metrics(&BlockKind::Heading(6), &typo);
+    assert!(h1_sz > h4_sz && h4_sz > h5_sz && h5_sz > h6_sz);
+
+    let (_, _, _, _, _, bq1_g) = block_metrics(&BlockKind::Blockquote { depth: 1 }, &typo);
+    let (_, _, _, _, _, bq3_g) = block_metrics(&BlockKind::Blockquote { depth: 3 }, &typo);
+    assert!(bq3_g > bq1_g);
+
+    let (_, _, _, _, tbl_hdr_w, _) = block_metrics(
+        &BlockKind::TableRow {
+            is_header: true,
+            alignments: vec![TableAlign::Left, TableAlign::Right],
+        },
+        &typo,
+    );
+    let (_, _, _, _, tbl_body_w, _) = block_metrics(
+        &BlockKind::TableRow {
+            is_header: false,
+            alignments: vec![TableAlign::Left, TableAlign::Right],
+        },
+        &typo,
+    );
+    assert!(tbl_hdr_w.0 > tbl_body_w.0);
+
+    let theme = Theme::dark();
+    let base_font = Font {
+        family: SharedString::from("Segoe UI"),
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+        ..Default::default()
+    };
+    let mono_font = Font {
+        family: SharedString::from("Cascadia Mono"),
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+        ..Default::default()
+    };
+
+    let mut p = Block::paragraph("x^2 <b> [img: a]");
+    p.spans = vec![
+        scratchpad_core::InlineSpan::new(0..3, InlineMarks::MATH, None),
+        scratchpad_core::InlineSpan::new(4..7, InlineMarks::RAW_HTML, None),
+    ];
+    p.images = vec![InlineImage {
+        alt: "a".to_owned(),
+        url: "https://example.com/a.png".to_owned(),
+        title: None,
+        range: 8..16,
+    }];
+    let (_, runs) = build_block_runs(
+        &p,
+        &base_font,
+        &mono_font,
+        FontWeight::NORMAL,
+        &theme,
+        None,
+        &[],
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(runs[0].font.family, mono_font.family);
+    assert_eq!(runs[0].font.style, FontStyle::Italic);
+    assert_eq!(runs[2].color, as_hsla(theme.text_muted));
+    assert_eq!(runs[4].color, as_hsla(theme.link_color));
+
+    let callout_blk = Block::new(
+        BlockKind::Callout {
+            kind: CalloutKind::Note,
+        },
+        "info",
+    );
+    let (_, c_runs) = build_block_runs(
+        &callout_blk,
+        &base_font,
+        &mono_font,
+        FontWeight::NORMAL,
+        &theme,
+        None,
+        &[],
+        0,
+        0,
+        &[],
+    );
+    assert_eq!(c_runs[0].color, as_hsla(theme.text_primary));
+}
+
+#[test]
+fn inline_math_remap_preserves_adjacent_styled_span_utf8_boundaries() {
+    let mut block = Block::paragraph("x_1bold");
+    block.spans = vec![
+        scratchpad_core::InlineSpan::new(0..3, InlineMarks::MATH, None),
+        scratchpad_core::InlineSpan::new(3..7, InlineMarks::BOLD, None),
+    ];
+    let (rendered, map) =
+        super::runs::render_block_inline_math(&block).expect("math block renders");
+    // "x_1" (3 bytes) -> "x₁" (4 bytes), so BOLD must shift to 4..8 without slicing inside '₁'.
+    assert_eq!(rendered.text, "x₁bold");
+    assert_eq!(rendered.spans.len(), 2);
+    assert_eq!(rendered.spans[0].range, 0..4);
+    assert_eq!(rendered.spans[1].range, 4..8);
+    assert!(
+        rendered
+            .text
+            .is_char_boundary(rendered.spans[1].range.start)
+    );
+    assert_eq!(map, vec![(0..3, 0..4)]);
 }

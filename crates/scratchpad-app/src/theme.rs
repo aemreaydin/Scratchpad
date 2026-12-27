@@ -683,6 +683,49 @@ mod tests {
                 ));
             }
 
+            // Section 5 surfaces: Table header & Callout text on surface_elevated, Math/HTML on code_bg.
+            let elev_body = contrast_ratio(t.text_primary, t.surface_elevated);
+            let elev_body_lc = apca_lc(t.text_primary, t.surface_elevated).abs();
+            if elev_body < min_cr || elev_body_lc < 45.0 {
+                failures.push(format!(
+                    "{name} text_primary vs surface_elevated: cr={elev_body:.2} (min {min_cr}), Lc={elev_body_lc:.1}"
+                ));
+            }
+            let code_body = contrast_ratio(t.text_primary, t.code_bg);
+            let code_body_lc = apca_lc(t.text_primary, t.code_bg).abs();
+            if code_body < min_cr || code_body_lc < 45.0 {
+                failures.push(format!(
+                    "{name} text_primary vs code_bg: cr={code_body:.2} (min {min_cr}), Lc={code_body_lc:.1}"
+                ));
+            }
+            for (sname, surf) in [
+                ("surface_elevated", t.surface_elevated),
+                ("code_bg", t.code_bg),
+            ] {
+                let muted_cr = contrast_ratio(t.text_muted, surf);
+                let muted_min = if is_hc { 7.0 } else { 4.0 };
+                if muted_cr < muted_min {
+                    failures.push(format!(
+                        "{name} text_muted vs {sname} < {muted_min}: {muted_cr:.2}"
+                    ));
+                }
+            }
+            let min_bar_cr = if is_hc { 7.0 } else { 4.0 };
+            for (cname, ccol) in [
+                ("callout.note", t.link_color),
+                ("callout.tip", t.accent),
+                ("callout.important", t.syntax.keyword),
+                ("callout.warning", t.syntax.number),
+                ("callout.caution", t.error_text),
+            ] {
+                let c_cr = contrast_ratio(ccol, t.surface_elevated);
+                if c_cr < min_bar_cr {
+                    failures.push(format!(
+                        "{name} {cname} vs surface_elevated < {min_bar_cr}: {c_cr:.2}"
+                    ));
+                }
+            }
+
             // Adjacent token distinguishability under deuteranopia & protanopia.
             for (pair_name, a, b, min_d) in [
                 ("keyword/string", t.syntax.keyword, t.syntax.string, 0.05),

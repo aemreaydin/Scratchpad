@@ -5,7 +5,7 @@ mod navigation;
 mod spans;
 mod triggers;
 
-pub use spans::is_safe_url;
+pub use spans::{is_safe_image_source, is_safe_url, normalize_link_ref_label};
 
 use crate::markdown::{from_markdown, to_markdown, to_plain_text};
 use crate::model::{
@@ -14,6 +14,7 @@ use crate::model::{
 use std::ops::Range;
 
 const MAX_UNDO_ENTRIES: usize = 256;
+const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatchSpan {
@@ -315,6 +316,7 @@ impl SlotDocument {
     }
 
     fn commit_or_rollback(&mut self, edit: CheckedEdit) -> bool {
+        self.repair_structural_invariants();
         let Some(snap) = edit.snapshot else {
             return true;
         };
@@ -332,9 +334,9 @@ impl SlotDocument {
         }
     }
 
-    fn estimated_serialized_bytes(&self) -> usize {
-        let mut total = self.blocks.len().saturating_mul(12);
-        for b in &self.blocks {
+    pub(super) fn estimate_blocks_bytes(blocks: &[Block]) -> usize {
+        let mut total = blocks.len().saturating_mul(16);
+        for b in blocks {
             total = total.saturating_add(b.text.len().saturating_mul(2));
             for sp in &b.spans {
                 total = total
@@ -343,8 +345,91 @@ impl SlotDocument {
             for r in &b.footnote_refs {
                 total = total.saturating_add(r.id.len() + 4);
             }
+            for img in &b.images {
+                total = total.saturating_add(
+                    img.alt.len()
+                        + img.url.len().saturating_mul(2)
+                        + img.title.as_ref().map_or(0, |t| t.len() + 4)
+                        + 8,
+                );
+            }
+            for em in &b.emojis {
+                total = total.saturating_add(em.shortcode.len() + 4);
+            }
+            match &b.kind {
+                BlockKind::TableRow { alignments, .. } => {
+                    total = total.saturating_add(alignments.len().saturating_mul(12));
+                }
+                BlockKind::Callout { .. } => {
+                    total = total.saturating_add(20);
+                }
+                BlockKind::LinkRefDef { label, title } => {
+                    total = total.saturating_add(
+                        label.len() + title.as_ref().map_or(0, |t| t.len() + 4) + 12,
+                    );
+                }
+                _ => {}
+            }
         }
         total
+    }
+
+    fn estimated_serialized_bytes(&self) -> usize {
+        Self::estimate_blocks_bytes(&self.blocks)
+    }
+
+    /// Repairs cross-block structural invariants (`TableRow` header/column runs, `FootnoteCont`
+    /// parent runs, raw-text/hard-break cleanup) after mutations.
+    pub(super) fn repair_structural_invariants(&mut self) {
+        let len = self.blocks.len();
+        for i in 0..len {
+            if let BlockKind::TableRow {
+                is_header,
+                ref alignments,
+            } = self.blocks[i].kind
+            {
+                let cols = alignments.len();
+                let matches_prev = i > 0
+                    && matches!(
+                        &self.blocks[i - 1].kind,
+                        BlockKind::TableRow { alignments: pa, .. } if pa.len() == cols
+                    );
+                if !is_header
+                    && !matches_prev
+                    && let BlockKind::TableRow {
+                        ref mut is_header, ..
+                    } = self.blocks[i].kind
+                {
+                    *is_header = true;
+                }
+            }
+            if let BlockKind::FootnoteCont { ref id } = self.blocks[i].kind {
+                let id_owned = id.clone();
+                let valid_prev = i > 0
+                    && (matches!(&self.blocks[i - 1].kind, BlockKind::FootnoteDef { id: p } | BlockKind::FootnoteCont { id: p } if p == &id_owned)
+                        || (self.blocks[i - 1].kind == BlockKind::Paragraph
+                            && self.blocks[i - 1].text.is_empty()
+                            && i >= 2
+                            && matches!(&self.blocks[i - 2].kind, BlockKind::FootnoteDef { id: p } | BlockKind::FootnoteCont { id: p } if p == &id_owned)));
+                if !valid_prev {
+                    let already_defined = self.blocks[..i].iter().any(
+                        |b| matches!(&b.kind, BlockKind::FootnoteDef { id: p } if p == &id_owned),
+                    );
+                    if already_defined {
+                        self.blocks[i].kind = BlockKind::Paragraph;
+                    } else {
+                        self.blocks[i].kind = BlockKind::FootnoteDef { id: id_owned };
+                    }
+                }
+            }
+            if self.blocks[i].hard_break
+                && (!self.blocks[i].kind.allows_hard_break()
+                    || self.blocks[i].text.is_empty()
+                    || i + 1 >= len)
+            {
+                self.blocks[i].hard_break = false;
+            }
+        }
     }
 
     fn delete_selection_no_undo(&mut self) {
@@ -354,9 +439,38 @@ impl SlotDocument {
         let (start, end) = self.selection.ordered();
         if start.block == end.block {
             let b = start.block;
-            let range = self.blocks[b].expand_range_for_footnote_refs(start.offset..end.offset);
+            let range = self.blocks[b].expand_range_for_atomic_ranges(start.offset..end.offset);
+            if matches!(self.blocks[b].kind, BlockKind::TableRow { .. })
+                && self.blocks[b].text[range.clone()].contains('\t')
+            {
+                // Preserve `\t` cell separators: delete non-tab segments from right to left.
+                let tabs: Vec<usize> = self.blocks[b].text.as_bytes()[range.clone()]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(rel, &ch)| (ch == b'\t').then_some(range.start + rel))
+                    .collect();
+                let mut segs = Vec::with_capacity(tabs.len() + 1);
+                let mut cur = range.start;
+                for t in tabs {
+                    if cur < t {
+                        segs.push(cur..t);
+                    }
+                    cur = t + 1;
+                }
+                if cur < range.end {
+                    segs.push(cur..range.end);
+                }
+                for seg in segs.into_iter().rev() {
+                    self.blocks[b].text.replace_range(seg.clone(), "");
+                    self.blocks[b].update_atomic_ranges_for_replace(seg.clone(), 0);
+                    self.blocks[b].update_spans_for_replace(seg, 0, InlineMarks::NONE, None);
+                }
+                self.recompute_block_counts(b);
+                self.selection = Selection::collapsed(Position::new(b, range.start));
+                return;
+            }
             self.blocks[b].text.replace_range(range.clone(), "");
-            self.blocks[b].update_footnote_refs_for_replace(range.clone(), 0);
+            self.blocks[b].update_atomic_ranges_for_replace(range.clone(), 0);
             self.blocks[b].update_spans_for_replace(range.clone(), 0, InlineMarks::NONE, None);
             self.recompute_block_counts(b);
             self.selection = Selection::collapsed(Position::new(b, range.start));
@@ -365,17 +479,22 @@ impl SlotDocument {
 
         // Preserve right suffix of end block, remove intermediate blocks, merge into start block.
         let end_off = self.blocks[end.block]
-            .expand_range_for_footnote_refs(0..end.offset)
+            .expand_range_for_atomic_ranges(0..end.offset)
             .end;
         let end_len = self.blocks[end.block].text.len();
         let right_tail_text = self.blocks[end.block].text[end_off..].to_owned();
         let right_tail_spans = self.blocks[end.block].slice_spans(end_off..end_len);
         let right_tail_fns = self.blocks[end.block].slice_footnote_refs(end_off..end_len);
-        let tail_block = Block {
+        let right_tail_imgs = self.blocks[end.block].slice_images(end_off..end_len);
+        let right_tail_ems = self.blocks[end.block].slice_emojis(end_off..end_len);
+        let mut tail_block = Block {
             kind: BlockKind::Paragraph,
             text: right_tail_text,
             spans: right_tail_spans,
             footnote_refs: right_tail_fns,
+            images: right_tail_imgs,
+            emojis: right_tail_ems,
+            hard_break: false,
             word_count: 0,
             char_count: 0,
         };
@@ -387,31 +506,42 @@ impl SlotDocument {
         let sb = start.block;
         let old_len = self.blocks[sb].text.len();
         let start_off = self.blocks[sb]
-            .expand_range_for_footnote_refs(start.offset..old_len)
+            .expand_range_for_atomic_ranges(start.offset..old_len)
             .start;
+        if matches!(self.blocks[sb].kind, BlockKind::TableRow { .. }) {
+            // Demote start block to Paragraph when a multi-block selection exits a TableRow.
+            self.blocks[sb].kind = BlockKind::Paragraph;
+            self.blocks[sb].text = self.blocks[sb].text.replace('\t', " ");
+        }
+        if tail_block.text.contains('\t') {
+            tail_block.text = tail_block.text.replace('\t', " ");
+        }
         self.blocks[sb].text.truncate(start_off);
-        self.blocks[sb].update_footnote_refs_for_replace(start_off..old_len, 0);
+        self.blocks[sb].update_atomic_ranges_for_replace(start_off..old_len, 0);
         self.blocks[sb].update_spans_for_replace(start_off..old_len, 0, InlineMarks::NONE, None);
         if self.blocks[sb].kind == BlockKind::HorizontalRule {
             self.blocks[sb].kind = BlockKind::Paragraph;
         }
         self.blocks[sb].append_from(&tail_block);
         self.recompute_block_counts(sb);
+        self.repair_structural_invariants();
         self.selection = Selection::collapsed(Position::new(sb, start_off));
     }
 
     fn split_block_at(&mut self, block_idx: usize, offset: usize, next_kind: BlockKind) {
         let len = self.blocks[block_idx].text.len();
-        let off = self.blocks[block_idx].snap_out_of_footnote_ref(clamp_to_grapheme_boundary(
+        let off = self.blocks[block_idx].snap_out_of_atomic_range(clamp_to_grapheme_boundary(
             &self.blocks[block_idx].text,
             offset,
         ));
         let right_text = self.blocks[block_idx].text[off..].to_owned();
         let right_spans = self.blocks[block_idx].slice_spans(off..len);
         let right_fns = self.blocks[block_idx].slice_footnote_refs(off..len);
+        let right_imgs = self.blocks[block_idx].slice_images(off..len);
+        let right_ems = self.blocks[block_idx].slice_emojis(off..len);
 
         self.blocks[block_idx].text.truncate(off);
-        self.blocks[block_idx].update_footnote_refs_for_replace(off..len, 0);
+        self.blocks[block_idx].update_atomic_ranges_for_replace(off..len, 0);
         self.blocks[block_idx].update_spans_for_replace(off..len, 0, InlineMarks::NONE, None);
         self.recompute_block_counts(block_idx);
 
@@ -420,6 +550,9 @@ impl SlotDocument {
             text: right_text,
             spans: right_spans,
             footnote_refs: right_fns,
+            images: right_imgs,
+            emojis: right_ems,
+            hard_break: false,
             word_count: 0,
             char_count: 0,
         };
@@ -457,6 +590,16 @@ impl SlotDocument {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(entry);
+        // Enforce total undo heap budget while always retaining at least the newest entry.
+        let mut total_bytes: usize = self
+            .undo_stack
+            .iter()
+            .map(|e| Self::estimate_blocks_bytes(&e.blocks))
+            .sum();
+        while self.undo_stack.len() > 1 && total_bytes > MAX_UNDO_BYTES {
+            let removed = self.undo_stack.remove(0);
+            total_bytes = total_bytes.saturating_sub(Self::estimate_blocks_bytes(&removed.blocks));
+        }
         self.redo_stack.clear();
     }
 
@@ -483,7 +626,7 @@ impl SlotDocument {
     fn clamp_position(&self, pos: Position) -> Position {
         let b = pos.block.min(self.blocks.len() - 1);
         let off = self.blocks[b]
-            .snap_out_of_footnote_ref(clamp_to_grapheme_boundary(&self.blocks[b].text, pos.offset));
+            .snap_out_of_atomic_range(clamp_to_grapheme_boundary(&self.blocks[b].text, pos.offset));
         Position::new(b, off)
     }
 
