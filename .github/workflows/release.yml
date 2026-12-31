@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - master
+    paths-ignore:
+      - 'site/**'
+      - 'docs/**'
+      - 'design/**'
   workflow_dispatch:
     inputs:
       dry_run:
