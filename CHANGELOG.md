@@ -3,6 +3,11 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.9.1] - 2026-12-31
+
+### Fixed
+- **Markdown serialization round-trip edge cases:** emitted `***` horizontal rules after invalid `LinkRefDef` and `HtmlBlock` paragraph fallbacks (preventing Setext H2 reparse) and escaped unescaped `|` in paragraph fallbacks immediately following GFM tables.
+
 ## [0.9.0] - 2026-12-27
 
 ### Added

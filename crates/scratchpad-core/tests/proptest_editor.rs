@@ -1390,4 +1390,31 @@ fn core_regressions_indent_redo_turkish_casefold_and_unsafe_links() {
     let lmd1 = linkref.to_markdown();
     let lmd2 = to_markdown(&from_markdown(&lmd1));
     assert_eq!(lmd1, lmd2);
+
+    // Invalid LinkRefDef fallback followed by HorizontalRule must emit `***` (not Setext `---`).
+    let mut linkref_hr = SlotDocument::new();
+    linkref_hr.paste_plain_text("[r]: https://example.com\n---");
+    linkref_hr.move_up(false);
+    linkref_hr.insert_text(" go");
+    let hmd1 = linkref_hr.to_markdown();
+    let hmd2 = to_markdown(&from_markdown(&hmd1));
+    assert_eq!(hmd1, hmd2);
+
+    // Fallback HtmlBlock followed by HorizontalRule must emit `***` (not Setext `---`).
+    let mut html_hr = SlotDocument::new();
+    html_hr.paste_plain_text("<div>hi</div>\n---");
+    html_hr.move_up(false);
+    html_hr.move_line_start(false);
+    html_hr.delete();
+    let xmd1 = html_hr.to_markdown();
+    let xmd2 = to_markdown(&from_markdown(&xmd1));
+    assert_eq!(xmd1, xmd2);
+
+    // Invalid LinkRefDef fallback with `|` after a GFM table must escape `|`.
+    let mut table_linkref = SlotDocument::new();
+    table_linkref.paste_plain_text("| a | b |\n| --- | --- |\n[r]: https://example.com");
+    table_linkref.insert_text(" | tail");
+    let tmd1 = table_linkref.to_markdown();
+    let tmd2 = to_markdown(&from_markdown(&tmd1));
+    assert_eq!(tmd1, tmd2);
 }
