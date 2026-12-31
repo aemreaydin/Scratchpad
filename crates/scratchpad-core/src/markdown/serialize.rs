@@ -70,11 +70,14 @@ pub fn to_markdown(blocks: &[Block]) -> String {
     let defined_refs = build_defined_ref_urls(blocks);
 
     let mut idx = 0;
+    let mut prev_emits_non_empty_para = false;
+    let mut prev_was_table = false;
     while idx < blocks.len() {
         if idx > 0 {
             out.push('\n');
         }
         let block = &blocks[idx];
+        let mut next_emits_non_empty_para = false;
         match &block.kind {
             BlockKind::CodeBlock { language } => {
                 list_counters.fill(0);
@@ -111,6 +114,8 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 for _ in 0..fence_len {
                     out.push(fence_ch);
                 }
+                prev_emits_non_empty_para = false;
+                prev_was_table = false;
                 continue;
             }
             BlockKind::MathBlock => {
@@ -136,6 +141,8 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                 for _ in 0..fence_len {
                     out.push('$');
                 }
+                prev_emits_non_empty_para = false;
+                prev_was_table = false;
                 continue;
             }
             BlockKind::HtmlBlock => {
@@ -151,14 +158,22 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                         }
                         out.push_str(&b.text);
                     }
+                    prev_emits_non_empty_para = false;
                 } else {
                     for (k, b) in blocks[start..idx].iter().enumerate() {
                         if k > 0 {
                             out.push('\n');
                         }
-                        serialize_paragraph_block(b, &defined_refs, false, &mut out);
+                        serialize_paragraph_block(
+                            b,
+                            &defined_refs,
+                            k == 0 && prev_was_table,
+                            &mut out,
+                        );
                     }
+                    prev_emits_non_empty_para = !blocks[idx - 1].text.is_empty();
                 }
+                prev_was_table = false;
                 continue;
             }
             BlockKind::Callout { kind } => {
@@ -181,6 +196,8 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     out.push_str("\n> ");
                     serialize_quote_body(b, &defined_refs, &mut out);
                 }
+                prev_emits_non_empty_para = false;
+                prev_was_table = false;
                 continue;
             }
             BlockKind::NumberedList { indent } => {
@@ -329,6 +346,8 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     out.push('\n');
                     serialize_table_row(b, &defined_refs, &mut out);
                 }
+                prev_emits_non_empty_para = false;
+                prev_was_table = true;
                 continue;
             }
             BlockKind::LinkRefDef { label, title } => {
@@ -352,15 +371,18 @@ pub fn to_markdown(blocks: &[Block]) -> String {
                     fallback.push_str("]: ");
                     fallback.push_str(&block.text);
                     let esc_dollar = fallback.bytes().filter(|&b| b == b'$').count() >= 2;
-                    escape_inline_text(&fallback, esc_dollar, &mut out);
+                    let mut rendered = String::with_capacity(fallback.len() + 8);
+                    escape_inline_text(&fallback, esc_dollar, &mut rendered);
+                    if prev_was_table && has_unescaped_pipe_outside_code(&rendered) {
+                        rendered = escape_pipes_outside_code(&rendered);
+                    }
+                    out.push_str(&rendered);
+                    next_emits_non_empty_para = true;
                 }
             }
             BlockKind::HorizontalRule => {
                 list_counters.fill(0);
-                let after_non_empty_para = idx > 0
-                    && blocks[idx - 1].kind == BlockKind::Paragraph
-                    && !blocks[idx - 1].text.is_empty();
-                if after_non_empty_para {
+                if prev_emits_non_empty_para {
                     out.push_str("***");
                 } else {
                     out.push_str("---");
@@ -368,11 +390,12 @@ pub fn to_markdown(blocks: &[Block]) -> String {
             }
             BlockKind::Paragraph => {
                 list_counters.fill(0);
-                let after_table =
-                    idx > 0 && matches!(blocks[idx - 1].kind, BlockKind::TableRow { .. });
-                serialize_paragraph_block(block, &defined_refs, after_table, &mut out);
+                serialize_paragraph_block(block, &defined_refs, prev_was_table, &mut out);
+                next_emits_non_empty_para = !block.text.is_empty();
             }
         }
+        prev_emits_non_empty_para = next_emits_non_empty_para;
+        prev_was_table = false;
         idx += 1;
     }
     out
