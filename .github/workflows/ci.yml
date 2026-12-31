@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - 'docs/**'
       - 'design/**'
+      - 'site/**'
   workflow_dispatch:
 
 permissions: {}
