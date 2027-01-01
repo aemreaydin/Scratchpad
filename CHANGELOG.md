@@ -3,6 +3,16 @@
 All notable changes to Scratchpad are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/).
 
+## [0.10.0] - 2027-01-01
+
+### Added
+- **Two-root plain-Markdown vault storage (`VaultStorage`) & lossless v1 migration:** stores notes as plain `.md` files with portable `.scratchpad/{tabs.json,settings.json,themes/}` separated from machine-local WAL/backups/window state, preserves immutable tab IDs on rename, and supports Windows Cloud Filter reparse tags while still rejecting symlinks and junctions.
+- **Sync engine & live vault watcher (`sync-engine`):** 3-way SHA-256 reconciliation (`SyncProvider` / `FolderSyncProvider`), collision-free conflict copy creation (`*.conflict-*.md`) instead of silent overwrites, `tabs.json` set-union merging, `notify`-backed debounced folder watching with self-write echo suppression, and live reload of tabs, portable settings, and custom themes without stealing focus.
+- **Sync settings & conflict UI (`sync-ui`):** new Settings → **Sync** section with native folder picker (**Move Notes to Folder…** with non-empty folder protection and merge/open choices, **Open Existing Folder…**, **Reveal Folder**, **Reset to Default**, **Sync Now**, conflict and folder-unavailable alerts), contextual conflict copy banner (**Open Original**, **Delete Conflict Copy** with backup, **Dismiss**), and subtle clickable micro-footer status badge (`Synced`, `Syncing…`, `N conflicts`, `Sync paused`, hidden in local-only mode).
+
+### Fixed
+- **Theme polarity switch color clobber:** separated `gpui-component` mode polarity switch from custom palette application in `Theme::sync_component_theme` so switching from a light theme (e.g. `paper`) back to a dark theme (e.g. `ayu_dark`) preserves exact theme colors.
+
 ## [0.9.1] - 2026-12-31
 
 ### Fixed
