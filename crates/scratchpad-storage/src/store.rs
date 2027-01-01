@@ -443,7 +443,7 @@ where
     retry_io_deadline(op, config, urgent, None, f)
 }
 
-fn retry_io_deadline<T, F>(
+pub(crate) fn retry_io_deadline<T, F>(
     op: &'static str,
     config: &StoreConfig,
     urgent: bool,

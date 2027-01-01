@@ -818,6 +818,25 @@ mod tests {
     }
 
     #[test]
+    fn reload_custom_themes_picks_up_vault_themes_dynamically() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Vault Ocean.ghostty"),
+            "background = #0f172a\nforeground = #e2e8f0\n",
+        )
+        .unwrap();
+        theme_catalog::reload_custom_themes(dir.path());
+        let id = ThemeId::custom("vault_ocean").unwrap();
+        assert!(theme_catalog::is_known_theme_id(id.as_str()));
+        assert_eq!(Theme::from_id(&id).id, id);
+
+        // Reloading against an empty directory drops the previous vault's custom theme cleanly.
+        let empty = tempfile::tempdir().unwrap();
+        theme_catalog::reload_custom_themes(empty.path());
+        assert!(!theme_catalog::is_known_theme_id(id.as_str()));
+    }
+
+    #[test]
     fn catalog_audit_report() {
         for entry in theme_catalog::bundled_catalog() {
             let t = &entry.theme;

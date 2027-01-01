@@ -1,5 +1,5 @@
 use crate::error::win_codes;
-use crate::fs_ops::{FsOps, LockGuard, WalHandle};
+use crate::fs_ops::{FsOps, LockGuard, WalHandle, is_cloud_filter_reparse_tag};
 use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
@@ -9,10 +9,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_END,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
     FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx,
-    FlushFileBuffers, GetFileAttributesW, GetFileSizeEx, INVALID_FILE_ATTRIBUTES,
-    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile,
-    SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx, WriteFile,
+    FindClose, FindFirstFileW, FlushFileBuffers, GetFileAttributesW, GetFileSizeEx,
+    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
+    ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
+    WIN32_FIND_DATAW, WriteFile,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 use windows::core::PCWSTR;
@@ -218,6 +219,100 @@ fn rename_open_handle_posix(handle: HANDLE, target_path: &Path) -> io::Result<()
     }
 }
 
+impl Win32Fs {
+    fn query_reparse_tag(path: &Path) -> io::Result<Option<u32>> {
+        let mut wide = to_verbatim_wide(path);
+        // FindFirstFileW fails on trailing backslashes for non-root directories.
+        while wide.len() > 2 && wide[wide.len() - 2] == b'\\' as u16 {
+            let prev = wide[wide.len() - 3];
+            if prev == b':' as u16 {
+                break;
+            }
+            wide.remove(wide.len() - 2);
+        }
+        let mut find_data = WIN32_FIND_DATAW::default();
+        let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut find_data) };
+        let Ok(handle) = handle else {
+            return Ok(None);
+        };
+        let _ = unsafe { FindClose(handle) };
+        Ok(Some(find_data.dwReserved0))
+    }
+
+    fn write_and_atomic_replace_with_attrs(
+        &self,
+        tmp_path: &Path,
+        target_path: &Path,
+        data: &[u8],
+        attrs: FILE_FLAGS_AND_ATTRIBUTES,
+    ) -> io::Result<()> {
+        let tmp_wide = to_verbatim_wide(tmp_path);
+        let sa = non_inheritable_sa();
+        let handle = unsafe {
+            CreateFileW(
+                PCWSTR(tmp_wide.as_ptr()),
+                (FILE_GENERIC_WRITE | DELETE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                Some(&sa),
+                CREATE_NEW,
+                attrs,
+                None,
+            )
+            .map_err(win_to_io)?
+        };
+        let owned = OwnedHandle(handle);
+
+        if let Err(err) = write_all_handle(owned.0, data)
+            .and_then(|()| unsafe { FlushFileBuffers(owned.0).map_err(win_to_io) })
+        {
+            drop(owned);
+            let _ = self.remove_file(tmp_path);
+            return Err(err);
+        }
+
+        // Primary NTFS path: rename while handle stays open so AV on-close scans cannot race the swap.
+        match rename_open_handle_posix(owned.0, target_path) {
+            Ok(()) => {
+                // Post-rename FlushFileBuffers triggers NTFS LfsFlushToLsn for rename metadata durability.
+                unsafe { FlushFileBuffers(owned.0).map_err(win_to_io)? };
+                drop(owned);
+                Ok(())
+            }
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(
+                        win_codes::ERROR_NOT_SUPPORTED
+                            | win_codes::ERROR_INVALID_PARAMETER
+                            | win_codes::ERROR_INVALID_FUNCTION
+                    )
+                ) =>
+            {
+                // FAT32 / exFAT fallback
+                drop(owned);
+                let dst_wide = to_verbatim_wide(target_path);
+                let res = unsafe {
+                    MoveFileExW(
+                        PCWSTR(tmp_wide.as_ptr()),
+                        PCWSTR(dst_wide.as_ptr()),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                    .map_err(win_to_io)
+                };
+                if res.is_err() {
+                    let _ = self.remove_file(tmp_path);
+                }
+                res
+            }
+            Err(err) => {
+                drop(owned);
+                let _ = self.remove_file(tmp_path);
+                Err(err)
+            }
+        }
+    }
+}
+
 impl FsOps for Win32Fs {
     fn ensure_dir(&self, dir: &Path) -> io::Result<()> {
         let wide_str = to_verbatim_wide(dir);
@@ -229,7 +324,22 @@ impl FsOps for Win32Fs {
         Ok(())
     }
 
+    fn ensure_vault_dir(&self, dir: &Path) -> io::Result<()> {
+        let wide_str = to_verbatim_wide(dir);
+        let verbatim_path =
+            PathBuf::from(String::from_utf16_lossy(&wide_str[..wide_str.len() - 1]));
+        std::fs::create_dir_all(&verbatim_path)
+    }
+
     fn is_reparse_point(&self, path: &Path) -> io::Result<bool> {
+        self.is_rejected_reparse_point(path, false)
+    }
+
+    fn is_rejected_reparse_point(
+        &self,
+        path: &Path,
+        allow_cloud_placeholder: bool,
+    ) -> io::Result<bool> {
         let wide = to_verbatim_wide(path);
         let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
         if attrs == INVALID_FILE_ATTRIBUTES {
@@ -241,7 +351,16 @@ impl FsOps for Win32Fs {
             }
             return Err(err);
         }
-        Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0 {
+            return Ok(false);
+        }
+        if !allow_cloud_placeholder {
+            return Ok(true);
+        }
+        match Self::query_reparse_tag(path)? {
+            Some(tag) => Ok(!is_cloud_filter_reparse_tag(tag)),
+            None => Ok(true),
+        }
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -365,70 +484,21 @@ impl FsOps for Win32Fs {
         target_path: &Path,
         data: &[u8],
     ) -> io::Result<()> {
-        let tmp_wide = to_verbatim_wide(tmp_path);
-        let sa = non_inheritable_sa();
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(tmp_wide.as_ptr()),
-                (FILE_GENERIC_WRITE | DELETE).0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                Some(&sa),
-                CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-                None,
-            )
-            .map_err(win_to_io)?
-        };
-        let owned = OwnedHandle(handle);
+        self.write_and_atomic_replace_with_attrs(
+            tmp_path,
+            target_path,
+            data,
+            FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+        )
+    }
 
-        if let Err(err) = write_all_handle(owned.0, data)
-            .and_then(|()| unsafe { FlushFileBuffers(owned.0).map_err(win_to_io) })
-        {
-            drop(owned);
-            let _ = self.remove_file(tmp_path);
-            return Err(err);
-        }
-
-        // Primary NTFS path: rename while handle stays open so AV on-close scans cannot race the swap.
-        match rename_open_handle_posix(owned.0, target_path) {
-            Ok(()) => {
-                // Post-rename FlushFileBuffers triggers NTFS LfsFlushToLsn for rename metadata durability.
-                unsafe { FlushFileBuffers(owned.0).map_err(win_to_io)? };
-                drop(owned);
-                Ok(())
-            }
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(
-                        win_codes::ERROR_NOT_SUPPORTED
-                            | win_codes::ERROR_INVALID_PARAMETER
-                            | win_codes::ERROR_INVALID_FUNCTION
-                    )
-                ) =>
-            {
-                // FAT32 / exFAT fallback
-                drop(owned);
-                let dst_wide = to_verbatim_wide(target_path);
-                let res = unsafe {
-                    MoveFileExW(
-                        PCWSTR(tmp_wide.as_ptr()),
-                        PCWSTR(dst_wide.as_ptr()),
-                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                    )
-                    .map_err(win_to_io)
-                };
-                if res.is_err() {
-                    let _ = self.remove_file(tmp_path);
-                }
-                res
-            }
-            Err(err) => {
-                drop(owned);
-                let _ = self.remove_file(tmp_path);
-                Err(err)
-            }
-        }
+    fn write_vault_file_atomic(
+        &self,
+        tmp_path: &Path,
+        target_path: &Path,
+        data: &[u8],
+    ) -> io::Result<()> {
+        self.write_and_atomic_replace_with_attrs(tmp_path, target_path, data, FILE_ATTRIBUTE_NORMAL)
     }
 
     fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {

@@ -1,48 +1,50 @@
-# Implementation Plan: Full CommonMark + GFM + Extended Markdown Parity
+# Implementation Plan: `vault-storage` (Phase 1 — Multi-Device Sync)
 
-Source spec: [spec/capability-map.md](../spec/capability-map.md)
+Source spec: [spec/SPEC-vault-storage.md](../spec/SPEC-vault-storage.md)
 
 ## Overview
-Implement all 11 Section 5 Markdown constructs in 8 thin vertical slices across `scratchpad-core`, `scratchpad-platform`, and `scratchpad-app`. Every slice compiles cleanly and keeps `cargo test --workspace --locked` green before advancing.
+Split Scratchpad's single-directory v1 storage into a two-root architecture — a clean **portable vault** (`<vault_dir>/*.md` + `.scratchpad/{tabs.json,settings.json,themes/,.gitignore}`) safe for Dropbox/Git/OneDrive/iCloud/Syncthing and identical to the Phase 2 hosted-sync file set, paired with **machine-local state** (`<app_data_dir>/{.lock,local-state.json,wal/,backups/,sync/}`). Deliver this in 6 ordered, independently verifiable tasks with crash-safe idempotent v1 migration, Windows Cloud Filter reparse-tag support, and zero latency regression.
 
 ## Architecture Decisions
-- **Flat `Vec<Block>` preserved:** Tables (`TableRow` with `\t`-delimited cells), nested blockquotes (`Blockquote { depth }`), callouts (`Callout { kind }`), multi-paragraph footnotes (`FootnoteCont { id }`), display math (`MathBlock`), block HTML (`HtmlBlock`), link ref defs (`LinkRefDef`), and hard breaks (`Block.hard_break`) fit cleanly in `Vec<Block>` without changing `Position`, `Selection`, `UndoEntry`, `find_matches`, IME UTF-16 mapping, or `MAX_DOC_BYTES` atomic rollback.
-- **Setext vs HR bijection:** `HorizontalRule` serializes as `***` when immediately following a non-empty `Paragraph` and `---` otherwise; `looks_like_block_prefix` escapes `***` and Setext underlines (`===`/`---`).
-- **Zero-network / non-executing security:** Remote images never trigger network requests; local images enforce `is_safe_image_source` + symlink/reparse-point rejection (`validate_safe_local_image_path`); raw HTML is strictly inert text; reference links enforce `MAX_LINK_REF_DEFS` and `MAX_DOC_BYTES` expansion budget.
-- **O(n) parsing & O(S log S) normalization:** `InlineScanCache` memoizes failed scans for `_`, `$`, `<!--`, `<tag`, `![`, `[ref]` so 100 KiB pathological inputs parse in `< 50 ms`.
+- **Two-root split preserves both speed and sync hygiene:** Keystroke-level WAL frames and rolling `.bak.*` snapshots stay in `<app_data_dir>/{wal,backups}/`, so typing remains sub-millisecond and crash-safe while `<vault_dir>` never contains `.wal`, `.bak.*`, `.lock`, or machine-local window/update state.
+- **Same-volume atomic vault writes:** Staging files write into `<vault_dir>/.scratchpad/.tmp/` (excluded via `.scratchpad/.gitignore` and swept on open) before atomic replace into `<vault_dir>/<file>`, preserving single-volume atomic rename semantics on NTFS and APFS.
+- **Windows Cloud Filter reparse-tag classification:** Inspect NTFS reparse tags via `FindFirstFileW` (`dwReserved0`) so OneDrive/iCloud/Dropbox Smart Sync placeholders (`IO_REPARSE_TAG_CLOUD*`) are permitted inside `<vault_dir>`, while symlinks (`IO_REPARSE_TAG_SYMLINK`) and junctions (`IO_REPARSE_TAG_MOUNT_POINT`) remain strictly rejected (`ReparsePointRejected`).
+- **SHA-256 content hashes via `sha2`:** Each local WAL header/sidecar records the base SHA-256 of `<vault_dir>/<file>`, laying the exact content-hash foundation consumed by `sync-engine` and Phase 2 `hosted-sync`.
+- **Portable vs. local settings boundary:** `PortableSettings` (`.scratchpad/settings.json`) normalizes OS default fonts to `"system"` (`SYSTEM_FONT_SENTINEL`); `active_tab_id`, `device_id`, `vault_dir`, window bounds/corner, `pinned`, `launch_at_login`, and update state stay in `<app_data_dir>/local-state.json`.
+- **Stable `StorageBackend` seam:** Implement `StorageBackend` on `VaultStorage` so `scratchpad-app` switches cleanly without breaking headless/live E2E test doubles, and migrate `theme_catalog` from a fixed `OnceLock` on `<app_data_dir>/themes` to a reloadable vault-aware loader reading `<vault_dir>/.scratchpad/themes/`.
 
 ## Task List
 
-### Phase 1: Foundation
-- [ ] Slice 1: Extend core IR, `InlineMarks(u16)`, atomic inline objects, validators, and `assert_invariants`
+### Phase 1: Platform & Data Model Foundation
+- [x] Task 1: Add `sha2` dependency and cloud-placeholder-safe `FsOps` primitives
+- [x] Task 2: Implement portable/local schema types, SHA-256 helpers, and cross-OS filename sanitizer
 
-### Phase 2: Block Extensions
-- [ ] Slice 2: H4–H6 & Setext headings, nested blockquotes, callouts, and 4-space indented code blocks
-- [ ] Slice 3: Multi-paragraph footnotes, block math (`$$...$$`), block raw HTML, and hard line breaks
+### Checkpoint: Foundation
+- [x] `cargo test -p scratchpad-storage --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `.\scripts\check-network-isolation.ps1` pass
 
-### Checkpoint: Block Parity
-- [ ] `cargo test --workspace --locked` green; round-trip idempotency for all block constructs
+### Phase 2: Core Vault Engine, Migration & Switching
+- [x] Task 3: Implement `VaultStorage` pure-Markdown store, local WAL durability, and `StorageBackend`
+- [x] Task 4: Implement crash-safe idempotent v1 → vault migration with `backup.done` guard
+- [x] Task 5: Implement vault discovery, corrupt-manifest recovery, and `MoveExisting` / `OpenExisting` switching
 
-### Phase 3: Inline Extensions & Tables
-- [ ] Slice 4: Underscore emphasis (`_`/`__`), inline math (`$...$`), and emoji shortcodes (`:smile:`)
-- [ ] Slice 5: Images (`![alt](url)`), reference-style links (`[text][ref]` + `[ref]: url`), and inline raw HTML
-- [ ] Slice 6: GFM pipe tables (`TableRow`), cell-aware editing, alignment, and serialization
+### Checkpoint: Storage Engine Complete
+- [x] All `scratchpad-storage` unit, proptest, `compat_v1`, `fault_injection`, and `crash_harness` tests pass
 
-### Checkpoint: Core Engine Parity
-- [ ] `cargo test -p scratchpad-core --locked` green; 100 KiB pathological inputs `< 50 ms`
+### Phase 3: Application Integration & Verification
+- [x] Task 6: Wire `VaultStorage`, vault-scoped custom themes, `"system"` font resolution, and schema/changelog checks in `scratchpad-app`
 
-### Phase 4: UI, Security, A11y & E2E
-- [ ] Slice 7: GPUI 3-pass layout/paint (including per-cell tables), H4–H6 keybindings, and platform symlink/reparse image guard
-- [ ] Slice 8: Extend `proptest_editor.rs` (`>= 1000` cases), `editor_element/tests.rs`, `theme.rs` (28 themes), and `tests/e2e/workflows.rs`
-
-### Checkpoint: Complete
-- [ ] All quality, security, performance, and accessibility audits passed
-- [ ] All CI verification commands green and `docs/markdown-support-design.md` updated
+### Checkpoint: Complete (`vault-storage`)
+- [x] Full workspace test, lint, E2E, network-isolation, schema-changelog, and `--bench-latency` checks pass
+- [x] Manual cross-OS audit of `#[cfg(windows)]` and `#[cfg(target_os = "macos")]` branches completed
 
 ## Risks and Mitigations
 | Risk | Impact | Mitigation |
 |---|---|---|
-| Escape bijection drift between `parse_inline`/`parse_block` and `serialize` | High | Adversarial doubt loops + `proptest` (`>= 1000` cases) asserting `to_markdown(from_markdown(to_markdown(doc))) == to_markdown(doc)` |
-| Table `\t` delimiter corrupted by edit/paste/selection | High | Guard `\t` in insert/delete/backspace/selection + enforce exact `\t` count in `assert_invariants` |
-| Quadratic backtracking on hostile `_`, `$`, `<!--`, `[a][b]` | High | `InlineScanCache` monotonic failure bounds + 100 KiB `< 50 ms` benchmarks |
-| Raw color literal or direct `gpui` import regression | Med | Use `Theme` semantic tokens only; verify with `ui-guard` |
+| OneDrive / iCloud / Dropbox Smart Sync folders rejected on Windows by `FILE_ATTRIBUTE_REPARSE_POINT` | High | Task 1 inspects NTFS reparse tag via `FindFirstFileW` (`dwReserved0`), allowing `IO_REPARSE_TAG_CLOUD*` while rejecting symlinks & junctions; unit + Windows tests cover both paths |
+| Mid-migration crash loses or duplicates v1 user notes | High | Task 4 snapshots all v1 files + `backup.done` before writes, uses atomic `local-state.json` as linearization point, and only prunes root v1 files when both markers exist; fault-injection tests crash at every boundary |
+| Case-insensitive filename collisions on Windows / macOS APFS when renaming tabs | Med | Task 2 enforces case-insensitive uniqueness with deterministic ` (2)` suffixing + `proptest` fuzzing over arbitrary Unicode/reserved names |
+| Custom themes stuck on startup `OnceLock` path after vault move | Med | Task 6 replaces `OnceLock` custom theme cache with reloadable vault-dir catalog using cloud-placeholder-safe symlink guard |
+| External sync client (`Dropbox`/`OneDrive`) transiently locks `.md` during atomic replace | Med | Task 3 retains `retry_io` backoff + keeps uncheckpointed edits durable in machine-local `<app_data_dir>/wal/` |
+
+## Open Questions
+None — all open questions were resolved in [spec/SPEC-vault-storage.md](../spec/SPEC-vault-storage.md).

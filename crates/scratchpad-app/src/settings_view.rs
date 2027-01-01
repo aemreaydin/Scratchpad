@@ -86,7 +86,7 @@ const FALLBACK_FONTS: [&str; 6] = [
 const FALLBACK_FONTS: [&str; 4] = [".SystemUIFont", "Sans", "Serif", "DejaVu Sans Mono"];
 
 fn display_font_name(raw: &str) -> &str {
-    if raw == ".SystemUIFont" {
+    if raw == ".SystemUIFont" || raw == scratchpad_storage::SYSTEM_FONT_SENTINEL {
         "System UI"
     } else {
         raw
@@ -1034,10 +1034,10 @@ impl Render for SettingsView {
         }
 
         for pol in ThemePolarity::ALL {
-            let group_entries: Vec<&'static CatalogEntry> = all_themes
+            let group_entries: Vec<CatalogEntry> = all_themes
                 .iter()
-                .copied()
                 .filter(|e| e.polarity == pol)
+                .cloned()
                 .collect();
             if group_entries.is_empty() {
                 continue;

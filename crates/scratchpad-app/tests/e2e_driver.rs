@@ -208,7 +208,11 @@ fn live_driver_workflow_security_tabs_settings_and_cold_restart() {
         drv.quit_cleanly();
     }
 
-    let reopened = scratchpad_storage::WorkspaceStorage::open(dir.path()).expect("reopen storage");
+    let reopened = scratchpad_storage::VaultStorage::open(dir.path()).expect("reopen storage");
+    assert!(
+        reopened.vault_dir().join("Second.md").exists(),
+        "renamed tab should materialize as plain Second.md inside vault"
+    );
     assert_eq!(
         reopened.load_metadata().settings.theme_id.as_str(),
         "dracula"

@@ -1,41 +1,179 @@
-# Task Checklist: Full CommonMark + GFM + Extended Markdown Parity
+# Task Checklist: `vault-storage` (Phase 1 — Multi-Device Sync)
 
-## Slice 1: Core IR, Atomic Inline Objects, Validators & Invariants
-- **Acceptance:** All new `BlockKind` variants, `InlineMarks(u16)` (`MATH`, `RAW_HTML`), `InlineSpan.link_ref`, `InlineImage`, `InlineEmoji`, `Block.hard_break`, `is_safe_image_source`, and extended `assert_invariants` compile across the workspace with zero regressions.
-- **Verify:** `cargo test --workspace --locked`
-- **Files:** `crates/scratchpad-core/src/{lib.rs,model.rs,editor/spans.rs,editor/invariants.rs,editor/mod.rs,editor/editing.rs,editor/navigation.rs,editor/triggers.rs,markdown/parse_block.rs,markdown/serialize.rs}`, `crates/scratchpad-app/src/editor_element/{runs.rs,paint.rs}`
+Source plan: [tasks/plan.md](./plan.md)
+Source spec: [spec/SPEC-vault-storage.md](../spec/SPEC-vault-storage.md)
 
-## Slice 2: H4–H6 & Setext Headings, Nested Blockquotes, Callouts, Indented Code
-- **Acceptance:** All 4 block constructs parse, round-trip idempotently, obey `***` vs `---` and 4-space vs `MAX_LIST_INDENT` disambiguation, support live triggers with 1-step Undo, and pass characterization tests.
-- **Verify:** `cargo test -p scratchpad-core --locked`
-- **Files:** `crates/scratchpad-core/src/markdown/{parse_block.rs,serialize.rs}`, `crates/scratchpad-core/src/editor/{triggers.rs,editing.rs,spans.rs}`, `crates/scratchpad-core/tests/extended_markdown_characterization.rs`
+## Task 1: Add `sha2` dependency and cloud-placeholder-safe `FsOps` primitives
 
-## Slice 3: Multi-Paragraph Footnotes, Block Math, Block HTML, Hard Line Breaks
-- **Acceptance:** `FootnoteCont`, `MathBlock`, `HtmlBlock`, and `hard_break` parse, serialize idempotently, enforce orphan-`FootnoteCont` promotion, support triggers/`Shift+Enter`, and pass characterization tests.
-- **Verify:** `cargo test -p scratchpad-core --locked`
-- **Files:** `crates/scratchpad-core/src/markdown/{parse_block.rs,serialize.rs}`, `crates/scratchpad-core/src/editor/{editing.rs,mod.rs}`, `crates/scratchpad-core/tests/extended_markdown_characterization.rs`
+**Description:** Add `sha2` to the workspace and `scratchpad-storage`, and extend `FsOps` / `Win32Fs` / `PosixFs` so `<vault_dir>` accepts Windows Cloud Filter reparse tags (`IO_REPARSE_TAG_CLOUD*`) while continuing to reject symlinks and NTFS junctions (`ReparsePointRejected`), and without setting `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` on user vault folders.
 
-## Slice 4: Underscore Emphasis, Inline Math, Emoji Shortcodes
-- **Acceptance:** CommonMark §6.2 intraword `_`/`__`, `$...$` inline math, and `:shortcode:` atomic `InlineEmoji` parse in `O(n)`, serialize bijectively, support live triggers with 1-step Undo, and pass characterization tests.
-- **Verify:** `cargo test -p scratchpad-core --locked`
-- **Files:** `crates/scratchpad-core/src/markdown/{mod.rs,emoji.rs,parse_inline.rs,serialize.rs}`, `crates/scratchpad-core/src/editor/triggers.rs`, `crates/scratchpad-core/tests/extended_markdown_characterization.rs`
+**Acceptance criteria:**
+- [x] `sha2` compiles cleanly in `scratchpad-storage` with zero network/HTTP/TLS transitive crates (`check-network-isolation.ps1` green).
+- [x] Windows reparse-tag helper classifies `IO_REPARSE_TAG_SYMLINK` and `IO_REPARSE_TAG_MOUNT_POINT` as rejected symlinks/junctions while permitting `IO_REPARSE_TAG_CLOUD*` placeholders.
+- [x] `FsOps` distinguishes local app-data directory creation (unindexed) from user vault directory creation (leaves OS indexing attributes untouched).
 
-## Slice 5: Images, Reference-Style Links, Inline Raw HTML
-- **Acceptance:** `![alt](url)`, 2-pass `[text][ref]` + `[ref]: url` (with amplification budget), and CommonMark §6.6 inline raw HTML parse in `O(n)`, serialize idempotently, reject unsafe URLs/paths, and pass characterization tests.
-- **Verify:** `cargo test -p scratchpad-core --locked`
-- **Files:** `crates/scratchpad-core/src/markdown/{parse_block.rs,parse_inline.rs,serialize.rs}`, `crates/scratchpad-core/src/editor/{triggers.rs,spans.rs}`, `crates/scratchpad-core/tests/extended_markdown_characterization.rs`
+**Verification:**
+- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
+- [x] Guards pass: `.\scripts\check-network-isolation.ps1`
+- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
 
-## Slice 6: GFM Pipe Tables
-- **Acceptance:** GFM §4.10 pipe tables parse, align, serialize canonically with `\|` escaping, support `Tab`/`Shift+Tab`/`Enter`/`Backspace`/`Delete` cell editing and live delimiter trigger, preserve `\t` invariants, and pass characterization tests.
-- **Verify:** `cargo test -p scratchpad-core --locked`
-- **Files:** `crates/scratchpad-core/src/markdown/{parse_block.rs,serialize.rs}`, `crates/scratchpad-core/src/editor/{editing.rs,mod.rs,invariants.rs}`, `crates/scratchpad-core/tests/extended_markdown_characterization.rs`
+**Dependencies:** None
 
-## Slice 7: GPUI Layout/Paint, Keybindings & Platform Image Security Guard
-- **Acceptance:** All 11 constructs render cleanly in 3-pass GPUI paint (including per-cell table layout/caret/hit-testing), `Mod+Alt+4..6` shortcuts work, `validate_safe_local_image_path` rejects symlinks/reparse points/traversal, and `ui-guard` passes.
-- **Verify:** `cargo test --workspace --locked` and `.\scripts\release-ops.ps1 -Action ui-guard`
-- **Files:** `crates/scratchpad-platform/src/lib.rs`, `crates/scratchpad-app/src/editor_element/{mod.rs,layout.rs,runs.rs,paint.rs}`, `crates/scratchpad-app/src/view/{keymap.rs,render.rs,input.rs}`
+**Files likely touched:**
+- `Cargo.toml`
+- `crates/scratchpad-storage/Cargo.toml`
+- `crates/scratchpad-storage/src/fs_ops.rs`
+- `crates/scratchpad-storage/src/win_fs.rs`
 
-## Slice 8: Proptest Fuzzing, 28-Theme Accessibility & Headless E2E
-- **Acceptance:** `proptest_editor.rs` (`>= 1000` cases), `editor_element/tests.rs`, `theme.rs` (all 28 themes WCAG/APCA/Oklab), and `tests/e2e/workflows.rs` cover every new construct and pass with zero warnings.
-- **Verify:** `cargo test --workspace --locked` and `.\scripts\run-e2e.ps1 -Live`
-- **Files:** `crates/scratchpad-core/tests/proptest_editor.rs`, `crates/scratchpad-app/src/editor_element/tests.rs`, `crates/scratchpad-app/src/theme.rs`, `crates/scratchpad-app/tests/e2e/workflows.rs`
+**Estimated scope:** Medium (4 files)
+
+---
+
+## Task 2: Implement portable/local schema types, SHA-256 helpers, and cross-OS filename sanitizer
+
+**Description:** Create the pure data model for the two-root vault architecture (`VaultTabEntry`, `VaultManifest`, `PortableSettings`, `LocalState`, `SYSTEM_FONT_SENTINEL`, `VaultSwitchMode`), SHA-256 canonical LF content-hash helper, and cross-OS `sanitize_note_filename` with case-insensitive collision resolution and `proptest` coverage.
+
+**Acceptance criteria:**
+- [x] `PortableSettings` and `LocalState` round-trip through deterministic 2-space pretty JSON, clamp/sanitize invalid values, and normalize OS default fonts (`"Segoe UI Variable Text"`, `".SystemUIFont"`) to `"system"`.
+- [x] `sanitize_note_filename` rejects path traversal, reserved Windows device names, control/bidi/invalid chars, trailing dots/spaces, `.scratchpad` collisions, caps length at 120 UTF-8 bytes, and resolves case-insensitive collisions deterministically.
+- [x] `proptest` verifies arbitrary tab titles and UTF-8 bodies produce valid flat `.md` filenames and deterministic lowercase 64-hex SHA-256 hashes.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
+- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+
+**Dependencies:** Task 1
+
+**Files likely touched:**
+- `crates/scratchpad-storage/src/vault_model.rs`
+- `crates/scratchpad-storage/src/lib.rs`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+## Checkpoint: After Tasks 1–2
+- [x] `cargo fmt --check` passes
+- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
+- [x] `cargo test -p scratchpad-storage --locked` passes
+- [x] `.\scripts\check-network-isolation.ps1` passes
+
+---
+
+## Task 3: Implement `VaultStorage` pure-Markdown store, local WAL durability, and `StorageBackend`
+
+**Description:** Implement `VaultStorage` managing `<app_data_dir>` (`.lock`, `local-state.json`, `wal/<tab_id>.wal` with base SHA-256 tracking, `backups/`) and `<vault_dir>` (pure UTF-8 LF `.md` files with zero JSON front-matter, `.scratchpad/{tabs.json,settings.json,.gitignore,.tmp/}`). Implement `StorageBackend` including tab rename → atomic `.md` file rename (preserving immutable `id`), zero-byte empty `.md` support, and `SharingViolation` retry resilience.
+
+**Acceptance criteria:**
+- [x] Fresh `VaultStorage::open` creates pure UTF-8 `.md` notes and `.scratchpad/{tabs.json,settings.json,.gitignore}` inside `<vault_dir>` with zero `.wal`, `.bak.*`, or `.lock` files ever written there.
+- [x] `commit_tab` writes durably to local `<app_data_dir>/wal/` with base SHA-256, flushes atomically via `.scratchpad/.tmp/` → replace, truncates WAL strictly after replace succeeds, and tolerates transient `SharingViolation` locks.
+- [x] `rename_tab` atomically renames the `.md` file to the sanitized title (falling back to `<id>.md` when untitled) while keeping `VaultTabEntry.id` immutable; zero-byte `.md` files open cleanly as empty notes.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
+- [x] Fault injection passes: `cargo test -p scratchpad-storage --test fault_injection --locked`
+- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+
+**Dependencies:** Task 1, Task 2
+
+**Files likely touched:**
+- `crates/scratchpad-storage/src/vault.rs`
+- `crates/scratchpad-storage/src/lib.rs`
+- `crates/scratchpad-storage/tests/fault_injection.rs`
+
+**Estimated scope:** Medium (3 files)
+
+---
+
+## Task 4: Implement crash-safe idempotent v1 → vault migration with `backup.done` guard
+
+**Description:** Build automatic one-time migration from v1 root storage (`manifest.md`, `meta.md`, `tab-*.md`, `tab-*.wal`, `themes/`) into the two-root vault layout, replaying any uncheckpointed v1 WAL frames, stripping v1 JSON front-matter envelopes, copying custom themes into `.scratchpad/themes/`, using atomic `local-state.json` as the linearization point, and pruning legacy files only after both `backup.done` and `local-state.json` exist.
+
+**Acceptance criteria:**
+- [x] Opening `crates/scratchpad-storage/tests/fixtures/v1` migrates all tabs, uncheckpointed WAL text, titles, portable settings (`"system"` font), custom themes, and local window/update state losslessly with an immutable `backup-v1-to-vault-*` backup.
+- [x] Simulated crashes injected before `backup.done`, mid-note materialization, before `local-state.json`, and after `local-state.json` before prune all recover cleanly on reopen with zero data loss or duplicate tabs.
+- [x] All existing `compat_v1.rs` tests remain green.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p scratchpad-storage --test compat_v1 --test crash_harness --locked`
+- [x] Full crate tests pass: `cargo test -p scratchpad-storage --locked`
+
+**Dependencies:** Task 3
+
+**Files likely touched:**
+- `crates/scratchpad-storage/src/migration.rs`
+- `crates/scratchpad-storage/src/vault.rs`
+- `crates/scratchpad-storage/tests/compat_v1.rs`
+- `crates/scratchpad-storage/tests/crash_harness.rs`
+
+**Estimated scope:** Medium (4 files)
+
+---
+
+## Task 5: Implement vault discovery, corrupt-manifest recovery, and `MoveExisting` / `OpenExisting` switching
+
+**Description:** Add corrupt `.scratchpad/tabs.json` quarantine + recovery from `<app_data_dir>/backups/` or top-level `*.md` scanning, safe adoption of externally created plain UTF-8 `.md` files, and `VaultStorage::switch_vault(target_dir, VaultSwitchMode)` supporting `MoveExisting` (Machine A move, refusing silent overwrites) and `OpenExisting` (Machine B attach preserving remote vault files and local window state).
+
+**Acceptance criteria:**
+- [x] Corrupt or missing `.scratchpad/tabs.json` is quarantined in `<app_data_dir>/backups/` and rebuilt from backups or discovered top-level `*.md` files without losing any note.
+- [x] `MoveExisting` copies vault files atomically to an empty target folder, updates `local-state.json`, and refuses to silently overwrite conflicting `.md` files in a non-empty target.
+- [x] `OpenExisting` attaches to an already-populated vault folder, loading remote notes, tab order, portable settings, and themes without overwriting any vault file or clobbering Machine B's local window/update preferences.
+
+**Verification:**
+- [x] Tests pass: `cargo test -p scratchpad-storage --test vault_switch --locked`
+- [x] Full crate tests pass: `cargo test -p scratchpad-storage --locked`
+
+**Dependencies:** Task 3, Task 4
+
+**Files likely touched:**
+- `crates/scratchpad-storage/src/vault.rs`
+- `crates/scratchpad-storage/tests/vault_switch.rs`
+
+**Estimated scope:** Small (2 files)
+
+---
+
+## Checkpoint: After Tasks 3–5
+- [x] `cargo fmt --check` passes
+- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
+- [x] `cargo test -p scratchpad-storage --locked` passes (including `compat_v1`, `fault_injection`, `crash_harness`, `vault_switch`)
+- [x] `.\scripts\check-network-isolation.ps1` passes
+
+---
+
+## Task 6: Wire `VaultStorage`, vault-scoped custom themes, `"system"` font resolution, and schema/changelog checks in `scratchpad-app`
+
+**Description:** Switch `scratchpad-app` startup (`main.rs`) to open `VaultStorage` (respecting `--data-dir`), replace `theme_catalog`'s fixed `OnceLock` custom-theme loader with a reloadable vault-aware loader reading `<vault_dir>/.scratchpad/themes/` (using cloud-placeholder-safe symlink validation), resolve `SYSTEM_FONT_SENTINEL` (`"system"`) to the host OS default font in Settings and rendering, and document any schema changes in `CHANGELOG.md` if required by `check-schema-changelog.ps1`.
+
+**Acceptance criteria:**
+- [x] App launches cleanly on both fresh and migrated v1 profiles via `VaultStorage`, with `--data-dir` isolation preserved for E2E and driver tests.
+- [x] Custom themes placed in `<vault_dir>/.scratchpad/themes/` load at startup and reload cleanly when the vault path changes, while rejecting symlinks/junctions and allowing Windows Cloud Filter placeholders.
+- [x] `"system"` font resolves to the native OS UI font in both editor rendering and Settings display (`"System UI"`), and all workspace tests, E2E suites, and latency budgets pass.
+
+**Verification:**
+- [x] Tests pass: `cargo test --workspace --locked`
+- [x] Guards pass: `.\scripts\check-network-isolation.ps1` and `.\scripts\check-schema-changelog.ps1`
+- [x] E2E passes: `.\scripts\run-e2e.ps1 -Live`
+- [x] Latency harness passes: `cargo run --release --bin scratchpad -- --bench-latency`
+- [x] Manual check: Audit `#[cfg(windows)]` and `#[cfg(target_os = "macos")]` branches for warnings/parity
+
+**Dependencies:** Task 5
+
+**Files likely touched:**
+- `crates/scratchpad-app/src/main.rs`
+- `crates/scratchpad-app/src/theme_catalog.rs`
+- `crates/scratchpad-app/src/settings_view.rs`
+- `crates/scratchpad-app/src/view/mod.rs`
+- `CHANGELOG.md`
+
+**Estimated scope:** Medium (5 files)
+
+---
+
+## Checkpoint: Complete (`vault-storage`)
+- [x] `cargo fmt --check` passes
+- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
+- [x] `cargo test --workspace --locked` passes
+- [x] `.\scripts\check-network-isolation.ps1` and `.\scripts\check-schema-changelog.ps1` pass
+- [x] `.\scripts\run-e2e.ps1 -Live` and `cargo run --release --bin scratchpad -- --bench-latency` pass
+- [x] Ready for human review before moving to `sync-engine` planning

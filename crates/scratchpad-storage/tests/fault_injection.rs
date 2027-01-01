@@ -22,8 +22,8 @@ use scratchpad_storage::format::{
 };
 use scratchpad_storage::fs_ops::{FsOps, LockGuard, WalHandle};
 use scratchpad_storage::{
-    AppMetadata, DurableDocStore, StorageBackend, StoreConfig, UpdateHandoffReceipt,
-    WorkspaceStorage, sanitize_semver_string,
+    AppMetadata, DurableDocStore, StorageBackend, StoreConfig, UpdateHandoffReceipt, VaultConfig,
+    VaultStorage, WorkspaceStorage, sanitize_semver_string,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -128,6 +128,22 @@ impl FsOps for SpyFs {
         st.events.push("atomic_replace_ok".to_owned());
         drop(st);
         self.inner.write_and_atomic_replace(tmp, target, data)
+    }
+    fn write_vault_file_atomic(&self, tmp: &Path, target: &Path, data: &[u8]) -> io::Result<()> {
+        assert!(
+            tmp.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new(".tmp")),
+            "vault staging file must live in .scratchpad/.tmp"
+        );
+        let mut st = self.state.lock().unwrap();
+        if st.fail_replace_times > 0 {
+            st.fail_replace_times -= 1;
+            let code = st.replace_err_code;
+            st.events.push(format!("vault_atomic_replace_fail:{code}"));
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        st.events.push("vault_atomic_replace_ok".to_owned());
+        drop(st);
+        self.inner.write_vault_file_atomic(tmp, target, data)
     }
     fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {
         self.state
@@ -899,5 +915,81 @@ fn flush_all_urgent_returns_err_when_metadata_replace_fails() {
     assert!(
         res.is_err(),
         "flush_all_urgent must not swallow metadata flush failure"
+    );
+}
+
+#[test]
+fn vault_storage_sharing_violation_preserves_local_wal_and_flushes_when_unlocked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(Mutex::new(SpyState::default()));
+    let inner: Arc<dyn FsOps> = {
+        #[cfg(windows)]
+        {
+            Arc::new(scratchpad_storage::win_fs::Win32Fs)
+        }
+        #[cfg(not(windows))]
+        {
+            Arc::new(scratchpad_storage::fs_ops::posix_fs::PosixFs)
+        }
+    };
+    let spy = Arc::new(SpyFs {
+        inner,
+        state: state.clone(),
+    });
+    let mut cfg = VaultConfig::default();
+    cfg.store.normal_retry_budget = Duration::from_millis(60);
+    cfg.store.max_retry_attempts = 2;
+
+    let mut vault =
+        VaultStorage::open_with_config(spy, tmp.path().to_path_buf(), None, cfg).unwrap();
+
+    // Exhaust retries on vault replace to simulate Dropbox/OneDrive holding a lock on tab-1.md.
+    {
+        let mut st = state.lock().unwrap();
+        st.fail_replace_times = 10;
+        st.replace_err_code = TEST_RETRYABLE_ERR;
+        st.events.clear();
+    }
+
+    let stats = vault.commit_tab("tab-1", "locked vault write").unwrap();
+    assert!(!stats.checkpointed);
+    assert!(stats.checkpoint_pending);
+    assert!(
+        std::fs::metadata(tmp.path().join("wal/tab-1.wal"))
+            .unwrap()
+            .len()
+            > 0,
+        "local WAL must stay intact until vault replace succeeds"
+    );
+
+    // Clear simulated lock and checkpoint: vault replace succeeds strictly before WAL truncate.
+    {
+        let mut st = state.lock().unwrap();
+        st.fail_replace_times = 0;
+        st.events.clear();
+    }
+    vault.checkpoint_all().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(vault.vault_dir().join("tab-1.md")).unwrap(),
+        "locked vault write"
+    );
+    assert_eq!(
+        std::fs::metadata(tmp.path().join("wal/tab-1.wal"))
+            .unwrap()
+            .len(),
+        0
+    );
+    let events = state.lock().unwrap().events.clone();
+    let replace_idx = events
+        .iter()
+        .position(|e| e == "vault_atomic_replace_ok")
+        .expect("vault_atomic_replace_ok event");
+    let trunc_idx = events
+        .iter()
+        .position(|e| e == "wal_truncate:0")
+        .expect("wal_truncate event");
+    assert!(
+        replace_idx < trunc_idx,
+        "WAL must truncate strictly after atomic vault replace: {events:?}"
     );
 }

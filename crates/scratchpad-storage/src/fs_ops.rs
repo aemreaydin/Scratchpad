@@ -1,10 +1,36 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Returns true only for Windows Cloud Filter / OneDrive placeholder reparse tags.
+/// Symlinks (`0xA000_000C`), junctions (`0xA000_0003`), and unknown tags return false.
+pub fn is_cloud_filter_reparse_tag(tag: u32) -> bool {
+    const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+    const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+    const IO_REPARSE_TAG_ONEDRIVE: u32 = 0x8000_0021;
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE || tag == IO_REPARSE_TAG_ONEDRIVE
+}
+
 /// Platform-abstracted filesystem primitives for crash-safe persistence and deterministic fault injection.
 pub trait FsOps: Send + Sync {
     fn ensure_dir(&self, dir: &Path) -> io::Result<()>;
+
+    /// Creates a user-facing vault directory without restricting OS indexing or custom umask.
+    fn ensure_vault_dir(&self, dir: &Path) -> io::Result<()> {
+        self.ensure_dir(dir)
+    }
+
     fn is_reparse_point(&self, path: &Path) -> io::Result<bool>;
+
+    /// Returns true if `path` is a symlink/junction (or any reparse point when `allow_cloud_placeholder` is false).
+    fn is_rejected_reparse_point(
+        &self,
+        path: &Path,
+        allow_cloud_placeholder: bool,
+    ) -> io::Result<bool> {
+        let _ = allow_cloud_placeholder;
+        self.is_reparse_point(path)
+    }
+
     fn exists(&self, path: &Path) -> bool;
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>>;
@@ -27,6 +53,16 @@ pub trait FsOps: Send + Sync {
         target_path: &Path,
         data: &[u8],
     ) -> io::Result<()>;
+
+    /// Atomically writes a user-facing vault file without applying local-only non-indexed attributes.
+    fn write_vault_file_atomic(
+        &self,
+        tmp_path: &Path,
+        target_path: &Path,
+        data: &[u8],
+    ) -> io::Result<()> {
+        self.write_and_atomic_replace(tmp_path, target_path, data)
+    }
 
     /// Creates a backup snapshot of `src` at `dst` via O(1) hardlink + atomic rename on NTFS,
     /// falling back to copy + flush + atomic replace on non-NTFS volumes.
@@ -114,6 +150,9 @@ pub mod posix_fs {
             {
                 std::fs::create_dir_all(dir)
             }
+        }
+        fn ensure_vault_dir(&self, dir: &Path) -> io::Result<()> {
+            std::fs::create_dir_all(dir)
         }
         fn is_reparse_point(&self, path: &Path) -> io::Result<bool> {
             match std::fs::symlink_metadata(path) {
@@ -219,5 +258,29 @@ pub mod posix_fs {
             sync_parent_dir(dst);
             Ok(())
         }
+    }
+}
+
+/// Checks whether `path` is a rejected symlink/junction using the active OS filesystem adapter.
+pub fn is_symlink_or_junction(path: &Path, allow_cloud_placeholder: bool) -> io::Result<bool> {
+    crate::store::default_fs_ops().is_rejected_reparse_point(path, allow_cloud_placeholder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cloud_filter_reparse_tag;
+
+    #[test]
+    fn cloud_filter_tag_classification_rejects_symlinks_and_junctions() {
+        assert!(!is_cloud_filter_reparse_tag(0xA000_000C)); // IO_REPARSE_TAG_SYMLINK
+        assert!(!is_cloud_filter_reparse_tag(0xA000_0003)); // IO_REPARSE_TAG_MOUNT_POINT
+        assert!(!is_cloud_filter_reparse_tag(0x0000_0000));
+        assert!(!is_cloud_filter_reparse_tag(0x8000_001B)); // unrelated appexec link
+
+        assert!(is_cloud_filter_reparse_tag(0x9000_001A)); // IO_REPARSE_TAG_CLOUD
+        assert!(is_cloud_filter_reparse_tag(0x9000_101A)); // IO_REPARSE_TAG_CLOUD_1
+        assert!(is_cloud_filter_reparse_tag(0x9000_601A)); // IO_REPARSE_TAG_CLOUD_6
+        assert!(is_cloud_filter_reparse_tag(0x9000_F01A)); // IO_REPARSE_TAG_CLOUD_F
+        assert!(is_cloud_filter_reparse_tag(0x8000_0021)); // IO_REPARSE_TAG_ONEDRIVE
     }
 }

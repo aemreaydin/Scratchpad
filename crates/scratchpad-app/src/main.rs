@@ -25,7 +25,7 @@ use scratchpad_platform::{
     VisibilityState, WindowAnchor, WindowController, platform_startup_registrar,
 };
 use scratchpad_storage::{
-    SavedWindowPos, StorageBackend, UpdateHandoffReceipt, WindowCorner, WorkspaceStorage,
+    SavedWindowPos, StorageBackend, UpdateHandoffReceipt, VaultStorage, WindowCorner,
     default_storage_dir,
 };
 use std::path::PathBuf;
@@ -773,7 +773,7 @@ fn main() {
         .spawn(move || {
             let deadline = storage_post_update.then(|| Instant::now() + Duration::from_secs(3));
             loop {
-                match WorkspaceStorage::open(&storage_dir_bg) {
+                match VaultStorage::open(&storage_dir_bg) {
                     Ok(ws) => return Ok(ws),
                     Err(scratchpad_storage::StorageError::AlreadyLocked { .. })
                         if deadline.is_some_and(|dl| Instant::now() < dl) =>
@@ -840,7 +840,10 @@ fn main() {
 
     // Join storage AFTER application() finishes graphics init so disk I/O overlaps startup.
     let mut storage: Box<dyn StorageBackend> = match storage_thread.join() {
-        Ok(Ok(ws)) => Box::new(ws),
+        Ok(Ok(vault)) => {
+            scratchpad_app::theme_catalog::reload_custom_themes(&vault.themes_dir());
+            Box::new(vault)
+        }
         Ok(Err(err)) => {
             eprintln!("Failed to open storage at {}: {err}", storage_dir.display());
             return;

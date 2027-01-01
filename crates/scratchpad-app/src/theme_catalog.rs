@@ -5,12 +5,13 @@ use crate::theme_color::{
     rgb_to_oklch, simulate_deuteranopia, simulate_protanopia, step_surface, to_hex_rgb, with_alpha,
 };
 use gpui_kit::{Rgba, rgb};
-use scratchpad_storage::ThemeId;
+use parking_lot::RwLock;
+use scratchpad_storage::{ThemeId, VAULT_META_DIR, VAULT_THEMES_DIR, is_symlink_or_junction};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MAX_CUSTOM_THEME_BYTES: u64 = 256 * 1024;
 const MAX_CUSTOM_THEMES: usize = 128;
@@ -1019,7 +1020,10 @@ fn bundled_entries() -> Vec<CatalogEntry> {
 }
 
 pub fn default_user_themes_dir() -> PathBuf {
-    scratchpad_storage::default_storage_dir().join("themes")
+    scratchpad_storage::default_storage_dir()
+        .join("vault")
+        .join(VAULT_META_DIR)
+        .join(VAULT_THEMES_DIR)
 }
 
 fn slugify_stem(stem: &str) -> String {
@@ -1047,25 +1051,20 @@ fn slugify_stem(stem: &str) -> String {
     }
 }
 
-fn is_reparse_point_meta(meta: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    meta.file_type().is_symlink()
+fn is_rejected_theme_path(path: &Path) -> bool {
+    is_symlink_or_junction(path, true).unwrap_or(true)
 }
 
 /// Loads optional user-supplied Ghostty or VS Code JSON theme files from `dir`.
-/// Silently skips unreadable, oversized (>256 KB), reparse-point, unsafe-named, or corrupt files.
+/// Silently skips unreadable, oversized (>256 KB), symlink/junction, unsafe-named, or corrupt files.
 pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+    if is_rejected_theme_path(dir) {
+        return Vec::new();
+    }
+    let Ok(dir_meta) = std::fs::metadata(dir) else {
         return Vec::new();
     };
-    if !dir_meta.is_dir() || is_reparse_point_meta(&dir_meta) {
+    if !dir_meta.is_dir() {
         return Vec::new();
     }
     let Ok(rd) = std::fs::read_dir(dir) else {
@@ -1078,10 +1077,13 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
             break;
         }
         let path = item.path();
-        let Ok(entry_meta) = std::fs::symlink_metadata(&path) else {
+        if is_rejected_theme_path(&path) {
+            continue;
+        }
+        let Ok(entry_meta) = std::fs::metadata(&path) else {
             continue;
         };
-        if !entry_meta.is_file() || is_reparse_point_meta(&entry_meta) {
+        if !entry_meta.is_file() {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -1114,7 +1116,7 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
             continue;
         };
         if !file_meta.is_file()
-            || is_reparse_point_meta(&file_meta)
+            || is_rejected_theme_path(&path)
             || file_meta.len() > MAX_CUSTOM_THEME_BYTES
         {
             continue;
@@ -1161,16 +1163,26 @@ pub fn load_custom_themes_from_dir(dir: &Path) -> Vec<CatalogEntry> {
     out
 }
 
-/// Process-wide catalog combining built-ins, build-time bundled themes, and optional disk themes.
-pub fn catalog() -> &'static [CatalogEntry] {
-    static CATALOG: OnceLock<Vec<CatalogEntry>> = OnceLock::new();
-    CATALOG
-        .get_or_init(|| {
-            let mut all = bundled_entries();
-            all.extend(load_custom_themes_from_dir(&default_user_themes_dir()));
-            all
-        })
-        .as_slice()
+fn build_catalog_for_dir(themes_dir: &Path) -> Arc<Vec<CatalogEntry>> {
+    let mut all = bundled_entries();
+    all.extend(load_custom_themes_from_dir(themes_dir));
+    Arc::new(all)
+}
+
+fn catalog_store() -> &'static RwLock<Arc<Vec<CatalogEntry>>> {
+    static CATALOG: OnceLock<RwLock<Arc<Vec<CatalogEntry>>>> = OnceLock::new();
+    CATALOG.get_or_init(|| RwLock::new(build_catalog_for_dir(&default_user_themes_dir())))
+}
+
+/// Reloads the process-wide custom theme catalog from the active vault's `.scratchpad/themes/` directory.
+pub fn reload_custom_themes(themes_dir: &Path) {
+    let updated = build_catalog_for_dir(themes_dir);
+    *catalog_store().write() = updated;
+}
+
+/// Process-wide catalog combining built-ins, build-time bundled themes, and active vault disk themes.
+pub fn catalog() -> Arc<Vec<CatalogEntry>> {
+    catalog_store().read().clone()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1178,25 +1190,25 @@ pub fn bundled_catalog() -> Vec<CatalogEntry> {
     bundled_entries()
 }
 
-pub fn find_entry(id: &ThemeId) -> Option<&'static CatalogEntry> {
+pub fn find_entry(id: &ThemeId) -> Option<CatalogEntry> {
     let norm = id.as_str();
-    catalog().iter().find(|e| e.id.as_str() == norm)
+    catalog().iter().find(|e| e.id.as_str() == norm).cloned()
 }
 
 pub fn is_known_theme_id(id: &str) -> bool {
     catalog().iter().any(|e| e.id.as_str() == id)
 }
 
-pub fn label_for(id: &ThemeId) -> &'static str {
-    find_entry(id).map_or("Dark", |e| e.label.as_str())
+pub fn label_for(id: &ThemeId) -> String {
+    find_entry(id).map_or_else(|| "Dark".to_owned(), |e| e.label)
 }
 
 /// Canonical display ordering for Settings UI (Dark, Light, High Contrast) with zero drift.
-pub fn grouped_entries() -> Vec<&'static CatalogEntry> {
+pub fn grouped_entries() -> Vec<CatalogEntry> {
     let all = catalog();
     let mut out = Vec::with_capacity(all.len());
     for pol in ThemePolarity::ALL {
-        out.extend(all.iter().filter(|e| e.polarity == pol));
+        out.extend(all.iter().filter(|e| e.polarity == pol).cloned());
     }
     out
 }
