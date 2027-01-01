@@ -4,6 +4,7 @@ pub mod fs_ops;
 pub mod migration;
 pub mod paths;
 pub mod store;
+pub mod sync;
 pub mod vault;
 pub mod vault_model;
 pub mod workspace_store;

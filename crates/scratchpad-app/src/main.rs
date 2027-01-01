@@ -5,6 +5,7 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scratchpad_app::settings_view::{
     SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
 };
+use scratchpad_app::sync_service::SyncService;
 use scratchpad_app::theme::Theme;
 use scratchpad_app::update_service::{
     DEFAULT_RELEASES_PAGE_URL, LiveUpdateController, PostUpdateHandoff, ReconcileOutcome,
@@ -1011,7 +1012,17 @@ fn main() {
         suppress_blur_until: Mutex::new(None),
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
+        sync_handle: Mutex::new(None),
+        active_dirty_note: Arc::new(Mutex::new(None)),
     });
+    let dirty_for_sync = shared.active_dirty_note.clone();
+    let sync_service = SyncService::start(
+        shared.storage.clone(),
+        Arc::new(move || dirty_for_sync.lock().clone()),
+    );
+    if let Some(ref svc) = sync_service {
+        *shared.sync_handle.lock() = Some(svc.handle());
+    }
     let shared_for_quit = shared.clone();
     let hk_svc_for_run = hotkey_service_slot.clone();
     let hk_err_for_run = hotkey_error_slot.clone();
@@ -1181,6 +1192,9 @@ fn main() {
             }
             if let Some(svc) = quit_hotkey.lock().as_ref() {
                 svc.remove_tray_icon();
+            }
+            if let Some(h) = quit_shared.sync_handle.lock().as_ref() {
+                h.shutdown();
             }
             async {}
         })
@@ -1508,6 +1522,52 @@ fn main() {
                 .await;
             }
 
+            if let Some(sync_service) = sync_service {
+                let sync_rx = sync_service.event_receiver();
+                let win_sync = win_slot.clone();
+                let shared_sync = shared_main.clone();
+                cx.spawn(async move |cx| {
+                    // Keep SyncService owned by this long-lived task so Drop doesn't shut it down after app.run init.
+                    let _sync_service = sync_service;
+                    while let Ok(ev) = sync_rx.recv().await {
+                        let hc = query_accessibility_settings().high_contrast;
+                        if let Some((h, view)) = win_sync.lock().clone() {
+                            let _ = cx.update_window(h, |_, window, cx| {
+                                view.update(cx, |v, cx| v.apply_sync_event(ev, hc, cx));
+                                window.refresh();
+                            });
+                        } else {
+                            // Keep shared state warm even while running headless.
+                            match ev {
+                                scratchpad_storage::sync::SyncEvent::SettingsReloaded(portable) => {
+                                    let mut s = shared_sync.settings.lock();
+                                    s.font_family = scratchpad_storage::resolve_portable_font(
+                                        &portable.font_family,
+                                    );
+                                    s.font_size = portable.font_size;
+                                    s.font_weight = portable.font_weight;
+                                    s.content_max_width = portable.content_max_width;
+                                    s.theme_id = portable.theme_id;
+                                    *s = s.clone().sanitized();
+                                }
+                                scratchpad_storage::sync::SyncEvent::ThemesReloaded => {
+                                    let themes_dir = shared_sync
+                                        .storage
+                                        .lock()
+                                        .as_vault()
+                                        .map(|v| v.themes_dir());
+                                    if let Some(dir) = themes_dir {
+                                        scratchpad_app::theme_catalog::reload_custom_themes(&dir);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                })
+                .detach();
+            }
+
             // Event-driven Tier-2 Deep Idle monitor (0 timer wakeups while visible or headless).
             if driver_mode {
                 return;
@@ -1714,6 +1774,9 @@ fn main() {
                             *shared_main.suppress_blur_until.lock() =
                                 Some(Instant::now() + Duration::from_millis(350));
                             shared_main.controller.show_and_focus(hwnd);
+                            if let Some(handle) = shared_main.sync_handle.lock().as_ref() {
+                                handle.reconcile_on_focus();
+                            }
                             if let Some((h, view)) = win_slot.lock().clone() {
                                 let s_now = shared_main.settings.lock().clone();
                                 let _ = cx.update_window(h, |_, window, cx| {

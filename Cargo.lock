@@ -6406,6 +6406,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "gpui-kit",
+ "notify",
  "parking_lot",
  "proptest",
  "raw-window-handle",

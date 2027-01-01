@@ -247,6 +247,351 @@ impl VaultStorage {
         self.notes.get(tab_id).map(|n| n.disk_sha256.as_str())
     }
 
+    pub fn fs_ops(&self) -> Arc<dyn FsOps> {
+        self.fs.clone()
+    }
+
+    pub fn store_config(&self) -> &StoreConfig {
+        &self.config.store
+    }
+
+    pub fn tab_id_for_file(&self, filename: &str) -> Option<String> {
+        self.manifest
+            .tabs
+            .iter()
+            .find(|t| t.file.eq_ignore_ascii_case(filename))
+            .map(|t| t.id.clone())
+    }
+
+    pub fn tab_entry_by_id(&self, tab_id: &str) -> Option<&VaultTabEntry> {
+        self.manifest.tabs.iter().find(|t| t.id == tab_id)
+    }
+
+    pub fn note_content(&self, tab_id: &str) -> Option<&str> {
+        self.notes.get(tab_id).map(|n| n.content.as_str())
+    }
+
+    pub fn note_is_dirty_in_wal(&self, tab_id: &str) -> bool {
+        self.notes.get(tab_id).is_some_and(|n| n.checkpoint_pending)
+    }
+
+    /// Returns a snapshot of every portable vault file's canonical bytes and SHA-256 digest.
+    pub fn snapshot_portable_files(
+        &self,
+    ) -> BTreeMap<crate::sync::VaultRelPath, (Vec<u8>, String)> {
+        let mut out = BTreeMap::new();
+        for entry in &self.manifest.tabs {
+            if let Some(rel) = crate::sync::VaultRelPath::note(&entry.file) {
+                let bytes = self
+                    .notes
+                    .get(&entry.id)
+                    .map(|n| n.content.as_bytes().to_vec())
+                    .unwrap_or_default();
+                let hash = sha256_hex(&bytes);
+                out.insert(rel, (bytes, hash));
+            }
+        }
+        if let Ok(tabs_json) = self.manifest.to_pretty_json() {
+            let bytes = tabs_json.into_bytes();
+            let hash = sha256_hex(&bytes);
+            out.insert(crate::sync::VaultRelPath::tabs_manifest(), (bytes, hash));
+        }
+        if let Ok(settings_json) = self.portable_settings.to_pretty_json() {
+            let bytes = settings_json.into_bytes();
+            let hash = sha256_hex(&bytes);
+            out.insert(
+                crate::sync::VaultRelPath::portable_settings(),
+                (bytes, hash),
+            );
+        }
+        let themes = self.themes_dir();
+        if self.fs.exists(&themes)
+            && let Ok(entries) = self.fs.list_dir(&themes)
+        {
+            for p in entries {
+                if matches!(
+                    self.fs.is_rejected_reparse_point(&p, true),
+                    Ok(true) | Err(_)
+                ) {
+                    continue;
+                }
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && let Some(rel) = crate::sync::VaultRelPath::custom_theme(name)
+                    && let Ok(bytes) = self.fs.read_all(&p)
+                {
+                    let hash = sha256_hex(&bytes);
+                    out.insert(rel, (bytes, hash));
+                }
+            }
+        }
+        out
+    }
+
+    /// Writes a vault file atomically on disk (used when applying remote HostedSync changes or conflict copies).
+    pub fn write_portable_file_bytes(
+        &self,
+        rel: &crate::sync::VaultRelPath,
+        bytes: &[u8],
+    ) -> StorageResult<()> {
+        let target = rel.to_fs_path(&self.vault_dir);
+        if let Some(parent) = target.parent() {
+            self.fs.ensure_vault_dir(parent).map_err(|e| {
+                StorageError::classify_io("ensure_vault_dir", e, Some(parent.to_path_buf()))
+            })?;
+        }
+        self.write_vault_atomic(&target, bytes, "sync-apply", None)
+    }
+
+    /// Removes a portable file on disk (used when applying remote HostedSync deletes).
+    pub fn remove_portable_file(&self, rel: &crate::sync::VaultRelPath) {
+        let target = rel.to_fs_path(&self.vault_dir);
+        let _ = self.fs.remove_file(&target);
+    }
+
+    /// Updates an existing tab in memory after an external/remote clean update.
+    pub fn apply_external_note_reload(
+        &mut self,
+        tab_id: &str,
+        markdown: &str,
+        write_to_disk: bool,
+    ) -> StorageResult<String> {
+        let canonical = canonicalize_lf(markdown);
+        let new_hash = sha256_hex(canonical.as_bytes());
+        let file = self
+            .notes
+            .get(tab_id)
+            .map(|n| n.file.clone())
+            .ok_or_else(|| StorageError::InvalidData {
+                detail: format!("unknown tab id for reload: {tab_id}"),
+            })?;
+        if write_to_disk {
+            let target = self.vault_dir.join(&file);
+            self.write_vault_atomic(&target, canonical.as_bytes(), tab_id, None)?;
+        }
+        let wal_base_path = self.wal_dir().join(format!("{tab_id}.wal.base"));
+        if let Some(note) = self.notes.get_mut(tab_id) {
+            note.content = canonical;
+            note.disk_sha256 = new_hash.clone();
+            let _ = note.wal.truncate_and_sync(0);
+            let _ = self.fs.remove_file(&wal_base_path);
+            note.wal_frames_since_flush = 0;
+            note.wal_bytes_since_flush = 0;
+            note.checkpoint_pending = false;
+        }
+        Ok(new_hash)
+    }
+
+    /// Materializes a conflict copy `.md` file and registers its tab immediately after `original_tab_id`.
+    pub fn create_conflict_copy_tab(
+        &mut self,
+        original_tab_id: &str,
+        conflict_file: String,
+        markdown: &str,
+    ) -> StorageResult<VaultTabEntry> {
+        let canonical = canonicalize_lf(markdown);
+        let target = self.vault_dir.join(&conflict_file);
+        self.write_vault_atomic(&target, canonical.as_bytes(), "conflict", None)?;
+
+        let mut next_manifest = self.manifest.clone();
+        let new_id = self.allocate_fresh_tab_id(&mut next_manifest);
+        let stem = conflict_file.strip_suffix(".md").unwrap_or(&conflict_file);
+        let entry = VaultTabEntry {
+            id: new_id.clone(),
+            file: conflict_file.clone(),
+            title: Some(stem.to_owned()),
+            pinned: false,
+        };
+        let insert_idx = next_manifest
+            .tabs
+            .iter()
+            .position(|t| t.id == original_tab_id)
+            .map_or(next_manifest.tabs.len(), |idx| idx + 1);
+        next_manifest.tabs.insert(insert_idx, entry.clone());
+        self.manifest = next_manifest.sanitized();
+
+        let wal_path = self.wal_dir().join(format!("{new_id}.wal"));
+        let wal = retry_io("open_conflict_wal", &self.config.store, false, || {
+            self.fs.open_wal(&wal_path)
+        })?;
+        let hash = sha256_hex(canonical.as_bytes());
+        self.notes.insert(
+            new_id.clone(),
+            VaultNoteState {
+                file: conflict_file,
+                wal,
+                seq: 0,
+                content: canonical,
+                disk_sha256: hash,
+                wal_frames_since_flush: 0,
+                wal_bytes_since_flush: 0,
+                checkpoint_pending: false,
+            },
+        );
+        self.persist_manifest(None)?;
+        Ok(entry)
+    }
+
+    /// Saves a recoverable backup in `<app_data_dir>/backups/deleted/` and removes an externally deleted tab.
+    pub fn remove_externally_deleted_tab(
+        &mut self,
+        tab_id: &str,
+        persist_manifest: bool,
+    ) -> StorageResult<Option<PathBuf>> {
+        let Some(pos) = self.manifest.tabs.iter().position(|t| t.id == tab_id) else {
+            return Ok(None);
+        };
+        let entry = self.manifest.tabs[pos].clone();
+        let backup_bytes = self
+            .notes
+            .get(tab_id)
+            .map(|n| n.content.as_bytes().to_vec())
+            .unwrap_or_default();
+
+        // Preserve a recoverable local copy under <app_data_dir>/backups/deleted/.
+        let deleted_dir = self.backups_dir().join("deleted");
+        let _ = self.fs.ensure_dir(&deleted_dir);
+        let stem = entry.file.strip_suffix(".md").unwrap_or(&entry.id);
+        let backup_path = deleted_dir.join(format!("{stem}.{}.md", now_unix_ms()));
+        let tmp = deleted_dir.join(self.next_tmp_name("deleted"));
+        let _ = self
+            .fs
+            .write_and_atomic_replace(&tmp, &backup_path, &backup_bytes);
+
+        let mut next_manifest = self.manifest.clone();
+        next_manifest.tabs.remove(pos);
+        if next_manifest.tabs.is_empty() {
+            let new_id = self.allocate_fresh_tab_id(&mut next_manifest);
+            let existing = self.existing_vault_filenames(Some(tab_id));
+            let file = sanitize_note_filename(None, &new_id, existing.iter().map(String::as_str));
+            next_manifest.tabs.push(VaultTabEntry {
+                id: new_id.clone(),
+                file: file.clone(),
+                title: None,
+                pinned: false,
+            });
+            let wal_path = self.wal_dir().join(format!("{new_id}.wal"));
+            let wal = retry_io("open_replacement_wal", &self.config.store, false, || {
+                self.fs.open_wal(&wal_path)
+            })?;
+            self.notes.insert(
+                new_id.clone(),
+                VaultNoteState {
+                    file,
+                    wal,
+                    seq: 0,
+                    content: String::new(),
+                    disk_sha256: sha256_hex(b""),
+                    wal_frames_since_flush: 0,
+                    wal_bytes_since_flush: 0,
+                    checkpoint_pending: true,
+                },
+            );
+            let _ = self.flush_note(&new_id, None);
+        }
+
+        self.manifest = next_manifest.sanitized();
+        self.notes.remove(tab_id);
+        self.remove_local_wal_files(tab_id);
+        if persist_manifest {
+            self.persist_manifest(None)?;
+        }
+
+        self.active_tab_id = resolve_active_tab_id(&self.manifest, Some(&self.active_tab_id));
+        self.local_state.active_tab_id = Some(self.active_tab_id.clone());
+        self.persist_local_state(None)?;
+
+        Ok(Some(backup_path))
+    }
+
+    /// Reconciles `VaultManifest` (e.g. after union-merge or external file adoption),
+    /// opening newly discovered tabs and dropping removed ones.
+    pub fn apply_reconciled_manifest(
+        &mut self,
+        merged: VaultManifest,
+        persist_to_vault: bool,
+    ) -> StorageResult<()> {
+        let clean = merged.sanitized();
+        let wal_dir = self.wal_dir();
+        let backups_dir = self.backups_dir();
+
+        let new_ids: HashSet<String> = clean.tabs.iter().map(|t| t.id.clone()).collect();
+        let stale_ids: Vec<String> = self
+            .notes
+            .keys()
+            .filter(|id| !new_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            self.notes.remove(&id);
+            self.remove_local_wal_files(&id);
+        }
+
+        for entry in &clean.tabs {
+            if let Some(existing) = self.notes.get_mut(&entry.id) {
+                if !existing.file.eq_ignore_ascii_case(&entry.file) {
+                    existing.file = entry.file.clone();
+                    let note_path = self.vault_dir.join(&entry.file);
+                    if self.fs.exists(&note_path)
+                        && !matches!(
+                            self.fs.is_rejected_reparse_point(&note_path, true),
+                            Ok(true)
+                        )
+                        && let Ok(raw) = self.fs.read_all(&note_path)
+                        && raw.len() <= MAX_DOC_BYTES
+                        && let Ok(text) = std::str::from_utf8(&raw)
+                    {
+                        let body = canonicalize_lf(text);
+                        existing.disk_sha256 = sha256_hex(body.as_bytes());
+                        existing.content = body;
+                        existing.checkpoint_pending = false;
+                    }
+                } else {
+                    existing.file = entry.file.clone();
+                }
+            } else {
+                let (note, _) = open_note_state(
+                    &*self.fs,
+                    &self.vault_dir,
+                    &wal_dir,
+                    &backups_dir,
+                    entry,
+                    &self.config.store,
+                    &self.tmp_gen,
+                )?;
+                self.notes.insert(entry.id.clone(), note);
+            }
+        }
+
+        self.manifest = clean;
+        if persist_to_vault {
+            self.persist_manifest(None)?;
+        }
+        self.active_tab_id = resolve_active_tab_id(&self.manifest, Some(&self.active_tab_id));
+        self.local_state.active_tab_id = Some(self.active_tab_id.clone());
+        self.persist_local_state(None)?;
+        Ok(())
+    }
+
+    pub fn apply_reconciled_portable_settings(
+        &mut self,
+        settings: PortableSettings,
+        persist_to_vault: bool,
+    ) -> StorageResult<()> {
+        self.portable_settings = settings.sanitized();
+        if persist_to_vault {
+            self.persist_portable_settings(None)?;
+        }
+        Ok(())
+    }
+
+    pub fn list_vault_markdown_files(&self) -> Vec<String> {
+        discover_vault_markdown_files(&*self.fs, &self.vault_dir)
+    }
+
+    pub fn quarantine_local_backup(&self, label: &str, bytes: &[u8]) {
+        quarantine_bytes(&*self.fs, &self.backups_dir(), label, bytes);
+    }
+
     /// Switches the active portable vault folder (or resets to `<app_data_dir>/vault` when `target_dir` is `None`).
     /// - `MoveExisting`: copies current notes, metadata, and custom themes into an empty target folder,
     ///   refusing to overwrite existing `.md` files or an existing `.scratchpad/tabs.json`.
@@ -1186,6 +1531,14 @@ impl StorageBackend for VaultStorage {
             self.persist_local_state(None)?;
         }
         Ok(())
+    }
+
+    fn as_vault(&self) -> Option<&VaultStorage> {
+        Some(self)
+    }
+
+    fn as_vault_mut(&mut self) -> Option<&mut VaultStorage> {
+        Some(self)
     }
 }
 

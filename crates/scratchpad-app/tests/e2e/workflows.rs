@@ -1302,3 +1302,142 @@ async fn section5_full_markdown_parity_e2e_workflow(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+async fn sync_events_reload_tabs_settings_and_conflicts_without_stealing_focus(
+    cx: &mut TestAppContext,
+) {
+    use scratchpad_storage::sync::{SyncEvent, SyncStatus};
+    use scratchpad_storage::{PortableSettings, TabRecord};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (shared, controller) = make_shared_hermetic(dir.path());
+    let (handle, view) =
+        open_scratchpad_window(cx, shared.clone(), 620.0, 440.0, false, None).await;
+
+    let initial_show_count = controller.show_count();
+    cx.update_window(handle, |_, window, cx| {
+        // 1. Live TabReloaded updates document without stealing OS focus.
+        view.update(cx, |v, cx| {
+            let active_id = v.workspace.active_tab_id().as_str().to_owned();
+            v.apply_sync_event(
+                SyncEvent::TabReloaded {
+                    tab_id: active_id,
+                    markdown: "# Synced From Machine B".to_owned(),
+                    title: Some("Synced Note".to_owned()),
+                    file: "Synced Note.md".to_owned(),
+                },
+                false,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).workspace.active().to_markdown(),
+            "# Synced From Machine B"
+        );
+        assert_eq!(controller.show_count(), initial_show_count);
+
+        // 2. TabsReconciled adds a conflict copy tab while keeping the active tab intact.
+        view.update(cx, |v, cx| {
+            let active_id = v.workspace.active_tab_id().as_str().to_owned();
+            v.apply_sync_event(
+                SyncEvent::TabsReconciled {
+                    tabs: vec![
+                        (
+                            TabRecord {
+                                id: active_id.clone(),
+                                title: Some("Synced Note".to_owned()),
+                            },
+                            "# Synced From Machine B".to_owned(),
+                        ),
+                        (
+                            TabRecord {
+                                id: "tab-2".to_owned(),
+                                title: Some(
+                                    "Synced Note.conflict-deadbeef-20270101-120000".to_owned(),
+                                ),
+                            },
+                            "local offline copy".to_owned(),
+                        ),
+                    ],
+                    active_tab_id: active_id,
+                },
+                false,
+                cx,
+            );
+            v.apply_sync_event(
+                SyncEvent::ConflictCreated {
+                    original_tab_id: "tab-1".to_owned(),
+                    conflict_tab_id: "tab-2".to_owned(),
+                    conflict_file: "Synced Note.conflict-deadbeef-20270101-120000.md".to_owned(),
+                },
+                false,
+                cx,
+            );
+            v.apply_sync_event(
+                SyncEvent::StatusChanged(SyncStatus::ConflictCount(1)),
+                false,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).workspace.tab_count(), 2);
+        assert_eq!(view.read(cx).sync_status, SyncStatus::ConflictCount(1));
+
+        // 3. SettingsReloaded updates portable theme/font while preserving local window_corner,
+        // and polarity flips (dark -> paper -> ayu_dark) preserve exact Ayu Dark component colors.
+        let prev_corner = shared.settings.lock().window_corner;
+        view.update(cx, |v, cx| {
+            v.apply_sync_event(
+                SyncEvent::SettingsReloaded(PortableSettings {
+                    theme_id: ThemeId::paper(),
+                    font_size: 18.0,
+                    ..PortableSettings::default()
+                }),
+                false,
+                cx,
+            );
+        });
+        assert_eq!(shared.settings.lock().theme_id, ThemeId::paper());
+        assert_eq!(shared.settings.lock().font_size, 18.0);
+        assert_eq!(shared.settings.lock().window_corner, prev_corner);
+        assert_eq!(
+            gpui_kit::component::Theme::global(cx).colors.background,
+            scratchpad_app::theme::as_hsla(scratchpad_app::theme::Theme::paper().bg),
+            "switching dark -> paper must apply Paper's exact background color"
+        );
+
+        let ayu_id = ThemeId::from_raw("ayu_dark");
+        let ayu_bg =
+            scratchpad_app::theme::as_hsla(scratchpad_app::theme::Theme::from_id(&ayu_id).bg);
+        view.update(cx, |v, cx| {
+            v.apply_sync_event(
+                SyncEvent::SettingsReloaded(PortableSettings {
+                    theme_id: ayu_id.clone(),
+                    font_size: 18.0,
+                    ..PortableSettings::default()
+                }),
+                false,
+                cx,
+            );
+        });
+        assert_eq!(
+            gpui_kit::component::Theme::global(cx).colors.background,
+            ayu_bg,
+            "switching paper -> ayu_dark must preserve Ayu Dark's exact background color"
+        );
+
+        // 4. TabRemovedExternally removes the second tab cleanly.
+        view.update(cx, |v, cx| {
+            v.apply_sync_event(
+                SyncEvent::TabRemovedExternally {
+                    tab_id: "tab-2".to_owned(),
+                },
+                false,
+                cx,
+            );
+        });
+        assert_eq!(view.read(cx).workspace.tab_count(), 1);
+    })
+    .unwrap();
+}

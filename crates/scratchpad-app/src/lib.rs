@@ -1,5 +1,7 @@
 pub mod editor_element;
 pub mod settings_view;
+pub mod sync_service;
+pub mod sync_watcher;
 pub mod syntax;
 pub mod theme;
 pub mod theme_catalog;

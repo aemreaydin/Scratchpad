@@ -21,6 +21,7 @@ driver = ["gpui-kit/driver"]
 anyhow = { workspace = true }
 async-channel = { workspace = true }
 gpui-kit = { workspace = true }
+notify = { workspace = true }
 parking_lot = { workspace = true }
 raw-window-handle = { workspace = true }
 scratchpad-core = { path = "../scratchpad-core" }

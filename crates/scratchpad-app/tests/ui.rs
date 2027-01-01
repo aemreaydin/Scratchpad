@@ -136,6 +136,8 @@ fn make_shared(dir: &Path) -> Arc<SharedAppState> {
         suppress_blur_until: Mutex::new(None),
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
+        sync_handle: Mutex::new(None),
+        active_dirty_note: Arc::new(Mutex::new(None)),
     })
 }
 

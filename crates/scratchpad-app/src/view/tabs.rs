@@ -177,6 +177,7 @@ impl ScratchpadView {
         };
         match rec {
             Ok(new_rec) => {
+                self.shared.notify_sync_local_write();
                 if let Some(new_ix) =
                     self.workspace
                         .create_tab(TabId(new_rec.id), new_rec.title, "", true)
@@ -233,6 +234,7 @@ impl ScratchpadView {
         };
         match res {
             Ok((_next_active, replacement)) => {
+                self.shared.notify_sync_local_write();
                 let repl_id = replacement
                     .as_ref()
                     .map(|r| TabId(r.id.clone()))
@@ -271,8 +273,11 @@ impl ScratchpadView {
             cx.background_executor()
                 .spawn(async move {
                     let mut guard = shared.storage.lock();
-                    if shared.is_latest_reorder_gen(reorder_gen) {
-                        let _ = guard.reorder_tabs(&ordered, &active_id);
+                    if shared.is_latest_reorder_gen(reorder_gen)
+                        && guard.reorder_tabs(&ordered, &active_id).is_ok()
+                    {
+                        drop(guard);
+                        shared.notify_sync_local_write();
                     }
                 })
                 .detach();
@@ -292,8 +297,11 @@ impl ScratchpadView {
         cx.background_executor()
             .spawn(async move {
                 let mut guard = shared.storage.lock();
-                if shared.is_latest_rename_gen(&id, rename_gen) {
-                    let _ = guard.rename_tab(&id, title_opt);
+                if shared.is_latest_rename_gen(&id, rename_gen)
+                    && guard.rename_tab(&id, title_opt).is_ok()
+                {
+                    drop(guard);
+                    shared.notify_sync_local_write();
                 }
             })
             .detach();

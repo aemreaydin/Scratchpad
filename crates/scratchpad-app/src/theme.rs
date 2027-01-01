@@ -140,8 +140,16 @@ impl Theme {
             std::time::Duration::from_millis(280)
         };
 
+        // Flip mode in its own update first: gpui-component reloads its default dark/light
+        // ThemeConfig whenever `mode` changes inside `Theme::update`, which would otherwise
+        // overwrite every custom color written in the same closure.
+        if ComponentTheme::global(cx).mode != mode {
+            ComponentTheme::update(cx, |t| {
+                t.mode = mode;
+            });
+        }
+
         ComponentTheme::update(cx, |t| {
-            t.mode = mode;
             t.colors.background = bg;
             t.colors.foreground = fg;
             t.colors.popover = surface;

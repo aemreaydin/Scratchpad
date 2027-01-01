@@ -707,6 +707,14 @@ pub trait StorageBackend: Send {
     fn set_active_tab(&mut self, id: &str) -> StorageResult<()>;
     fn load_metadata(&self) -> AppMetadata;
     fn save_metadata(&mut self, meta: &AppMetadata) -> StorageResult<()>;
+
+    fn as_vault(&self) -> Option<&crate::vault::VaultStorage> {
+        None
+    }
+
+    fn as_vault_mut(&mut self) -> Option<&mut crate::vault::VaultStorage> {
+        None
+    }
 }
 
 /// Dynamic multi-tab workspace storage managing a crash-safe manifest, per-tab WAL stores,

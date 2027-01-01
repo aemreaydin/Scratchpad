@@ -29,6 +29,7 @@ pub struct HermeticWindowController {
     pub clipboard_writes: Mutex<Vec<(String, bool)>>,
     pub topmost: AtomicBool,
     pub hidden_calls: AtomicUsize,
+    pub show_calls: AtomicUsize,
 }
 
 impl Default for HermeticWindowController {
@@ -38,11 +39,15 @@ impl Default for HermeticWindowController {
             clipboard_writes: Mutex::new(Vec::new()),
             topmost: AtomicBool::new(false),
             hidden_calls: AtomicUsize::new(0),
+            show_calls: AtomicUsize::new(0),
         }
     }
 }
 
 impl HermeticWindowController {
+    pub fn show_count(&self) -> usize {
+        self.show_calls.load(Ordering::SeqCst)
+    }
     pub fn take_opened_urls(&self) -> Vec<String> {
         std::mem::take(&mut *self.opened_urls.lock())
     }
@@ -87,7 +92,9 @@ impl WindowController for HermeticWindowController {
     fn cursor_screen_pos(&self) -> Option<(i32, i32)> {
         Some((200, 110))
     }
-    fn show_and_focus(&self, _: isize) {}
+    fn show_and_focus(&self, _: isize) {
+        self.show_calls.fetch_add(1, Ordering::SeqCst);
+    }
     fn hide_and_restore_focus(&self, _: isize, _: Option<isize>) {
         self.hidden_calls.fetch_add(1, Ordering::SeqCst);
     }
@@ -247,6 +254,8 @@ pub fn make_shared_hermetic(dir: &Path) -> (Arc<SharedAppState>, Arc<HermeticWin
         suppress_blur_until: Mutex::new(None),
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
+        sync_handle: Mutex::new(None),
+        active_dirty_note: Arc::new(Mutex::new(None)),
     });
     (shared, controller)
 }

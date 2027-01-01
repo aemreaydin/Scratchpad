@@ -7,8 +7,10 @@ pub use keymap::*;
 
 use crate::editor_element::EditorLayoutSnapshot;
 use crate::settings_view::SettingsSection;
+use crate::sync_service::SyncServiceHandle;
 use crate::syntax::HighlightCache;
 use crate::theme::{ScratchpadSpacing, Theme};
+use crate::theme_catalog;
 use async_channel::Sender;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -20,7 +22,10 @@ use scratchpad_core::{
     CancelReason, MatchSpan, PointerGestureMachine, Position, TabId, WorkspaceState,
 };
 use scratchpad_platform::{LogicalSize, WindowController};
-use scratchpad_storage::{AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner};
+use scratchpad_storage::sync::{ActiveDirtyNote, SyncEvent, SyncStatus};
+use scratchpad_storage::{
+    AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner, resolve_portable_font,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
@@ -78,6 +83,8 @@ pub struct SharedAppState {
     pub suppress_blur_until: Mutex<Option<Instant>>,
     pub render_count: AtomicUsize,
     pub last_render_qpc: AtomicI64,
+    pub sync_handle: Mutex<Option<SyncServiceHandle>>,
+    pub active_dirty_note: Arc<Mutex<Option<ActiveDirtyNote>>>,
 }
 
 impl SharedAppState {
@@ -98,10 +105,19 @@ impl SharedAppState {
         .sanitized()
     }
 
+    pub fn notify_sync_local_write(&self) {
+        if let Some(handle) = self.sync_handle.lock().as_ref() {
+            handle.notify_local_write();
+        }
+    }
+
     pub fn save_metadata_ordered(&self, meta: &AppMetadata, save_gen: u64) {
         let mut guard = self.storage.lock();
-        if self.meta_save_gen.load(Ordering::Acquire) == save_gen {
-            let _ = guard.save_metadata(meta);
+        if self.meta_save_gen.load(Ordering::Acquire) == save_gen
+            && guard.save_metadata(meta).is_ok()
+        {
+            drop(guard);
+            self.notify_sync_local_write();
         }
     }
 
@@ -149,13 +165,27 @@ impl SharedAppState {
 
     pub fn commit_tab_ordered(&self, tab_id: &str, md: &str, save_gen: u64) -> Result<(), String> {
         let mut guard = self.storage.lock();
-        if self.save_gens.lock().tabs.get(tab_id).copied().unwrap_or(0) != save_gen {
+        let is_latest = self.save_gens.lock().tabs.get(tab_id).copied().unwrap_or(0) == save_gen;
+        if !is_latest {
             return Ok(());
         }
-        guard
+        let res = guard
             .commit_tab(tab_id, md)
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        drop(guard);
+        if res.is_ok() {
+            let still_latest =
+                self.save_gens.lock().tabs.get(tab_id).copied().unwrap_or(0) == save_gen;
+            if still_latest {
+                let mut dirty = self.active_dirty_note.lock();
+                if dirty.as_ref().is_some_and(|d| d.tab_id == tab_id) {
+                    *dirty = None;
+                }
+            }
+            self.notify_sync_local_write();
+        }
+        res
     }
 
     pub fn is_latest_rename_gen(&self, tab_id: &str, save_gen: u64) -> bool {
@@ -206,6 +236,7 @@ pub struct ScratchpadView {
     pub hotkey_error: Option<String>,
     pub setup_banner_dismissed: bool,
     pub pinned: bool,
+    pub sync_status: SyncStatus,
     pending_save_generation: u64,
     tab_manifest_dirty: bool,
     pub highlight_cache: Mutex<HighlightCache>,
@@ -273,6 +304,7 @@ impl ScratchpadView {
             workspace,
             shared,
             pinned: meta.pinned,
+            sync_status: SyncStatus::Idle,
             metadata: meta,
             theme,
             spacing: ScratchpadSpacing::default(),
@@ -515,6 +547,9 @@ impl ScratchpadView {
         let flushed_ids = store
             .flush_all_urgent(&exported, &active_id, Some(&meta))
             .map_err(|e| e.to_string())?;
+        drop(store);
+        *self.shared.active_dirty_note.lock() = None;
+        self.shared.notify_sync_local_write();
         for idx in 0..self.workspace.tab_count() {
             if let Some(tab) = self.workspace.tab_mut(idx)
                 && flushed_ids.iter().any(|id| id == tab.id.as_str())
@@ -545,6 +580,10 @@ impl ScratchpadView {
         let tab_id = self.workspace.active_tab_id().as_str().to_owned();
         let tab_gen = self.shared.next_tab_save_gen(&tab_id);
         let snapshot = self.workspace.active().to_markdown();
+        *self.shared.active_dirty_note.lock() = Some(ActiveDirtyNote {
+            tab_id: tab_id.clone(),
+            markdown: snapshot.clone(),
+        });
         let shared = self.shared.clone();
 
         cx.spawn(async move |this, cx| {
@@ -587,6 +626,85 @@ impl ScratchpadView {
         self.pending_scroll_to_caret = true;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Applies an asynchronous `SyncEvent` on the GPUI foreground thread without stealing OS focus.
+    pub fn apply_sync_event(&mut self, event: SyncEvent, os_hc: bool, cx: &mut Context<Self>) {
+        match event {
+            SyncEvent::StatusChanged(status) => {
+                self.sync_status = status;
+                cx.notify();
+            }
+            SyncEvent::TabReloaded {
+                tab_id,
+                markdown,
+                title,
+                ..
+            } => {
+                if self
+                    .workspace
+                    .reload_tab_markdown(&TabId(tab_id), &markdown, title)
+                {
+                    *self.highlight_cache.lock() = HighlightCache::default();
+                    cx.notify();
+                }
+            }
+            SyncEvent::TabsReconciled {
+                tabs,
+                active_tab_id,
+            } => {
+                let incoming = tabs
+                    .into_iter()
+                    .map(|(rec, md)| (TabId(rec.id), rec.title, md))
+                    .collect();
+                if self
+                    .workspace
+                    .reconcile_tabs(incoming, &TabId(active_tab_id))
+                {
+                    *self.shared.active_tab_id.lock() =
+                        self.workspace.active_tab_id().as_str().to_owned();
+                    *self.highlight_cache.lock() = HighlightCache::default();
+                    cx.notify();
+                }
+            }
+            SyncEvent::TabRemovedExternally { tab_id } => {
+                if self.workspace.remove_tab_externally(&TabId(tab_id)) {
+                    *self.shared.active_tab_id.lock() =
+                        self.workspace.active_tab_id().as_str().to_owned();
+                    *self.highlight_cache.lock() = HighlightCache::default();
+                    cx.notify();
+                }
+            }
+            SyncEvent::ConflictCreated { conflict_file, .. } => {
+                self.set_status(format!("Conflict saved: {conflict_file}"), cx);
+            }
+            SyncEvent::SettingsReloaded(portable) => {
+                let updated = {
+                    let mut s = self.shared.settings.lock();
+                    s.font_family = resolve_portable_font(&portable.font_family);
+                    s.font_size = portable.font_size;
+                    s.font_weight = portable.font_weight;
+                    s.content_max_width = portable.content_max_width;
+                    s.theme_id = portable.theme_id;
+                    s.clone().sanitized()
+                };
+                self.apply_settings(updated, os_hc, cx);
+            }
+            SyncEvent::ThemesReloaded => {
+                let themes_dir = {
+                    let guard = self.shared.storage.lock();
+                    guard.as_vault().map(|v| v.themes_dir())
+                };
+                if let Some(dir) = themes_dir {
+                    theme_catalog::reload_custom_themes(&dir);
+                }
+                let s = self.shared.settings.lock().clone();
+                self.apply_settings(s, os_hc, cx);
+            }
+            SyncEvent::SyncWarning(msg) => {
+                self.set_status(msg, cx);
+            }
+        }
     }
 
     fn toggle_pin(&mut self, cx: &mut Context<Self>) {

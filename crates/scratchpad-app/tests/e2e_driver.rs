@@ -205,6 +205,21 @@ fn live_driver_workflow_security_tabs_settings_and_cold_restart() {
             footer, "2w · 14c",
             "restarted UI should display persisted active tab ('persisted body' = 2w · 14c), got {status}"
         );
+
+        // Live external edit test: modify Second.md on disk while the real app is running
+        // and verify VaultWatcher -> SyncService -> ScratchpadView reloads live without restarting.
+        std::fs::write(
+            dir.path().join("vault/Second.md"),
+            "persisted body updated live",
+        )
+        .expect("write external edit to Second.md");
+        drv.send("wait 900");
+        let status_after = drv.send("find id:scratchpad-status-text");
+        let footer_after = status_after["elements"][0]["label"].as_str().unwrap_or("");
+        assert_eq!(
+            footer_after, "4w · 27c",
+            "live external edit to Second.md should reload in running UI ('persisted body updated live' = 4w · 27c), got {status_after}"
+        );
         drv.quit_cleanly();
     }
 

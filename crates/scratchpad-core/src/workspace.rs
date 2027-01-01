@@ -396,6 +396,114 @@ impl WorkspaceState {
         }
     }
 
+    /// Replaces a clean tab's markdown body and title from an external sync event.
+    /// Returns `true` if content or title changed.
+    pub fn reload_tab_markdown(
+        &mut self,
+        id: &TabId,
+        markdown: &str,
+        title: Option<String>,
+    ) -> bool {
+        let Some(idx) = self.index_of_id(id) else {
+            return false;
+        };
+        let norm_title = normalize_custom_title(title);
+        let tab = &mut self.tabs[idx];
+        let body_same = tab.doc.to_markdown() == markdown;
+        let title_same = tab.custom_title == norm_title;
+        if body_same && title_same {
+            return false;
+        }
+        if !body_same {
+            tab.doc = SlotDocument::from_markdown(markdown);
+            tab.doc.clear_dirty();
+        }
+        tab.custom_title = norm_title;
+        true
+    }
+
+    /// Reconciles the tab strip against a merged manifest snapshot while preserving
+    /// in-memory `SlotDocument` state (undo stack, caret) for unchanged tabs and keeping
+    /// the current active tab focused whenever it still exists.
+    pub fn reconcile_tabs(
+        &mut self,
+        incoming: Vec<(TabId, Option<String>, String)>,
+        preferred_active: &TabId,
+    ) -> bool {
+        if incoming.is_empty() {
+            return false;
+        }
+        let prev_active_id = self.active_tab_id().clone();
+        let mut existing: std::collections::HashMap<TabId, TabEntry> =
+            self.tabs.drain(..).map(|t| (t.id.clone(), t)).collect();
+
+        const MAX_RECONCILE_TABS: usize = 256;
+        let mut seen = std::collections::HashSet::new();
+        let mut rebuilt = Vec::with_capacity(incoming.len().min(MAX_RECONCILE_TABS));
+        for (id, title, md) in incoming {
+            if rebuilt.len() >= MAX_RECONCILE_TABS || !TabId::is_safe(id.as_str()) {
+                continue;
+            }
+            if !seen.insert(id.as_str().to_ascii_lowercase()) {
+                continue;
+            }
+            let norm_title = normalize_custom_title(title);
+            if let Some(mut old) = existing.remove(&id) {
+                if old.doc.to_markdown() != md {
+                    old.doc = SlotDocument::from_markdown(&md);
+                    old.doc.clear_dirty();
+                }
+                old.custom_title = norm_title;
+                rebuilt.push(old);
+            } else {
+                let mut doc = SlotDocument::from_markdown(&md);
+                doc.clear_dirty();
+                rebuilt.push(TabEntry {
+                    id,
+                    custom_title: norm_title,
+                    doc,
+                });
+            }
+        }
+        if rebuilt.is_empty() {
+            rebuilt.push(TabEntry {
+                id: TabId::from_seq(1),
+                custom_title: None,
+                doc: SlotDocument::new(),
+            });
+        }
+        self.tabs = rebuilt;
+        self.active_index = self
+            .tabs
+            .iter()
+            .position(|t| t.id == prev_active_id)
+            .or_else(|| self.tabs.iter().position(|t| t.id == *preferred_active))
+            .unwrap_or(0);
+        true
+    }
+
+    /// Removes a tab deleted externally (keeping at least one tab open).
+    pub fn remove_tab_externally(&mut self, id: &TabId) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = self.index_of_id(id) else {
+            return false;
+        };
+        let active_id = self.active_tab_id().clone();
+        self.tabs.remove(idx);
+        if active_id == *id {
+            self.active_index = idx.min(self.tabs.len() - 1);
+        } else {
+            self.active_index = self
+                .tabs
+                .iter()
+                .position(|t| t.id == active_id)
+                .unwrap_or(0);
+        }
+        true
+    }
+
     pub fn assert_invariants(&self) {
         assert!(!self.tabs.is_empty(), "workspace must always have >= 1 tab");
         assert!(

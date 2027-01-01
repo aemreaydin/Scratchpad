@@ -1,5 +1,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStat {
+    pub size_bytes: u64,
+    pub mtime_unix_ms: i64,
+}
 
 /// Returns true only for Windows Cloud Filter / OneDrive placeholder reparse tags.
 /// Symlinks (`0xA000_000C`), junctions (`0xA000_0003`), and unknown tags return false.
@@ -32,6 +39,20 @@ pub trait FsOps: Send + Sync {
     }
 
     fn exists(&self, path: &Path) -> bool;
+
+    /// Returns `(size_bytes, mtime_unix_ms)` as a fast-path stat hint for sync scanning.
+    fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+        let meta = std::fs::metadata(path)?;
+        let mtime_unix_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        Ok(FileStat {
+            size_bytes: meta.len(),
+            mtime_unix_ms,
+        })
+    }
     fn read_all(&self, path: &Path) -> io::Result<Vec<u8>>;
     fn list_dir(&self, dir: &Path) -> io::Result<Vec<PathBuf>>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
