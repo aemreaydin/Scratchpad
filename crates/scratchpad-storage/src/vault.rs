@@ -592,6 +592,64 @@ impl VaultStorage {
         quarantine_bytes(&*self.fs, &self.backups_dir(), label, bytes);
     }
 
+    /// Returns `true` when `target` already contains `.md` files or a `.scratchpad/` metadata folder.
+    pub fn target_folder_has_existing_content(&self, target: &Path) -> bool {
+        if !self.fs.exists(target) {
+            return false;
+        }
+        if self.fs.exists(&target.join(VAULT_META_DIR)) {
+            return true;
+        }
+        !discover_vault_markdown_files(&*self.fs, target).is_empty()
+    }
+
+    /// Returns `(conflict_tab_id, original_tab_id, conflict_file)` for every tab whose filename
+    /// follows the `*.conflict-*.md` pattern, matching `original_tab_id` by stem when present.
+    pub fn list_conflict_tabs(&self) -> Vec<(String, Option<String>, String)> {
+        let mut out = Vec::new();
+        for entry in &self.manifest.tabs {
+            let lower = entry.file.to_ascii_lowercase();
+            let Some(pos) = lower.find(".conflict-") else {
+                continue;
+            };
+            if !lower.ends_with(".md") {
+                continue;
+            }
+            let base_file = format!("{}.md", &entry.file[..pos]);
+            let original_id = self
+                .manifest
+                .tabs
+                .iter()
+                .find(|t| t.id != entry.id && t.file.eq_ignore_ascii_case(&base_file))
+                .map(|t| t.id.clone());
+            out.push((entry.id.clone(), original_id, entry.file.clone()));
+        }
+        out
+    }
+
+    /// Deletes a tab and its vault `.md` file after saving a recoverable copy under `<app_data_dir>/backups/deleted/`.
+    pub fn delete_tab_with_backup(&mut self, tab_id: &str) -> StorageResult<Option<PathBuf>> {
+        let file = self
+            .manifest
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.file.clone());
+        let backup = self.remove_externally_deleted_tab(tab_id, true)?;
+        if let Some(filename) = file {
+            let note_path = self.vault_dir.join(&filename);
+            if self.fs.exists(&note_path)
+                && !matches!(
+                    self.fs.is_rejected_reparse_point(&note_path, true),
+                    Ok(true)
+                )
+            {
+                let _ = self.fs.remove_file(&note_path);
+            }
+        }
+        Ok(backup)
+    }
+
     /// Switches the active portable vault folder (or resets to `<app_data_dir>/vault` when `target_dir` is `None`).
     /// - `MoveExisting`: copies current notes, metadata, and custom themes into an empty target folder,
     ///   refusing to overwrite existing `.md` files or an existing `.scratchpad/tabs.json`.
@@ -820,6 +878,178 @@ impl VaultStorage {
                 if settings_needs_write {
                     self.persist_portable_settings(None)?;
                 }
+                Ok(())
+            }
+            VaultSwitchMode::MergeIntoExisting => {
+                ensure_vault_layout(&*self.fs, &target_vault_dir)?;
+                sweep_vault_tmp(&*self.fs, &target_vault_dir);
+
+                let target_meta = target_vault_dir.join(VAULT_META_DIR);
+                let target_tmp = target_meta.join(VAULT_TMP_DIR);
+                let backups_dir = self.backups_dir();
+
+                let target_has_settings = self.fs.exists(&target_meta.join(PORTABLE_SETTINGS_FILE));
+                let (new_portable, settings_needs_write) = if target_has_settings {
+                    load_portable_settings(
+                        &*self.fs,
+                        &target_vault_dir,
+                        &backups_dir,
+                        &self.config.store,
+                    )?
+                } else {
+                    (self.portable_settings.clone().sanitized(), true)
+                };
+
+                let (mut merged_manifest, _) = load_or_init_manifest(
+                    &*self.fs,
+                    &target_vault_dir,
+                    &backups_dir,
+                    &self.config.store,
+                )?;
+
+                let mut used_files: HashSet<String> = merged_manifest
+                    .tabs
+                    .iter()
+                    .map(|t| t.file.to_ascii_lowercase())
+                    .collect();
+                for existing in discover_vault_markdown_files(&*self.fs, &target_vault_dir) {
+                    used_files.insert(existing.to_ascii_lowercase());
+                }
+
+                // Append every current note under a non-colliding filename (never overwriting target files).
+                for entry in &self.manifest.tabs {
+                    let body = self
+                        .notes
+                        .get(&entry.id)
+                        .map(|n| n.content.as_str())
+                        .unwrap_or("");
+                    let new_id = merged_manifest.allocate_id();
+                    let preferred = entry
+                        .title
+                        .as_deref()
+                        .or_else(|| entry.file.strip_suffix(".md"));
+                    let dest_file = sanitize_note_filename(
+                        preferred,
+                        &new_id,
+                        used_files.iter().map(String::as_str),
+                    );
+                    used_files.insert(dest_file.to_ascii_lowercase());
+
+                    let dst = target_vault_dir.join(&dest_file);
+                    retry_io("merge_vault_note", &self.config.store, false, || {
+                        let tmp = target_tmp.join(self.next_tmp_name(&new_id));
+                        self.fs.write_vault_file_atomic(&tmp, &dst, body.as_bytes())
+                    })?;
+
+                    let title = entry.title.clone().or_else(|| {
+                        let stem = dest_file.strip_suffix(".md").unwrap_or(&dest_file);
+                        (!stem.eq_ignore_ascii_case(&new_id)).then(|| stem.to_owned())
+                    });
+                    merged_manifest.tabs.push(VaultTabEntry {
+                        id: new_id,
+                        file: dest_file,
+                        title,
+                        pinned: entry.pinned,
+                    });
+                }
+
+                // Copy custom themes that don't already exist in target.
+                let src_themes = self.themes_dir();
+                let dst_themes = target_meta.join(VAULT_THEMES_DIR);
+                if self.fs.exists(&src_themes)
+                    && let Ok(entries) = self.fs.list_dir(&src_themes)
+                {
+                    for src in entries {
+                        if matches!(
+                            self.fs.is_rejected_reparse_point(&src, true),
+                            Ok(true) | Err(_)
+                        ) {
+                            continue;
+                        }
+                        let Some(name) = src.file_name() else {
+                            continue;
+                        };
+                        let dst = dst_themes.join(name);
+                        if self.fs.exists(&dst) {
+                            continue;
+                        }
+                        if let Ok(bytes) = self.fs.read_all(&src) {
+                            let _ =
+                                retry_io("merge_vault_theme", &self.config.store, false, || {
+                                    let tmp = target_tmp.join(self.next_tmp_name("theme"));
+                                    self.fs.write_vault_file_atomic(&tmp, &dst, &bytes)
+                                });
+                        }
+                    }
+                }
+
+                let merged_manifest = merged_manifest.sanitized();
+                let manifest_json =
+                    merged_manifest
+                        .to_pretty_json()
+                        .map_err(|e| StorageError::InvalidData {
+                            detail: format!("manifest serialize failed: {e}"),
+                        })?;
+                let manifest_dst = target_meta.join(TABS_MANIFEST_FILE);
+                retry_io("merge_vault_manifest", &self.config.store, false, || {
+                    let tmp = target_tmp.join(self.next_tmp_name("tabs"));
+                    self.fs
+                        .write_vault_file_atomic(&tmp, &manifest_dst, manifest_json.as_bytes())
+                })?;
+
+                if settings_needs_write {
+                    let settings_json =
+                        new_portable
+                            .to_pretty_json()
+                            .map_err(|e| StorageError::InvalidData {
+                                detail: format!("settings serialize failed: {e}"),
+                            })?;
+                    let settings_dst = target_meta.join(PORTABLE_SETTINGS_FILE);
+                    retry_io("merge_vault_settings", &self.config.store, false, || {
+                        let tmp = target_tmp.join(self.next_tmp_name("settings"));
+                        self.fs.write_vault_file_atomic(
+                            &tmp,
+                            &settings_dst,
+                            settings_json.as_bytes(),
+                        )
+                    })?;
+                }
+
+                let wal_dir = self.wal_dir();
+                let old_ids: Vec<String> = self.notes.keys().cloned().collect();
+                self.notes.clear();
+                for old_id in &old_ids {
+                    self.remove_local_wal_files(old_id);
+                }
+
+                let mut new_notes = BTreeMap::new();
+                for entry in &merged_manifest.tabs {
+                    let (note, _) = open_note_state(
+                        &*self.fs,
+                        &target_vault_dir,
+                        &wal_dir,
+                        &backups_dir,
+                        entry,
+                        &self.config.store,
+                        &self.tmp_gen,
+                    )?;
+                    new_notes.insert(entry.id.clone(), note);
+                }
+
+                let new_active = resolve_active_tab_id(
+                    &merged_manifest,
+                    self.local_state.active_tab_id.as_deref(),
+                );
+                self.local_state.vault_dir = target_dir;
+                self.local_state.active_tab_id = Some(new_active.clone());
+                self.persist_local_state(None)?;
+
+                self.vault_dir = target_vault_dir;
+                self.portable_settings = new_portable;
+                self.manifest = merged_manifest;
+                self.notes = new_notes;
+                self.active_tab_id = new_active;
+                self.wal_divergences.clear();
                 Ok(())
             }
         }
@@ -2176,5 +2406,83 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn merge_into_existing_preserves_target_files_and_appends_local_notes_without_overwrite() {
+        let app_a = TempDir::new().unwrap();
+        let shared_dir = TempDir::new().unwrap();
+
+        // Populate shared_dir with an existing note named tab-1.md and portable settings.
+        std::fs::create_dir_all(shared_dir.path().join(".scratchpad")).unwrap();
+        std::fs::write(shared_dir.path().join("tab-1.md"), "remote note").unwrap();
+        std::fs::write(
+            shared_dir.path().join(".scratchpad/settings.json"),
+            r#"{"version":1,"theme_id":"paper","font_family":"system","font_size":15.0,"font_weight":400,"content_max_width":0.0}"#,
+        )
+        .unwrap();
+
+        let mut vault = VaultStorage::open(app_a.path()).unwrap();
+        vault.commit_tab("tab-1", "local note").unwrap();
+        assert!(vault.target_folder_has_existing_content(shared_dir.path()));
+
+        // MoveExisting must refuse; MergeIntoExisting must preserve both.
+        assert!(
+            vault
+                .switch_vault(
+                    Some(shared_dir.path().to_path_buf()),
+                    VaultSwitchMode::MoveExisting
+                )
+                .is_err()
+        );
+        vault
+            .switch_vault(
+                Some(shared_dir.path().to_path_buf()),
+                VaultSwitchMode::MergeIntoExisting,
+            )
+            .unwrap();
+
+        let tabs = vault.load_tabs();
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.iter().any(|(_, body)| body == "remote note"));
+        assert!(tabs.iter().any(|(_, body)| body == "local note"));
+        assert_eq!(
+            std::fs::read_to_string(shared_dir.path().join("tab-1.md")).unwrap(),
+            "remote note"
+        );
+        assert_eq!(vault.portable_settings().theme_id.as_str(), "paper");
+    }
+
+    #[test]
+    fn delete_tab_with_backup_removes_conflict_file_and_saves_backup() {
+        let tmp = TempDir::new().unwrap();
+        let mut vault = VaultStorage::open(tmp.path()).unwrap();
+        vault.commit_tab("tab-1", "original body").unwrap();
+        let conflict = vault
+            .create_conflict_copy_tab(
+                "tab-1",
+                "tab-1.conflict-dev-20270101-120000.md".to_owned(),
+                "conflict body",
+            )
+            .unwrap();
+
+        let conflicts = vault.list_conflict_tabs();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].0, conflict.id);
+        assert_eq!(conflicts[0].1.as_deref(), Some("tab-1"));
+
+        let backup = vault
+            .delete_tab_with_backup(&conflict.id)
+            .unwrap()
+            .expect("backup path");
+        assert!(backup.exists());
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "conflict body");
+        assert!(
+            !vault
+                .vault_dir()
+                .join("tab-1.conflict-dev-20270101-120000.md")
+                .exists()
+        );
+        assert!(vault.list_conflict_tabs().is_empty());
     }
 }

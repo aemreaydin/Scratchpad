@@ -1608,6 +1608,31 @@ pub fn open_url_safe(url: &str) -> bool {
     (res.0 as isize) > 32
 }
 
+/// Reveals an existing directory in Windows Explorer without shell interpolation.
+pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    if raw.is_empty() || raw.contains('\0') {
+        return false;
+    }
+    let wide: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            w!("explore"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    (res.0 as isize) > 32
+}
+
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "Scratchpad";
 

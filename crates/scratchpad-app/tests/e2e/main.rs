@@ -2,6 +2,7 @@ mod binary;
 mod coverage_manifest;
 mod properties;
 mod security_and_perf;
+mod sync_ui;
 mod workflows;
 
 use gpui_kit::{
@@ -255,6 +256,9 @@ pub fn make_shared_hermetic(dir: &Path) -> (Arc<SharedAppState>, Arc<HermeticWin
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
         sync_handle: Mutex::new(None),
+        sync_runtime_state: Arc::new(Mutex::new(
+            scratchpad_app::sync_service::SyncRuntimeState::default(),
+        )),
         active_dirty_note: Arc::new(Mutex::new(None)),
     });
     (shared, controller)
@@ -304,6 +308,7 @@ pub async fn open_scratchpad_window(
     .expect("open scratchpad window")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn open_settings_window(
     cx: &mut TestAppContext,
     initial_settings: AppSettings,
@@ -317,6 +322,40 @@ pub async fn open_settings_window(
     Entity<SettingsView>,
     async_channel::Receiver<UpdateUiMessage>,
 ) {
+    let sync_ctrl: Arc<dyn scratchpad_app::sync_service::SyncUiController> = Arc::new(
+        scratchpad_app::sync_service::NoopSyncUiController::new(std::path::PathBuf::from("vault")),
+    );
+    let on_open_tab: scratchpad_app::settings_view::OpenTabFn = Arc::new(|_, _| {});
+    open_settings_window_with_sync(
+        cx,
+        initial_settings,
+        initial_section,
+        os_high_contrast,
+        update_state,
+        update_ctrl,
+        sync_ctrl,
+        on_open_tab,
+        on_apply,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn open_settings_window_with_sync(
+    cx: &mut TestAppContext,
+    initial_settings: AppSettings,
+    initial_section: SettingsSection,
+    os_high_contrast: bool,
+    update_state: UpdateState,
+    update_ctrl: Arc<dyn UpdateController>,
+    sync_ctrl: Arc<dyn scratchpad_app::sync_service::SyncUiController>,
+    on_open_tab: scratchpad_app::settings_view::OpenTabFn,
+    on_apply: scratchpad_app::settings_view::ApplySettingsFn,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    Entity<SettingsView>,
+    async_channel::Receiver<UpdateUiMessage>,
+) {
     let (update_tx, update_rx) = new_update_channel();
     let registrar: Arc<dyn StartupRegistrar> = Arc::new(MockStartupRegistrar {
         enabled: AtomicBool::new(false),
@@ -324,6 +363,10 @@ pub async fn open_settings_window(
     });
     let integration: Arc<dyn SystemIntegrationController> = Arc::new(MockIntegrationController);
     let on_close: scratchpad_app::settings_view::CloseSettingsFn = Arc::new(|| {});
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        scratchpad_app::settings_view::bind_settings_keys(cx);
+    });
     let (handle, view) = cx
         .update(|cx| {
             gpui_kit::open_window(window_opts(740.0, 520.0), cx, move |window, cx| {
@@ -340,6 +383,8 @@ pub async fn open_settings_window(
                         update_tx,
                         update_state,
                         None,
+                        sync_ctrl,
+                        on_open_tab,
                         on_apply,
                         on_close,
                         window,

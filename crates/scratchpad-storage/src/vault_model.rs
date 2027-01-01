@@ -306,6 +306,9 @@ pub enum VaultSwitchMode {
     MoveExisting,
     /// Attaches to an existing populated vault folder without overwriting its files.
     OpenExisting,
+    /// Merges current notes into an existing populated folder using unique non-colliding filenames,
+    /// preserving all existing target `.md` files and `.scratchpad/settings.json`.
+    MergeIntoExisting,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

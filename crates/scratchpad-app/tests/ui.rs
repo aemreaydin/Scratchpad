@@ -137,6 +137,9 @@ fn make_shared(dir: &Path) -> Arc<SharedAppState> {
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
         sync_handle: Mutex::new(None),
+        sync_runtime_state: Arc::new(Mutex::new(
+            scratchpad_app::sync_service::SyncRuntimeState::default(),
+        )),
         active_dirty_note: Arc::new(Mutex::new(None)),
     })
 }
@@ -333,6 +336,10 @@ async fn settings_edits_theme_switch_and_error_states(cx: &mut TestAppContext) {
                         update_tx,
                         UpdateState::Idle,
                         None,
+                        Arc::new(scratchpad_app::sync_service::NoopSyncUiController::new(
+                            std::path::PathBuf::from("vault"),
+                        )),
+                        Arc::new(|_, _| {}),
                         on_apply,
                         on_close,
                         window,

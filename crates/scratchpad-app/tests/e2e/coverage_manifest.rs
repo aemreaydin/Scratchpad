@@ -94,6 +94,7 @@ pub const TRACKED_SETTINGS_SECTIONS: &[&str] = &[
     "Permissions",
     "Typography",
     "Appearance",
+    "Sync",
     "ShortcutsPrivacy",
     "Updates",
 ];

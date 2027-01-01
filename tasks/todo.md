@@ -1,180 +1,38 @@
-# Task Checklist: `sync-engine` (Phase 1 — Multi-Device Sync)
+# Tasks: `sync-ui` (Phase 1, Step 3)
 
-Source plan: [tasks/plan.md](./plan.md)
-Source spec: [spec/SPEC-sync-engine.md](../spec/SPEC-sync-engine.md)
+**Plan:** [tasks/plan.md](./plan.md)
+**Spec:** [spec/SPEC-sync-ui.md](../spec/SPEC-sync-ui.md)
 
-## Task 1: Implement `VaultRelPath`, `SyncLedger` persistence, and 3-way change classifier
+- [x] **Task 1: Add safe folder reveal in `scratchpad-platform` and non-destructive merge/delete helpers in `scratchpad-storage`**
+  - Implement `reveal_path_in_file_manager(&Path) -> bool` in `crates/scratchpad-platform/src/{lib.rs, windows/mod.rs, macos/mod.rs, portable_adapter.rs}` using native APIs (`ShellExecuteW` `"explore"` on Windows, `NSWorkspace::openURL` with `fileURLWithPath` on macOS) with directory validation and zero shell interpolation.
+  - Add `VaultSwitchMode::MergeIntoExisting`, `VaultStorage::target_folder_has_existing_content(&Path) -> bool`, `VaultStorage::delete_tab_with_backup(&str) -> StorageResult<Option<PathBuf>>`, and `VaultStorage::list_conflict_tabs()` in `crates/scratchpad-storage/src/{vault.rs, vault_model.rs, lib.rs}`.
+  - Unit tests: invalid/missing folder reveal returns `false`; `MergeIntoExisting` preserves existing target `.md` notes and merges local notes under unique names without overwriting; `delete_tab_with_backup` removes conflict tab & `.md` and writes backup under `<app_data_dir>/backups/deleted/`.
+  - **Verify:** `cargo test -p scratchpad-platform -p scratchpad-storage --locked`
 
-**Description:** Create the foundational sync data model in `crates/scratchpad-storage/src/sync/ledger.rs`: canonical forward-slash `VaultRelPath` (allowing only top-level `*.md`, `.scratchpad/tabs.json`, `.scratchpad/settings.json`, and `.scratchpad/themes/*`, with explicit ignore rules for `.tmp/`, `.git/`, OS junk, and temp files), atomic `<app_data_dir>/sync/ledger.json` persistence, and the pure 3-way `classify_change` function.
+- [x] **Task 2: Define `SyncUiController` seam, `HostedSyncUiController` slot, and `LiveSyncUiController`**
+  - Add `SyncUiSnapshot`, `ConflictSummary`, `SyncUiController`, and `HostedSyncUiController` (code-only Phase 2 extension trait) in `crates/scratchpad-app/src/sync_service.rs` (re-exported for `settings_view.rs` & E2E tests).
+  - Track `last_synced_unix`, latest `SyncStatus`, and `unresolved_conflicts` inside `SyncService` / shared snapshot state updated on every reconcile & vault switch.
+  - Implement `LiveSyncUiController` bridging `SettingsView` & `ScratchpadView` to `SyncServiceHandle`, `SharedAppState`, and `scratchpad_platform::reveal_path_in_file_manager` (non-blocking switch/reconcile).
+  - Unit tests for `LiveSyncUiController` snapshot accuracy, conflict discovery, and non-empty target detection.
+  - **Verify:** `cargo test -p scratchpad-app --lib --locked`
 
-**Acceptance criteria:**
-- [x] `VaultRelPath` validates all portable vault paths, rejects traversal/nested notes/ignored junk (`.scratchpad/.tmp/`, `.git/`, `.DS_Store`, `.dropbox*`, `*.tmp`, `~*`), and normalizes cleanly across OSes.
-- [x] `SyncLedger` (`SYNC_LEDGER_VERSION = 1`) loads, sanitizes, and atomically persists to `<app_data_dir>/sync/ledger.json` (never inside `<vault_dir>`).
-- [x] Exhaustive unit tests cover all 5 `classify_change` outcomes (`NoOp`, `PushLocal`, `ApplyIncoming`, `Converged`, `Conflict`), including delete-vs-edit and self-write suppression.
+- [x] **Task 3: Implement `SettingsSection::Sync` in `SettingsView` and update E2E coverage manifest**
+  - Add `SettingsSection::Sync` (slug `"sync"`, label `"Sync"`) between `Appearance` and `ShortcutsPrivacy` in `crates/scratchpad-app/src/settings_view.rs` and add `"Sync"` to `TRACKED_SETTINGS_SECTIONS` in `crates/scratchpad-app/tests/e2e/coverage_manifest.rs`.
+  - Add `sync_controller: Arc<dyn SyncUiController>`, optional `hosted_sync_controller: Option<Arc<dyn HostedSyncUiController>>`, and `on_open_tab` callback to `SettingsView` (updating call sites in `main.rs` and `tests/e2e/main.rs`).
+  - Build **Workspace Folder** group: truncated path + tooltip + `Default`/`Custom Folder` badge, **Move Notes to Folder…** (with inline non-empty folder confirmation: **Open existing folder instead** / **Merge into folder** / **Cancel**), **Open Existing Folder…**, **Reveal Folder**, and **Reset to Default** (shown only when custom vault, with inline choice to copy notes back or leave in place).
+  - Build **Sync Status** group: mode text, relative last-synced timestamp, **Sync Now**, `AlertVariant::Warning` for unresolved conflicts with one-click **Open**, and `AlertVariant::Danger` for `FolderUnavailable`.
+  - Render Phase 2 `HostedSyncUiController` group only when `Some(...)` (renders nothing in Phase 1).
+  - Add `SettingsView::apply_external_settings_update` / `refresh_sync_snapshot` so live `SyncEvent::SettingsReloaded` / `ThemesReloaded` / `StatusChanged` update an open Settings window immediately.
+  - **Verify:** `cargo test -p scratchpad-app --lib --locked`
 
-**Verification:**
-- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
-- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- [x] **Task 4: Add contextual conflict banner, micro-footer sync badge, and full `main.rs` wiring**
+  - Update `ScratchpadView` (`crates/scratchpad-app/src/view/mod.rs`) to track `sync_provider_kind`, `unresolved_conflicts`, and `dismissed_conflict_tabs`, plus actions: `open_conflict_original`, `delete_active_conflict_copy` (calls storage backup delete off UI thread + refreshes workspace), `dismiss_conflict_banner`, and `focus_tab_by_id`.
+  - Render non-blocking `conflict-copy-banner` (`accesskit::Role::Alert`) above the editor canvas in `crates/scratchpad-app/src/view/render.rs` only when the active tab is a conflict copy (not dismissed): **Open Original**, **Delete Conflict Copy**, **Dismiss**.
+  - Render clickable micro-footer sync badge (`footer-sync-badge`) in `scratchpad-footer` when `sync_provider_kind != LocalOnly`: `"Synced"` (`Idle` → opens `SettingsSection::Sync`), `"Syncing…"` (`Syncing`), `"1 conflict"` / `"N conflicts"` (`ConflictCount(n)` → jumps to first conflict tab), `"Sync paused"` (`FolderUnavailable` / `Error` → opens `SettingsSection::Sync`).
+  - Wire `LiveSyncUiController`, native `cx.prompt_for_paths` folder picker, post-switch live popup+Settings reload (tabs + portable settings + custom themes without altering local window bounds/corner), `on_open_tab`, and `SyncEvent` forwarding to open `settings_window` in `crates/scratchpad-app/src/main.rs`.
+  - **Verify:** `cargo test -p scratchpad-app --tests --locked`
 
-**Dependencies:** None
-
-**Files likely touched:**
-- `crates/scratchpad-storage/src/sync/ledger.rs`
-- `crates/scratchpad-storage/src/sync/mod.rs`
-- `crates/scratchpad-storage/src/lib.rs`
-
-**Estimated scope:** Small (3 files)
-
----
-
-## Task 2: Define `SyncProvider` trait and implement conflict-copy & `tabs.json` union-merge rules
-
-**Description:** Define the provider contract (`SyncProvider`, `SyncProviderKind`, `LocalChange`, `RemoteChange`, `PullBatch`, `PushItemOutcome`, `SyncStatus`, `SyncError`) shared by Phase 1 BYO and Phase 2 Hosted Sync, plus pure merge/conflict helpers in `merge.rs`: lossless conflict filenames (`<stem>.conflict-<device>-<ts>.md` and `<stem>.conflict-external-<ts>.md`), deterministic set-union merge for `VaultManifest` (`tabs.json`), sanitized `PortableSettings` reload, and custom theme conflict naming.
-
-**Acceptance criteria:**
-- [x] `SyncProvider` contract supports both Phase 1 local folder sync and Phase 2 cursor-based delta pulls (`has_more`, `next_cursor`) + optimistic-concurrency `Conflict` push outcomes.
-- [x] `merge_vault_manifests` performs deterministic set-union merge by immutable `id`, preserves `pinned: true` on concurrent merge, adopts untracked `*.md` files, and honors deletions only when the `.md` file is absent.
-- [x] Unit tests verify conflict filename sanitization/collision suffixing, `tabs.json` concurrent add/rename/delete merges, and corrupt incoming `settings.json` quarantine without breaking valid local settings.
-
-**Verification:**
-- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
-- [x] Guards pass: `.\scripts\check-network-isolation.ps1`
-- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-
-**Dependencies:** Task 1
-
-**Files likely touched:**
-- `crates/scratchpad-storage/src/sync/provider.rs`
-- `crates/scratchpad-storage/src/sync/merge.rs`
-- `crates/scratchpad-storage/src/sync/mod.rs`
-
-**Estimated scope:** Small (3 files)
-
----
-
-## Checkpoint: After Tasks 1–2
-- [x] `cargo fmt --check` passes
-- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
-- [x] `cargo test -p scratchpad-storage --locked` passes
-- [x] `.\scripts\check-network-isolation.ps1` passes
-
----
-
-## Task 3: Implement `FolderSyncProvider`, `SyncEngine` reconciliation loop, and `VaultStorage` reload hooks
-
-**Description:** Implement Phase 1 `FolderSyncProvider` (network-free `(mtime, size)` fast-path scanner → SHA-256 on changed files, cloud-placeholder-safe symlink rejection, base-hash CAS push returning `PushItemOutcome::Conflict` on concurrent disk edit), build `SyncEngine::reconcile` (pull → 3-way classify → conflict copies / `tabs.json` union-merge / deleted-note local backup in `<app_data_dir>/backups/deleted/` → push → ledger commit → `SyncEvent` emission), and add clean reload/conflict hooks on `VaultStorage`.
-
-**Acceptance criteria:**
-- [x] `FolderSyncProvider` suppresses self-write echoes via `SyncLedger` SHA-256 hashes and skips SHA-256 hashing on files with unchanged `(mtime, size)`.
-- [x] `SyncEngine::reconcile` handles clean remote updates, inactive/startup conflicts (local saved as conflict copy, canonical incoming applied), active dirty mid-typing conflicts (incoming saved as `conflict-external`, active buffer preserved), and external deletes (recoverable backup in `<app_data_dir>/backups/deleted/` when unmodified; local preserved when dirty).
-- [x] `VaultStorage` exposes reconciliation helpers cleanly without breaking existing `StorageBackend` callers or tests.
-
-**Verification:**
-- [x] Tests pass: `cargo test -p scratchpad-storage --locked`
-- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-
-**Dependencies:** Task 1, Task 2
-
-**Files likely touched:**
-- `crates/scratchpad-storage/src/sync/folder.rs`
-- `crates/scratchpad-storage/src/sync/mod.rs`
-- `crates/scratchpad-storage/src/vault.rs`
-- `crates/scratchpad-storage/src/fs_ops.rs`
-- `crates/scratchpad-storage/src/win_fs.rs`
-
-**Estimated scope:** Medium (5 files)
-
----
-
-## Task 4: Build two-machine folder-sync and mock `HostedSyncProvider` simulation test suite
-
-**Description:** Write `crates/scratchpad-storage/tests/sync_simulation.rs` simulating two independent machines (`device_a`, `device_b`) sharing a cloud folder (and a second suite using an in-memory mock `HostedSyncProvider` with cursor pagination and `409 Conflict` injection) to prove Phase 1 and Phase 2 share 100% convergence behavior through `SyncEngine`.
-
-**Acceptance criteria:**
-- [x] Two-machine folder-sync tests verify sequential sync, concurrent offline edits converging with exactly one conflict copy and zero lost bytes, mid-typing active-tab conflict protection, Dropbox native conflicted copy adoption, concurrent `tabs.json` union-merge, external deletes (clean vs. dirty), and portable settings/theme sync without touching Machine B's local window state.
-- [x] Mock `HostedSyncProvider` test verifies paginated `has_more` cursor pulls and `409 Conflict` push handling through the exact same `SyncEngine` without modifying any engine code.
-- [x] Self-write suppression test proves writing a tab followed by immediate reconcile produces zero `TabReloaded` events.
-
-**Verification:**
-- [x] Tests pass: `cargo test -p scratchpad-storage --test sync_simulation --locked`
-- [x] Full crate tests pass: `cargo test -p scratchpad-storage --locked`
-
-**Dependencies:** Task 3
-
-**Files likely touched:**
-- `crates/scratchpad-storage/tests/sync_simulation.rs`
-
-**Estimated scope:** Small (1 file)
-
----
-
-## Checkpoint: After Tasks 3–4
-- [x] `cargo fmt --check` passes
-- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` passes
-- [x] `cargo test -p scratchpad-storage --locked` passes (including `sync_simulation`)
-- [x] `.\scripts\check-network-isolation.ps1` passes
-
----
-
-## Task 5: Implement `notify`-backed debounced `VaultWatcher` and background `SyncService` worker
-
-**Description:** Wire `notify = "9"` (reusing `9.0.1` already in `Cargo.lock`) into `scratchpad-app` behind a clean `VaultWatcher` wrapper with `300ms` sliding / `1000ms` max debounce ignoring `.scratchpad/.tmp/` and non-vault noise, and implement the dedicated background `SyncService` thread handling `SyncCommand` (`NotifyLocalCommit`, `ReconcileNow`, `SwitchVault`, `FlushBeforeQuit`, `Shutdown`) and emitting `SyncEvent` over `async_channel`.
-
-**Acceptance criteria:**
-- [x] `VaultWatcher` detects create/modify/rename/delete in `<vault_dir>` and `<vault_dir>/.scratchpad/`, coalesces rapid bursts over `300ms`, ignores `.scratchpad/.tmp/`, and uses zero polling loops when idle.
-- [x] `SyncService` runs all scanning, hashing, and reconciliation off the UI thread and updates `VaultWatcher` target cleanly on `SwitchVault`.
-- [x] Integration tests verify external file edits emit `SyncEvent::TabReloaded` within `< 1s` and `.\scripts\check-network-isolation.ps1` remains green.
-
-**Verification:**
-- [x] Tests pass: `cargo test -p scratchpad-app --lib --locked`
-- [x] Guards pass: `.\scripts\check-network-isolation.ps1`
-- [x] Build/lint succeeds: `cargo clippy --workspace --all-targets --locked -- -D warnings`
-
-**Dependencies:** Task 3
-
-**Files likely touched:**
-- `Cargo.toml`
-- `crates/scratchpad-app/Cargo.toml`
-- `crates/scratchpad-app/src/sync_watcher.rs`
-- `crates/scratchpad-app/src/sync_service.rs`
-- `crates/scratchpad-app/src/lib.rs`
-
-**Estimated scope:** Medium (5 files)
-
----
-
-## Task 6: Wire live tab/settings/theme reload, focus reconciliation, and active-tab dirty guard into `scratchpad-app`
-
-**Description:** Add safe tab-reload/reconcile methods on `scratchpad-core::WorkspaceState` (replacing a clean tab's `SlotDocument` with caret/selection clamping, inserting conflict tabs next to their original, removing externally deleted tabs), connect `SyncService` in `main.rs` and `ScratchpadView` (`view/mod.rs`) with rate-limited (`2s`) focus reconciliation, live reload of tabs/portable settings/custom themes without stealing focus, and headless E2E tests.
-
-**Acceptance criteria:**
-- [x] External edits to a clean `.md` note reload live in `ScratchpadView` without stealing OS focus or jumping the caret in another tab; edits to `.scratchpad/settings.json` and `.scratchpad/themes/*` apply live without altering local window bounds.
-- [x] Active-tab mid-typing dirty state is reported to `SyncService` so concurrent external edits never overwrite in-progress typing.
-- [x] Headless E2E tests cover live reload, conflict tab insertion, external deletion, and `--bench-latency` confirms zero startup/idle CPU regression.
-
-**Verification:**
-- [x] Tests pass: `cargo test --workspace --locked`
-- [x] Guards pass: `.\scripts\check-network-isolation.ps1` and `.\scripts\check-schema-changelog.ps1`
-- [x] E2E passes: `cargo test -p scratchpad-app --features driver --test e2e_driver --locked`
-- [x] Latency harness passes: `cargo run --release --bin scratchpad -- --bench-latency`
-- [x] Manual check: Audit `#[cfg(windows)]` and `#[cfg(target_os = "macos")]` branches for parity/warnings
-
-**Dependencies:** Task 5
-
-**Files likely touched:**
-- `crates/scratchpad-core/src/workspace.rs`
-- `crates/scratchpad-app/src/main.rs`
-- `crates/scratchpad-app/src/view/mod.rs`
-- `crates/scratchpad-app/tests/e2e/workflows.rs`
-
-**Estimated scope:** Medium (4 files)
-
----
-
-## Checkpoint: Complete (`sync-engine`)
-- [x] `cargo fmt --check` passes
-- [x] `cargo clippy --workspace --all-targets --locked -- -D warnings` and `--features driver` pass
-- [x] `cargo test --workspace --locked` passes
-- [x] `.\scripts\check-network-isolation.ps1` and `.\scripts\check-schema-changelog.ps1` pass
-- [x] `e2e_driver` and `--bench-latency` pass with zero idle CPU regression
-- [x] Ready for human review before moving to `sync-ui` planning
+- [x] **Task 5: Add Tier 1 E2E `sync_ui.rs`, verify 28-theme contrast, Tier 2 driver, and all release gates**
+  - Create `crates/scratchpad-app/tests/e2e/sync_ui.rs` (wired into `tests/e2e/main.rs`) with mock `SyncUiController` covering: Settings → `Sync` navigation, `MoveExisting` empty & non-empty conflict confirmation (`OpenExisting` + `MergeIntoExisting`), `OpenExisting` Machine B attach preserving local bounds, `Reset to Default`, conflict banner (**Open Original**, **Delete Conflict Copy**, **Dismiss**) + footer pill transitions (`LocalOnly` hidden, `Synced`, `Syncing…`, `1 conflict`, `Sync paused`), `FolderUnavailable` typing responsiveness, and live settings/theme reload.
+  - Verify semantic theme tokens pass 28-theme contrast tests & `ui-guard`.
+  - Run full checks: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo clippy -p scratchpad-app --features driver --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo test -p scratchpad-platform --test win32_platform --locked`, `cargo test -p scratchpad-app --features driver --test e2e_driver --locked`, `scripts/check-network-isolation.ps1`, `scripts/check-schema-changelog.ps1`, manual cross-OS `#[cfg]` audit, and release `--bench-latency`.

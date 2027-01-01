@@ -7,7 +7,7 @@ pub use keymap::*;
 
 use crate::editor_element::EditorLayoutSnapshot;
 use crate::settings_view::SettingsSection;
-use crate::sync_service::SyncServiceHandle;
+use crate::sync_service::{ConflictSummary, SyncRuntimeState, SyncServiceHandle};
 use crate::syntax::HighlightCache;
 use crate::theme::{ScratchpadSpacing, Theme};
 use crate::theme_catalog;
@@ -22,11 +22,11 @@ use scratchpad_core::{
     CancelReason, MatchSpan, PointerGestureMachine, Position, TabId, WorkspaceState,
 };
 use scratchpad_platform::{LogicalSize, WindowController};
-use scratchpad_storage::sync::{ActiveDirtyNote, SyncEvent, SyncStatus};
+use scratchpad_storage::sync::{ActiveDirtyNote, SyncEvent, SyncProviderKind, SyncStatus};
 use scratchpad_storage::{
     AppMetadata, AppSettings, SavedWindowPos, StorageBackend, WindowCorner, resolve_portable_font,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -84,6 +84,7 @@ pub struct SharedAppState {
     pub render_count: AtomicUsize,
     pub last_render_qpc: AtomicI64,
     pub sync_handle: Mutex<Option<SyncServiceHandle>>,
+    pub sync_runtime_state: Arc<Mutex<SyncRuntimeState>>,
     pub active_dirty_note: Arc<Mutex<Option<ActiveDirtyNote>>>,
 }
 
@@ -237,6 +238,9 @@ pub struct ScratchpadView {
     pub setup_banner_dismissed: bool,
     pub pinned: bool,
     pub sync_status: SyncStatus,
+    pub sync_provider_kind: SyncProviderKind,
+    pub unresolved_conflicts: Vec<ConflictSummary>,
+    pub dismissed_conflict_tabs: HashSet<String>,
     pending_save_generation: u64,
     tab_manifest_dirty: bool,
     pub highlight_cache: Mutex<HighlightCache>,
@@ -251,7 +255,7 @@ impl ScratchpadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (tabs, active_id) = {
+        let (tabs, active_id, sync_provider_kind, unresolved_conflicts) = {
             let store = shared.storage.lock();
             let loaded = store
                 .load_tabs()
@@ -259,7 +263,33 @@ impl ScratchpadView {
                 .map(|(rec, md)| (TabId(rec.id), rec.title, md))
                 .collect();
             let active = TabId(store.active_tab_id().to_owned());
-            (loaded, active)
+            let (kind, conflicts) = if let Some(vault) = store.as_vault() {
+                let kind = if vault.is_custom_vault() {
+                    SyncProviderKind::FolderByo
+                } else {
+                    SyncProviderKind::LocalOnly
+                };
+                let conflicts = vault
+                    .list_conflict_tabs()
+                    .into_iter()
+                    .map(
+                        |(conflict_tab_id, original_tab_id, conflict_file)| ConflictSummary {
+                            conflict_tab_id,
+                            original_tab_id,
+                            conflict_file,
+                        },
+                    )
+                    .collect();
+                (kind, conflicts)
+            } else {
+                (SyncProviderKind::LocalOnly, Vec::new())
+            };
+            (loaded, active, kind, conflicts)
+        };
+        let initial_sync_status = if unresolved_conflicts.is_empty() {
+            shared.sync_runtime_state.lock().status.clone()
+        } else {
+            SyncStatus::ConflictCount(unresolved_conflicts.len())
         };
         let workspace = WorkspaceState::from_tabs(tabs, Some(&active_id));
         *shared.active_tab_id.lock() = workspace.active_tab_id().as_str().to_owned();
@@ -304,7 +334,10 @@ impl ScratchpadView {
             workspace,
             shared,
             pinned: meta.pinned,
-            sync_status: SyncStatus::Idle,
+            sync_status: initial_sync_status,
+            sync_provider_kind,
+            unresolved_conflicts,
+            dismissed_conflict_tabs: HashSet::new(),
             metadata: meta,
             theme,
             spacing: ScratchpadSpacing::default(),
@@ -633,6 +666,7 @@ impl ScratchpadView {
         match event {
             SyncEvent::StatusChanged(status) => {
                 self.sync_status = status;
+                self.refresh_sync_metadata();
                 cx.notify();
             }
             SyncEvent::TabReloaded {
@@ -657,25 +691,46 @@ impl ScratchpadView {
                     .into_iter()
                     .map(|(rec, md)| (TabId(rec.id), rec.title, md))
                     .collect();
-                if self
+                let changed = self
                     .workspace
-                    .reconcile_tabs(incoming, &TabId(active_tab_id))
-                {
+                    .reconcile_tabs(incoming, &TabId(active_tab_id));
+                self.refresh_sync_metadata();
+                if changed {
                     *self.shared.active_tab_id.lock() =
                         self.workspace.active_tab_id().as_str().to_owned();
                     *self.highlight_cache.lock() = HighlightCache::default();
-                    cx.notify();
                 }
+                cx.notify();
             }
             SyncEvent::TabRemovedExternally { tab_id } => {
-                if self.workspace.remove_tab_externally(&TabId(tab_id)) {
+                self.dismissed_conflict_tabs.remove(&tab_id);
+                let removed = self.workspace.remove_tab_externally(&TabId(tab_id));
+                self.refresh_sync_metadata();
+                if removed {
                     *self.shared.active_tab_id.lock() =
                         self.workspace.active_tab_id().as_str().to_owned();
                     *self.highlight_cache.lock() = HighlightCache::default();
-                    cx.notify();
                 }
+                cx.notify();
             }
-            SyncEvent::ConflictCreated { conflict_file, .. } => {
+            SyncEvent::ConflictCreated {
+                original_tab_id,
+                conflict_tab_id,
+                conflict_file,
+            } => {
+                if !self
+                    .unresolved_conflicts
+                    .iter()
+                    .any(|c| c.conflict_tab_id == conflict_tab_id)
+                {
+                    self.unresolved_conflicts.push(ConflictSummary {
+                        conflict_tab_id: conflict_tab_id.clone(),
+                        original_tab_id: Some(original_tab_id),
+                        conflict_file: conflict_file.clone(),
+                    });
+                }
+                self.dismissed_conflict_tabs.remove(&conflict_tab_id);
+                self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
                 self.set_status(format!("Conflict saved: {conflict_file}"), cx);
             }
             SyncEvent::SettingsReloaded(portable) => {
@@ -704,6 +759,161 @@ impl ScratchpadView {
             SyncEvent::SyncWarning(msg) => {
                 self.set_status(msg, cx);
             }
+        }
+    }
+
+    pub fn refresh_sync_metadata(&mut self) {
+        let guard = self.shared.storage.lock();
+        if let Some(vault) = guard.as_vault() {
+            self.sync_provider_kind = if vault.is_custom_vault() {
+                SyncProviderKind::FolderByo
+            } else {
+                SyncProviderKind::LocalOnly
+            };
+            self.unresolved_conflicts = vault
+                .list_conflict_tabs()
+                .into_iter()
+                .map(
+                    |(conflict_tab_id, original_tab_id, conflict_file)| ConflictSummary {
+                        conflict_tab_id,
+                        original_tab_id,
+                        conflict_file,
+                    },
+                )
+                .collect();
+            if self.unresolved_conflicts.is_empty()
+                && matches!(self.sync_status, SyncStatus::ConflictCount(_))
+            {
+                self.sync_status = SyncStatus::Idle;
+            } else if !self.unresolved_conflicts.is_empty()
+                && matches!(self.sync_status, SyncStatus::Idle)
+            {
+                self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
+            }
+        }
+    }
+
+    pub fn active_conflict(&self) -> Option<ConflictSummary> {
+        let active_id = self.workspace.active_tab_id().as_str();
+        if self.dismissed_conflict_tabs.contains(active_id) {
+            return None;
+        }
+        self.unresolved_conflicts
+            .iter()
+            .find(|c| c.conflict_tab_id == active_id)
+            .cloned()
+    }
+
+    pub fn conflict_original_label(&self, conflict: &ConflictSummary) -> String {
+        if let Some(ref orig_id) = conflict.original_tab_id
+            && let Some(tab) = (0..self.workspace.tab_count())
+                .filter_map(|i| self.workspace.tab(i))
+                .find(|t| t.id.as_str() == orig_id)
+            && let Some(ref custom) = tab.custom_title
+        {
+            return custom.clone();
+        }
+        conflict
+            .conflict_file
+            .split(".conflict-")
+            .next()
+            .unwrap_or("original note")
+            .to_owned()
+    }
+
+    pub fn focus_tab_by_id(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_to_tab_by_id(&TabId(tab_id.to_owned()), window, cx);
+    }
+
+    pub fn open_conflict_original(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(conflict) = self.active_conflict()
+            && let Some(orig_id) = conflict.original_tab_id
+        {
+            self.switch_to_tab_by_id(&TabId(orig_id), window, cx);
+        }
+    }
+
+    pub fn dismiss_active_conflict_banner(&mut self, cx: &mut Context<Self>) {
+        let active_id = self.workspace.active_tab_id().as_str().to_owned();
+        self.dismissed_conflict_tabs.insert(active_id);
+        cx.notify();
+    }
+
+    pub fn delete_active_conflict_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(conflict) = self.active_conflict() else {
+            return;
+        };
+        let conflict_tab_id = conflict.conflict_tab_id.clone();
+        let original_tab_id = conflict.original_tab_id.clone();
+        self.dismissed_conflict_tabs.remove(&conflict_tab_id);
+        self.unresolved_conflicts
+            .retain(|c| c.conflict_tab_id != conflict_tab_id);
+        if self.unresolved_conflicts.is_empty()
+            && matches!(self.sync_status, SyncStatus::ConflictCount(_))
+        {
+            self.sync_status = SyncStatus::Idle;
+        } else if !self.unresolved_conflicts.is_empty() {
+            self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
+        }
+
+        let _ = self
+            .workspace
+            .remove_tab_externally(&TabId(conflict_tab_id.clone()));
+        if let Some(ref orig_id) = original_tab_id {
+            self.switch_to_tab_by_id(&TabId(orig_id.clone()), window, cx);
+        } else {
+            *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
+        }
+        *self.highlight_cache.lock() = HighlightCache::default();
+
+        let shared = self.shared.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let mut guard = shared.storage.lock();
+                if let Some(vault) = guard.as_vault_mut() {
+                    let _ = vault.delete_tab_with_backup(&conflict_tab_id);
+                } else {
+                    let _ = guard.close_tab(&conflict_tab_id, true);
+                }
+                drop(guard);
+                shared.notify_sync_local_write();
+            })
+            .detach();
+        self.set_status("Conflict copy deleted (backup saved)", cx);
+        cx.notify();
+    }
+
+    /// Returns `(label, aria_label, is_warning)` for the micro-footer sync badge,
+    /// or `None` when running in single-machine `LocalOnly` mode with no conflicts.
+    pub fn footer_sync_badge(&self) -> Option<(String, String, bool)> {
+        if self.sync_provider_kind == SyncProviderKind::LocalOnly
+            && !matches!(self.sync_status, SyncStatus::ConflictCount(_))
+        {
+            return None;
+        }
+        match &self.sync_status {
+            SyncStatus::Idle => Some((
+                "Synced".to_owned(),
+                "Synced — click to open Sync settings".to_owned(),
+                false,
+            )),
+            SyncStatus::Syncing => Some(("Syncing…".to_owned(), "Syncing notes".to_owned(), false)),
+            SyncStatus::ConflictCount(n) => {
+                let count = (*n).max(self.unresolved_conflicts.len()).max(1);
+                let label = if count == 1 {
+                    "1 conflict".to_owned()
+                } else {
+                    format!("{count} conflicts")
+                };
+                Some((label.clone(), format!("{label} — click to review"), true))
+            }
+            SyncStatus::FolderUnavailable { .. }
+            | SyncStatus::SubscriptionInactive
+            | SyncStatus::Error(_) => Some((
+                "Sync paused".to_owned(),
+                "Sync paused — click to open Sync settings".to_owned(),
+                true,
+            )),
         }
     }
 

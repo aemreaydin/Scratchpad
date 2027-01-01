@@ -11,6 +11,10 @@ pub mod macos;
 
 pub mod update;
 
+pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
+    current::reveal_path_in_file_manager(path)
+}
+
 pub fn platform_window_controller() -> Arc<dyn WindowController> {
     Arc::new(current::PlatformWindowController)
 }
@@ -1021,6 +1025,22 @@ mod url_tests {
             );
         }
     }
+
+    #[test]
+    fn reveal_path_rejects_missing_or_non_directory_paths() {
+        let missing = std::env::temp_dir().join(format!(
+            "scratchpad_missing_dir_{}_{}",
+            std::process::id(),
+            99999
+        ));
+        assert!(!crate::reveal_path_in_file_manager(&missing));
+
+        let file =
+            std::env::temp_dir().join(format!("scratchpad_reveal_file_{}.txt", std::process::id()));
+        let _ = std::fs::write(&file, b"hello");
+        assert!(!crate::reveal_path_in_file_manager(&file));
+        let _ = std::fs::remove_file(&file);
+    }
 }
 
 /// Unified platform facade selecting the active OS adapter (`windows` or `macos`).
@@ -1033,7 +1053,8 @@ pub mod current {
         init_process_windows as init_process,
         install_popup_resize_subclass as install_popup_resize_hook, open_url_safe, process_cpu_ms,
         process_memory_snapshot, qpc_elapsed_ms, qpc_now, query_accessibility_settings,
-        request_running_instance_quit, write_cli_stdout, write_clipboard_text,
+        request_running_instance_quit, reveal_path_in_file_manager, write_cli_stdout,
+        write_clipboard_text,
     };
     use crate::{SystemIntegrationReport, SystemSettingsPane};
 
@@ -1094,8 +1115,8 @@ pub mod current {
         launched_as_login_item, ns_window_from_ns_view, open_system_settings, open_url_safe,
         process_cpu_ms, process_memory_snapshot, qpc_elapsed_ms, qpc_now,
         query_accessibility_settings, query_system_integration, request_accessibility_permission,
-        request_running_instance_quit, window_corner_radius, write_cli_stdout,
-        write_clipboard_text,
+        request_running_instance_quit, reveal_path_in_file_manager, window_corner_radius,
+        write_cli_stdout, write_clipboard_text,
     };
 
     pub fn is_window_foreground(hwnd: isize, prev_fg: isize) -> bool {
@@ -1116,7 +1137,8 @@ pub mod current {
         install_popup_resize_subclass as install_popup_resize_hook,
         monotonic_elapsed_ms as qpc_elapsed_ms, monotonic_now as qpc_now, open_url_safe,
         process_cpu_ms, process_memory_snapshot, query_accessibility_settings,
-        request_running_instance_quit, write_cli_stdout, write_clipboard_text,
+        request_running_instance_quit, reveal_path_in_file_manager, write_cli_stdout,
+        write_clipboard_text,
     };
     use crate::{DoubleClickMetrics, SystemIntegrationReport, SystemSettingsPane};
 

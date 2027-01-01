@@ -1,3 +1,4 @@
+use crate::sync_service::{HostedSyncUiController, SyncUiController, SyncUiSnapshot};
 use crate::theme::Theme;
 use crate::theme_catalog::{self, CatalogEntry, ThemePolarity};
 use crate::update_service::{
@@ -21,14 +22,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext as _, Axis, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, accesskit, actions, div, prelude::FluentBuilder as _, px, rems,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, accesskit, actions, div,
+    prelude::FluentBuilder as _, px, rems,
 };
 #[cfg(target_os = "macos")]
 use scratchpad_platform::IntegrationCheckState;
 use scratchpad_platform::{StartupRegistrar, SystemIntegrationReport, SystemSettingsPane};
-use scratchpad_storage::{AppSettings, ThemeId, WindowCorner};
+use scratchpad_storage::sync::{SyncProviderKind, SyncStatus};
+use scratchpad_storage::{AppSettings, ThemeId, VaultSwitchMode, WindowCorner};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub trait SystemIntegrationController: Send + Sync {
@@ -113,26 +117,29 @@ pub enum SettingsSection {
     Permissions,
     Typography,
     Appearance,
+    Sync,
     ShortcutsPrivacy,
     Updates,
 }
 
 impl SettingsSection {
     #[cfg(target_os = "macos")]
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Permissions,
         Self::Typography,
         Self::Appearance,
+        Self::Sync,
         Self::ShortcutsPrivacy,
         Self::Updates,
     ];
 
     #[cfg(not(target_os = "macos"))]
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::General,
         Self::Typography,
         Self::Appearance,
+        Self::Sync,
         Self::ShortcutsPrivacy,
         Self::Updates,
     ];
@@ -144,6 +151,7 @@ impl SettingsSection {
             Self::Permissions => "Permissions",
             Self::Typography => "Typography",
             Self::Appearance => "Appearance",
+            Self::Sync => "Sync",
             Self::ShortcutsPrivacy => "Keybinds",
             Self::Updates => "Updates",
         }
@@ -168,6 +176,7 @@ impl SettingsSection {
             Self::Permissions => "permissions",
             Self::Typography => "typography",
             Self::Appearance => "appearance",
+            Self::Sync => "sync",
             Self::ShortcutsPrivacy => "shortcuts_privacy",
             Self::Updates => "updates",
         }
@@ -180,6 +189,7 @@ impl SettingsSection {
             "permissions" => Some(Self::Permissions),
             "typography" => Some(Self::Typography),
             "appearance" => Some(Self::Appearance),
+            "sync" => Some(Self::Sync),
             "shortcuts_privacy" => Some(Self::ShortcutsPrivacy),
             "updates" => Some(Self::Updates),
             _ => None,
@@ -201,6 +211,7 @@ fn corner_slug(corner: WindowCorner) -> &'static str {
 
 pub type ApplySettingsFn = Arc<dyn Fn(AppSettings, &mut App) + Send + Sync>;
 pub type CloseSettingsFn = Arc<dyn Fn() + Send + Sync>;
+pub type OpenTabFn = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 pub struct SettingsView {
     pub focus_handle: FocusHandle,
@@ -225,6 +236,14 @@ pub struct SettingsView {
     update_tx: Sender<UpdateUiMessage>,
     pub update_state: UpdateState,
     last_verified_offer: Option<VerifiedUpdateOffer>,
+    sync_controller: Arc<dyn SyncUiController>,
+    hosted_sync_controller: Option<Arc<dyn HostedSyncUiController>>,
+    pub sync_snapshot: SyncUiSnapshot,
+    pub sync_busy: bool,
+    pub sync_feedback: Option<(String, bool)>,
+    pub pending_folder_conflict: Option<PathBuf>,
+    pub confirm_reset_default: bool,
+    on_open_tab: OpenTabFn,
     on_apply: ApplySettingsFn,
     on_close: CloseSettingsFn,
 }
@@ -243,6 +262,8 @@ impl SettingsView {
         update_tx: Sender<UpdateUiMessage>,
         initial_update_state: UpdateState,
         initial_update_offer: Option<VerifiedUpdateOffer>,
+        sync_controller: Arc<dyn SyncUiController>,
+        on_open_tab: OpenTabFn,
         on_apply: ApplySettingsFn,
         on_close: CloseSettingsFn,
         window: &mut Window,
@@ -419,6 +440,8 @@ impl SettingsView {
             cx,
         );
 
+        let sync_snapshot = sync_controller.snapshot();
+
         Self {
             focus_handle: cx.focus_handle().tab_stop(true),
             section: initial_section,
@@ -441,16 +464,202 @@ impl SettingsView {
             update_tx,
             update_state: initial_update_state,
             last_verified_offer: initial_update_offer,
+            sync_controller,
+            hosted_sync_controller: None,
+            sync_snapshot,
+            sync_busy: false,
+            sync_feedback: None,
+            pending_folder_conflict: None,
+            confirm_reset_default: false,
+            on_open_tab,
             on_apply,
             on_close,
         }
     }
 
     pub fn sync_external_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
-        if self.settings != settings {
-            self.settings = settings;
+        let clean = settings.sanitized();
+        if self.settings != clean {
+            let theme_changed = self.settings.theme_id != clean.theme_id;
+            self.settings = clean;
+            if theme_changed {
+                let eff = Theme::effective(&self.settings.theme_id, self.os_high_contrast);
+                let a11y = scratchpad_platform::current::query_accessibility_settings();
+                eff.sync_component_theme(
+                    self.os_high_contrast || eff.id.is_high_contrast(),
+                    a11y.reduced_motion,
+                    cx,
+                );
+            }
             cx.notify();
         }
+    }
+
+    pub fn refresh_sync_snapshot(&mut self, cx: &mut Context<Self>) {
+        let next = self.sync_controller.snapshot();
+        if self.sync_snapshot != next {
+            self.sync_snapshot = next;
+            cx.notify();
+        }
+    }
+
+    pub fn set_hosted_sync_controller(
+        &mut self,
+        controller: Option<Arc<dyn HostedSyncUiController>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hosted_sync_controller = controller;
+        cx.notify();
+    }
+
+    pub fn trigger_pick_folder(&mut self, mode: VaultSwitchMode, cx: &mut Context<Self>) {
+        if self.sync_busy {
+            return;
+        }
+        self.pending_folder_conflict = None;
+        self.confirm_reset_default = false;
+        self.sync_feedback = None;
+
+        if self.sync_controller.uses_native_async_picker() {
+            let prompt_label: SharedString = match mode {
+                VaultSwitchMode::MoveExisting => "Choose Folder for Scratchpad Notes".into(),
+                VaultSwitchMode::OpenExisting => "Open Existing Scratchpad Folder".into(),
+                VaultSwitchMode::MergeIntoExisting => "Merge Notes Into Folder".into(),
+            };
+            let rx = cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(prompt_label),
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(Some(paths))) = rx.await
+                    && let Some(target) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |view, cx| {
+                        view.handle_picked_folder(target, mode, cx);
+                    });
+                }
+            })
+            .detach();
+        } else if let Some(target) = self.sync_controller.pick_folder() {
+            self.handle_picked_folder(target, mode, cx);
+        }
+    }
+
+    pub fn handle_picked_folder(
+        &mut self,
+        target: PathBuf,
+        mode: VaultSwitchMode,
+        cx: &mut Context<Self>,
+    ) {
+        if mode == VaultSwitchMode::MoveExisting
+            && self.sync_controller.target_has_existing_content(&target)
+        {
+            self.pending_folder_conflict = Some(target);
+            cx.notify();
+            return;
+        }
+        self.run_vault_switch(Some(target), mode, cx);
+    }
+
+    pub fn resolve_pending_folder_conflict(
+        &mut self,
+        mode: Option<VaultSwitchMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.pending_folder_conflict.take() else {
+            return;
+        };
+        if let Some(chosen_mode) = mode {
+            self.run_vault_switch(Some(target), chosen_mode, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn request_reset_to_default(&mut self, cx: &mut Context<Self>) {
+        if self.sync_busy || !self.sync_snapshot.is_custom_vault {
+            return;
+        }
+        self.pending_folder_conflict = None;
+        self.sync_feedback = None;
+        self.confirm_reset_default = true;
+        cx.notify();
+    }
+
+    pub fn confirm_reset_to_default(
+        &mut self,
+        copy_notes_back: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_reset_default = false;
+        let Some(copy_back) = copy_notes_back else {
+            cx.notify();
+            return;
+        };
+        let mode = if copy_back {
+            VaultSwitchMode::MergeIntoExisting
+        } else {
+            VaultSwitchMode::OpenExisting
+        };
+        self.run_vault_switch(None, mode, cx);
+    }
+
+    fn run_vault_switch(
+        &mut self,
+        target: Option<PathBuf>,
+        mode: VaultSwitchMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_busy = true;
+        self.pending_folder_conflict = None;
+        self.confirm_reset_default = false;
+        self.sync_feedback = None;
+        cx.notify();
+
+        let ctrl = self.sync_controller.clone();
+        let is_reset = target.is_none();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match target {
+                        Some(path) => ctrl.switch_vault(path, mode),
+                        None => ctrl.reset_to_default_vault(mode),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sync_busy = false;
+                match result {
+                    Ok(snap) => {
+                        view.sync_snapshot = snap;
+                        let msg = if is_reset {
+                            "Switched back to the default local folder."
+                        } else {
+                            match mode {
+                                VaultSwitchMode::MoveExisting => {
+                                    "Moved notes to the selected folder."
+                                }
+                                VaultSwitchMode::OpenExisting => {
+                                    "Opened existing notes folder."
+                                }
+                                VaultSwitchMode::MergeIntoExisting => {
+                                    "Merged notes into the selected folder without overwriting existing files."
+                                }
+                            }
+                        };
+                        view.sync_feedback = Some((msg.to_owned(), false));
+                    }
+                    Err(err) => {
+                        view.sync_feedback = Some((err, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_update_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
@@ -1268,6 +1477,563 @@ impl Render for SettingsView {
             .group(tabs_keybinds_group)
             .group(editor_keybinds_group);
 
+        // --- Page: Sync ---
+        let sync_snap = self.sync_snapshot.clone();
+        let sync_busy = self.sync_busy;
+        let sync_feedback = self.sync_feedback.clone();
+        let pending_conflict_path = self.pending_folder_conflict.clone();
+        let confirm_reset = self.confirm_reset_default;
+        let hosted_ctrl = self.hosted_sync_controller.clone();
+        let ent_sync_move = ent.clone();
+        let ent_sync_open = ent.clone();
+        let ent_sync_reveal = ent.clone();
+        let ent_sync_reset = ent.clone();
+        let ent_sync_now = ent.clone();
+
+        let vault_path_display = sync_snap.vault_dir.to_string_lossy().to_string();
+        let is_custom_vault = sync_snap.is_custom_vault;
+        let vault_badge_label = if is_custom_vault {
+            "Custom Folder"
+        } else {
+            "Default"
+        };
+
+        let folder_card_item = SettingItem::render(move |_, _, cx| {
+            let em = ent_sync_move.clone();
+            let eo = ent_sync_open.clone();
+            let er = ent_sync_reveal.clone();
+            let ex = ent_sync_reset.clone();
+
+            let mut actions_row = h_flex()
+                .id("sync-folder-actions")
+                .test_support()
+                .flex_wrap()
+                .items_center()
+                .gap_2();
+
+            let move_btn = Button::new("btn-sync-move-folder")
+                .small()
+                .disabled(sync_busy)
+                .label("Move Notes to Folder…")
+                .accessibility_label("Move notes to folder")
+                .on_click(move |_, _, cx| {
+                    em.update(cx, |v, cx| {
+                        v.trigger_pick_folder(VaultSwitchMode::MoveExisting, cx);
+                    });
+                });
+            let move_btn = if is_custom_vault {
+                move_btn.outline()
+            } else {
+                move_btn.primary()
+            };
+            actions_row = actions_row
+                .child(move_btn)
+                .child(
+                    Button::new("btn-sync-open-existing")
+                        .outline()
+                        .small()
+                        .disabled(sync_busy)
+                        .label("Open Existing Folder…")
+                        .accessibility_label("Open existing folder")
+                        .on_click(move |_, _, cx| {
+                            eo.update(cx, |v, cx| {
+                                v.trigger_pick_folder(VaultSwitchMode::OpenExisting, cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("btn-sync-reveal-folder")
+                        .ghost()
+                        .small()
+                        .label("Reveal Folder")
+                        .accessibility_label("Reveal vault folder in file manager")
+                        .on_click(move |_, _, cx| {
+                            er.update(cx, |v, cx| {
+                                if !v.sync_controller.reveal_vault_folder() {
+                                    v.sync_feedback = Some((
+                                        "Couldn't open the folder in your file manager.".to_owned(),
+                                        true,
+                                    ));
+                                    cx.notify();
+                                }
+                            });
+                        }),
+                );
+
+            if is_custom_vault {
+                actions_row = actions_row.child(
+                    Button::new("btn-sync-reset-default")
+                        .ghost()
+                        .small()
+                        .disabled(sync_busy)
+                        .label("Reset to Default")
+                        .accessibility_label("Reset workspace folder to default")
+                        .on_click(move |_, _, cx| {
+                            ex.update(cx, |v, cx| v.request_reset_to_default(cx));
+                        }),
+                );
+            }
+
+            v_flex()
+                .id("sync-vault-path-card")
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .gap_3()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border(if is_hc { px(2.0) } else { px(1.0) })
+                .border_color(cx.theme().border)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("sync-vault-path-text")
+                                .test_support()
+                                .role(accesskit::Role::Label)
+                                .aria_label(format!("Workspace folder: {vault_path_display}"))
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(vault_path_display.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("sync-vault-badge")
+                                .test_support()
+                                .role(accesskit::Role::Status)
+                                .aria_label(format!("Vault mode: {vault_badge_label}"))
+                                .flex_none()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(cx.theme().radius)
+                                .bg(if is_custom_vault {
+                                    cx.theme().accent
+                                } else {
+                                    cx.theme().secondary
+                                })
+                                .text_xs()
+                                .text_color(if is_custom_vault {
+                                    cx.theme().accent_foreground
+                                } else {
+                                    cx.theme().secondary_foreground
+                                })
+                                .child(vault_badge_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(
+                            "Store notes as plain Markdown (.md) files in Dropbox, OneDrive, iCloud Drive, Syncthing, or a Git folder.",
+                        ),
+                )
+                .child(actions_row)
+        });
+
+        let mut folder_group = SettingGroup::new()
+            .title("Workspace Folder")
+            .item(folder_card_item);
+
+        if let Some(conflict_dir) = pending_conflict_path {
+            let ent_c_open = ent.clone();
+            let ent_c_merge = ent.clone();
+            let ent_c_cancel = ent.clone();
+            let conflict_dir_str = conflict_dir.to_string_lossy().to_string();
+            folder_group = folder_group.item(SettingItem::render(move |_, _, cx| {
+                let eo = ent_c_open.clone();
+                let em = ent_c_merge.clone();
+                let ec = ent_c_cancel.clone();
+                v_flex()
+                    .id("sync-folder-conflict-confirm")
+                    .test_support()
+                    .role(accesskit::Role::Alert)
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .border(if is_hc { px(2.0) } else { px(1.0) })
+                    .border_color(cx.theme().warning)
+                    .bg(cx.theme().popover)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Selected folder already contains notes"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "{conflict_dir_str} already has Markdown files or Scratchpad data. Existing files will never be overwritten."
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-sync-conflict-open")
+                                    .primary()
+                                    .small()
+                                    .label("Open existing folder instead")
+                                    .on_click(move |_, _, cx| {
+                                        eo.update(cx, |v, cx| {
+                                            v.resolve_pending_folder_conflict(
+                                                Some(VaultSwitchMode::OpenExisting),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-sync-conflict-merge")
+                                    .outline()
+                                    .small()
+                                    .label("Merge into folder")
+                                    .on_click(move |_, _, cx| {
+                                        em.update(cx, |v, cx| {
+                                            v.resolve_pending_folder_conflict(
+                                                Some(VaultSwitchMode::MergeIntoExisting),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-sync-conflict-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(move |_, _, cx| {
+                                        ec.update(cx, |v, cx| {
+                                            v.resolve_pending_folder_conflict(None, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            }));
+        }
+
+        if confirm_reset {
+            let ent_r_copy = ent.clone();
+            let ent_r_open = ent.clone();
+            let ent_r_cancel = ent.clone();
+            folder_group = folder_group.item(SettingItem::render(move |_, _, cx| {
+                let ec = ent_r_copy.clone();
+                let eo = ent_r_open.clone();
+                let ex = ent_r_cancel.clone();
+                v_flex()
+                    .id("sync-reset-default-confirm")
+                    .test_support()
+                    .role(accesskit::Role::Alert)
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .p_3()
+                    .rounded(cx.theme().radius)
+                    .border(if is_hc { px(2.0) } else { px(1.0) })
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().popover)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().foreground)
+                            .child("Reset to default local folder?"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(
+                                "Choose whether to copy your current notes back to the default local folder or leave them in the synced folder.",
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("btn-sync-reset-copy")
+                                    .primary()
+                                    .small()
+                                    .label("Copy notes back")
+                                    .on_click(move |_, _, cx| {
+                                        ec.update(cx, |v, cx| {
+                                            v.confirm_reset_to_default(Some(true), cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-sync-reset-open")
+                                    .outline()
+                                    .small()
+                                    .label("Leave folder in place")
+                                    .on_click(move |_, _, cx| {
+                                        eo.update(cx, |v, cx| {
+                                            v.confirm_reset_to_default(Some(false), cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("btn-sync-reset-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("Cancel")
+                                    .on_click(move |_, _, cx| {
+                                        ex.update(cx, |v, cx| {
+                                            v.confirm_reset_to_default(None, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+            }));
+        }
+
+        if let Some((msg, is_err)) = sync_feedback {
+            folder_group = folder_group.item(SettingItem::render(move |_, _, _| {
+                Alert::new("sync-feedback-alert", msg.clone())
+                    .with_variant(if is_err {
+                        AlertVariant::Error
+                    } else {
+                        AlertVariant::Success
+                    })
+                    .w_full()
+            }));
+        }
+
+        let mode_label = match sync_snap.provider_kind {
+            SyncProviderKind::LocalOnly => "Local folder (this device only)",
+            SyncProviderKind::FolderByo => "Custom folder (Dropbox, Git, etc.)",
+            SyncProviderKind::Hosted => "Scratchpad Sync",
+        };
+        let last_synced_label = sync_snap
+            .last_synced_unix
+            .map(format_sync_relative_time)
+            .unwrap_or_else(|| "Not synced yet".to_owned());
+        let status_detail = match &sync_snap.status {
+            SyncStatus::Idle => last_synced_label.clone(),
+            SyncStatus::Syncing => "Syncing…".to_owned(),
+            SyncStatus::ConflictCount(n) => {
+                if *n == 1 {
+                    format!("1 conflict copy needs review · {last_synced_label}")
+                } else {
+                    format!("{n} conflict copies need review · {last_synced_label}")
+                }
+            }
+            SyncStatus::FolderUnavailable { .. } => "Folder unavailable — sync paused".to_owned(),
+            SyncStatus::SubscriptionInactive => "Hosted sync subscription inactive".to_owned(),
+            SyncStatus::Error(err) => format!("Sync error: {err}"),
+        };
+
+        let status_card_item = SettingItem::render(move |_, _, cx| {
+            let en = ent_sync_now.clone();
+            h_flex()
+                .id("sync-status-summary")
+                .test_support()
+                .role(accesskit::Role::Status)
+                .aria_label(format!("{mode_label}. {status_detail}"))
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded(cx.theme().radius)
+                .border(if is_hc { px(2.0) } else { px(1.0) })
+                .border_color(cx.theme().border)
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().foreground)
+                                .child(mode_label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(status_detail.clone()),
+                        ),
+                )
+                .child(
+                    Button::new("btn-sync-now")
+                        .outline()
+                        .small()
+                        .disabled(sync_busy)
+                        .label("Sync Now")
+                        .accessibility_label("Sync vault now")
+                        .on_click(move |_, _, cx| {
+                            en.update(cx, |v, cx| {
+                                v.sync_controller.trigger_reconcile();
+                                v.refresh_sync_snapshot(cx);
+                            });
+                        }),
+                )
+        });
+
+        let mut status_group = SettingGroup::new()
+            .title("Sync Status")
+            .item(status_card_item);
+
+        if let SyncStatus::FolderUnavailable { reason } = &sync_snap.status {
+            let msg = format!(
+                "Your workspace folder is currently unreachable ({reason}). Local edits stay safely durable in your local WAL until the folder returns."
+            );
+            status_group = status_group.item(SettingItem::render(move |_, _, _| {
+                div()
+                    .id("sync-folder-unavailable-alert")
+                    .test_support()
+                    .role(accesskit::Role::Alert)
+                    .w_full()
+                    .child(
+                        Alert::new("sync-folder-unavailable-alert-inner", msg.clone())
+                            .with_variant(AlertVariant::Error)
+                            .w_full(),
+                    )
+            }));
+        }
+
+        if !sync_snap.unresolved_conflicts.is_empty() {
+            let conflicts = sync_snap.unresolved_conflicts.clone();
+            let ent_open_conflict = ent.clone();
+            status_group = status_group.item(SettingItem::render(move |_, _, cx| {
+                let count = conflicts.len();
+                let heading = if count == 1 {
+                    "1 conflict copy needs review"
+                } else {
+                    "Conflict copies need review"
+                };
+                let mut list = v_flex()
+                    .id("sync-conflicts-list")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("sync-conflicts-alert")
+                            .test_support()
+                            .role(accesskit::Role::Alert)
+                            .w_full()
+                            .child(
+                                Alert::new(
+                                    "sync-conflicts-alert-inner",
+                                    format!(
+                                        "{heading}. Open a conflict copy to compare changes and delete it once merged."
+                                    ),
+                                )
+                                .with_variant(AlertVariant::Warning)
+                                .w_full(),
+                            ),
+                    );
+                for (ix, conflict) in conflicts.iter().enumerate() {
+                    let tab_id = conflict.conflict_tab_id.clone();
+                    let file_label = conflict.conflict_file.clone();
+                    let eo = ent_open_conflict.clone();
+                    list = list.child(
+                        h_flex()
+                            .id(("sync-conflict-row", ix))
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .px_3()
+                            .py_2()
+                            .rounded(cx.theme().radius)
+                            .border(if is_hc { px(2.0) } else { px(1.0) })
+                            .border_color(cx.theme().border)
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().foreground)
+                                    .child(file_label.clone()),
+                            )
+                            .child(
+                                Button::new(("btn-sync-open-conflict", ix))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Open")
+                                    .accessibility_label(format!("Open conflict copy {file_label}"))
+                                    .on_click(move |_, _, cx| {
+                                        let id = tab_id.clone();
+                                        eo.update(cx, |v, cx| {
+                                            (v.on_open_tab)(id, cx);
+                                        });
+                                    }),
+                            ),
+                    );
+                }
+                list
+            }));
+        }
+
+        let mut sync_page = SettingPage::new(SettingsSection::Sync.label())
+            .group(folder_group)
+            .group(status_group);
+
+        // Code-only Phase 2 Hosted Sync extension slot (never rendered when None in Phase 1).
+        if let Some(hosted) = hosted_ctrl {
+            let email = hosted
+                .account_email()
+                .unwrap_or_else(|| "Not signed in".to_owned());
+            let plan = hosted.plan_label();
+            let hosted_group =
+                SettingGroup::new()
+                    .title("Scratchpad Sync Account")
+                    .item(SettingItem::render(move |_, _, cx| {
+                        v_flex()
+                            .id("sync-hosted-account-card")
+                            .test_support()
+                            .w_full()
+                            .gap_1()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border(if is_hc { px(2.0) } else { px(1.0) })
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(email.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(plan.clone()),
+                            )
+                    }));
+            sync_page = sync_page.group(hosted_group);
+        }
+
         // --- Page: Updates ---
         let upd_mode = self.update_controller.install_mode();
         let upd_ver = self.update_controller.current_version().to_owned();
@@ -1502,6 +2268,7 @@ impl Render for SettingsView {
         settings_widget = settings_widget
             .page(typography_page)
             .page(appearance_page)
+            .page(sync_page)
             .page(keybinds_page)
             .page(updates_page);
 
@@ -1742,20 +2509,28 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn format_relative_time(ts_unix: i64) -> String {
+    format_relative_time_with_prefix("Last checked", ts_unix)
+}
+
+fn format_sync_relative_time(ts_unix: i64) -> String {
+    format_relative_time_with_prefix("Last synced", ts_unix)
+}
+
+fn format_relative_time_with_prefix(prefix: &str, ts_unix: i64) -> String {
     let now = crate::update_service::now_unix_secs();
     let delta = now.saturating_sub(ts_unix).max(0);
     if delta < 60 {
-        "Last checked just now".to_owned()
+        format!("{prefix} just now")
     } else if delta < 3600 {
-        format!("Last checked {} min ago", delta / 60)
+        format!("{prefix} {} min ago", delta / 60)
     } else if delta < 86_400 {
-        format!("Last checked {} hr ago", delta / 3600)
+        format!("{prefix} {} hr ago", delta / 3600)
     } else {
         let days = delta / 86_400;
         if days == 1 {
-            "Last checked 1 day ago".to_owned()
+            format!("{prefix} 1 day ago")
         } else {
-            format!("Last checked {days} days ago")
+            format!("{prefix} {days} days ago")
         }
     }
 }

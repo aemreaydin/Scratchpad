@@ -836,6 +836,84 @@ impl Render for ScratchpadView {
                     )
                 },
             )
+            // Non-blocking conflict copy banner shown only when viewing a conflict copy tab
+            .when_some(self.active_conflict(), |this, conflict| {
+                let orig_label = self.conflict_original_label(&conflict);
+                let has_orig = conflict.original_tab_id.is_some();
+                let ent_open = cx.entity().clone();
+                let ent_del = ent_open.clone();
+                let ent_dismiss = ent_open.clone();
+                this.child(
+                    h_flex()
+                        .id("conflict-copy-banner")
+                        .test_support()
+                        .role(accesskit::Role::Alert)
+                        .w_full()
+                        .px_3()
+                        .py(px(6.0))
+                        .bg(cx.theme().popover)
+                        .border_b(border_width)
+                        .border_color(cx.theme().warning)
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_color(cx.theme().foreground)
+                                .child(format!(
+                                    "Conflict copy from offline edit — review and merge into {orig_label}."
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_1()
+                                .when(has_orig, |row| {
+                                    row.child(
+                                        Button::new("conflict-banner-open-original-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Open Original")
+                                            .accessibility_label("Open original note")
+                                            .on_click(move |_, window, cx| {
+                                                ent_open.update(cx, |v, cx| {
+                                                    v.open_conflict_original(window, cx);
+                                                });
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("conflict-banner-delete-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Delete Conflict Copy")
+                                        .accessibility_label("Delete conflict copy")
+                                        .on_click(move |_, window, cx| {
+                                            ent_del.update(cx, |v, cx| {
+                                                v.delete_active_conflict_copy(window, cx);
+                                            });
+                                        }),
+                                )
+                                .child(
+                                    Button::new("conflict-banner-dismiss-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .accessibility_label("Dismiss conflict banner")
+                                        .on_click(move |_, _, cx| {
+                                            ent_dismiss.update(cx, |v, cx| {
+                                                v.dismiss_active_conflict_banner(cx);
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+            })
             // Main distraction-free writing canvas (custom Element preserving flat-block WYSIWYG + IME).
             .child(
                 div()
@@ -899,6 +977,41 @@ impl Render for ScratchpadView {
                                     ent_unpin.update(cx, |v, cx| v.toggle_pin(cx));
                                 }),
                         )
+                    })
+                    .when_some(self.footer_sync_badge(), |this, (label, aria, is_warn)| {
+                        let ent_sync = cx.entity().clone();
+                        let jump_conflict_id = matches!(
+                            self.sync_status,
+                            scratchpad_storage::sync::SyncStatus::ConflictCount(_)
+                        )
+                        .then(|| {
+                            self.unresolved_conflicts
+                                .first()
+                                .map(|c| c.conflict_tab_id.clone())
+                        })
+                        .flatten();
+                        let btn = Button::new("footer-sync-badge")
+                            .ghost()
+                            .xsmall()
+                            .label(label)
+                            .accessibility_label(aria)
+                            .on_click(move |_, window, cx| {
+                                if let Some(ref cid) = jump_conflict_id {
+                                    let cid = cid.clone();
+                                    ent_sync.update(cx, |v, cx| {
+                                        v.focus_tab_by_id(&cid, window, cx);
+                                    });
+                                } else {
+                                    ent_sync.update(cx, |v, _| {
+                                        let _ = v
+                                            .shared
+                                            .open_settings_tx
+                                            .try_send(Some(SettingsSection::Sync));
+                                    });
+                                }
+                            });
+                        let btn = if is_warn { btn.warning() } else { btn };
+                        this.child(btn)
                     })
                     .child(
                         div()

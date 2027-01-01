@@ -1,49 +1,71 @@
-# Implementation Plan: `sync-engine` (Phase 1 — Multi-Device Sync)
+# Implementation Plan: `sync-ui` (Phase 1, Step 3)
 
-Source spec: [spec/SPEC-sync-engine.md](../spec/SPEC-sync-engine.md)
+**Spec:** [spec/SPEC-sync-ui.md](../spec/SPEC-sync-ui.md)
+**Capability Map:** [spec/capability-map-sync.md](../spec/capability-map-sync.md)
+**Depends on:** `vault-storage` (`6cb38d2`), `sync-engine` (`abba5da`)
 
-## Overview
-Build the unified synchronization core and `SyncProvider` seam in `scratchpad-storage` plus the event-driven `notify` vault watcher and background `SyncService` in `scratchpad-app`. This ships live BYO folder sync (Dropbox, Git, OneDrive, iCloud Drive, Syncthing) with deterministic SHA-256 3-way conflict detection, lossless conflict copies, `tabs.json` union-merge, and live tab/settings/theme reload — while providing the exact `SyncProvider` contract that Phase 2's `HostedSyncProvider` plugs into without changing reconciliation logic.
+## Architecture Summary
 
-## Architecture Decisions
-- **100% network-free sync core in `scratchpad-storage`:** `VaultRelPath`, `SyncLedger`, `SyncProvider`, `FolderSyncProvider`, conflict-copy naming, `tabs.json` union-merge, and `SyncEngine` live in `crates/scratchpad-storage/src/sync/`, preserving zero network dependencies across `scratchpad-core` and `scratchpad-storage`.
-- **Isolate `notify` (already `9.0.1` in `Cargo.lock`) in `scratchpad-app`:** Reusing `notify = "9"` directly in `scratchpad-app` avoids pulling `mio` into `scratchpad-platform` on Linux, requires zero lockfile downloads, and keeps `scripts/check-network-isolation.ps1` passing without relaxing any crate allowlists.
-- **3-way SHA-256 classification over wall-clock timestamps:** `SyncLedger` (`<app_data_dir>/sync/ledger.json`) stores `(sha256, size_bytes, mtime_unix_ms, remote_rev, deleted)`. `mtime + size` is strictly a fast-path stat hint; all conflict decisions and self-write echo suppression use SHA-256 content hashes.
-- **Never interrupt active typing:** Background/offline conflicts write local diverged bytes to `<stem>.conflict-<device_id>-<YYYYMMDD-HHMMSS>.md` and adopt the canonical incoming `<stem>.md` (preventing infinite two-machine overwrite loops); rare mid-typing collisions on the active dirty tab save the incoming external version to `<stem>.conflict-external-<YYYYMMDD-HHMMSS>.md` so the user's live keystrokes and caret are never interrupted.
-- **Zero-UI-thread I/O:** All watching, debouncing (`300ms` sliding / `1000ms` max), hashing, and reconciliation execute on a dedicated idle-sleeping background worker communicating with `ScratchpadView` over `async_channel`.
+Expose Phase 1 multi-device BYO folder sync, conflict resolution, and subtle micro-footer status inside Scratchpad's UI without altering single-machine `LocalOnly` speed or chrome, while keeping UI code free of direct filesystem/network I/O and reserving a code-only `HostedSyncUiController` slot for Phase 2.
 
-## Task List
+```text
+scratchpad-platform
+  └── reveal_path_in_file_manager(&Path) -> bool
+        ├── windows: ShellExecuteW("explore", path)
+        ├── macos:   NSWorkspace::sharedWorkspace().openURL(fileURLWithPath)
+        └── other:   false
 
-### Phase 1: Ledger, Provider Seam & Merge Rules
-- [x] Task 1: Implement `VaultRelPath`, `SyncLedger` persistence, and 3-way change classifier
-- [x] Task 2: Define `SyncProvider` trait and implement conflict-copy & `tabs.json` union-merge rules
+scratchpad-storage
+  └── VaultStorage
+        ├── VaultSwitchMode::MergeIntoExisting (non-destructive merge; never overwrites target .md)
+        ├── target_folder_has_existing_content(&Path) -> bool
+        └── delete_tab_with_backup(tab_id) -> removes tab + .md + saves to <app_data_dir>/backups/deleted/
 
-### Checkpoint: Core Sync Contracts
-- [x] `cargo test -p scratchpad-storage --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `.\scripts\check-network-isolation.ps1` pass
+scratchpad-app
+  ├── sync_service.rs
+  │     ├── SyncUiSnapshot, ConflictSummary, TargetFolderConflict, SyncUiController, HostedSyncUiController
+  │     ├── LiveSyncUiController (bridges SettingsView & ScratchpadView to SyncServiceHandle + SharedAppState)
+  │     └── SyncService tracks last_synced_unix, latest SyncStatus, and unresolved_conflicts
+  ├── settings_view.rs
+  │     ├── SettingsSection::Sync (inserted between Appearance and ShortcutsPrivacy; slug "sync")
+  │     ├── Workspace Folder group: path + badge, Move Notes to Folder…, inline non-empty target confirm
+  │     │   ("Open existing folder instead" / "Merge into folder"), Open Existing Folder…, Reveal Folder,
+  │     │   Reset to Default (with copy-back vs leave-in-place choice)
+  │     ├── Sync Status group: mode, last synced relative time, Sync Now, conflict Alert (+ Open),
+  │     │   FolderUnavailable Alert
+  │     └── Optional Option<Arc<dyn HostedSyncUiController>> slot (renders nothing in Phase 1)
+  ├── view/{mod.rs, render.rs}
+  │     ├── Conflict tracking on ScratchpadView (unresolved_conflicts, dismissed_conflict_tabs)
+  │     ├── Contextual Conflict Copy Banner above editor (only when active tab is a conflict copy):
+  │     │   Open Original, Delete Conflict Copy (backed up), Dismiss
+  │     └── Subtle clickable micro-footer badge (hidden in LocalOnly):
+  │         Idle -> "Synced", Syncing -> "Syncing…", ConflictCount(n) -> "1 conflict"/"N conflicts",
+  │         FolderUnavailable/Error -> "Sync paused"
+  └── main.rs
+        ├── Wire LiveSyncUiController into SharedAppState + open_or_focus_settings_window
+        ├── Live reload of popup tabs/settings/themes + open settings_window on vault switch & SyncEvent
+        ├── Open conflict tab callback from Settings -> Sync alert into popup window
+        └── Native folder picker via gpui_kit's App::prompt_for_paths(PathPromptOptions)
+```
 
-### Phase 2: `FolderSyncProvider`, `SyncEngine` & Simulation Suite
-- [x] Task 3: Implement `FolderSyncProvider`, `SyncEngine` reconciliation loop, and `VaultStorage` reload hooks
-- [x] Task 4: Build two-machine folder-sync and mock `HostedSyncProvider` simulation test suite
+## Key Design Decisions
 
-### Checkpoint: Sync Engine Verified
-- [x] All `scratchpad-storage` tests (including `sync_simulation`) pass with zero warnings and zero network deps
+1. **Zero new crates for folder picking or revealing:** Use `gpui_kit`'s built-in async `cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some(...) })` on live runs (stubbed deterministically via `SyncUiController::pick_folder` in Tier 1 headless E2E), and add a safe native `reveal_path_in_file_manager` in `scratchpad-platform` using `ShellExecuteW` / `NSWorkspace::openURL` with zero shell string interpolation.
+2. **Non-destructive vault switching:** `MoveExisting` checks `target_folder_has_existing_content` before moving. If the folder already contains `.md` files or `.scratchpad/`, `SettingsView` shows an inline confirmation card letting the user pick **Open existing folder instead** (`OpenExisting`) or **Merge into folder** (`MergeIntoExisting`, which copies current notes under unique non-colliding filenames and union-merges `tabs.json` without overwriting any target `.md` file or `settings.json`).
+3. **Zero UI thread blocking:** Vault switching (`MoveExisting` / `OpenExisting` / `MergeIntoExisting` / `Reset`) and `Sync Now` run off the GPUI render thread on `SyncService`'s worker / background executor; UI shows a busy state and refreshes popup + Settings cleanly once complete.
+4. **Conflict discovery & resolution:** Derive `unresolved_conflicts` from manifest tabs whose filenames match `*.conflict-*.md` (cross-referenced with `original_tab_id` from `SyncEvent::ConflictCreated` or filename stem matching), so conflicts remain discoverable even after app restart until the user deletes the conflict copy.
+5. **Coverage guard parity:** Add `"Sync"` to `TRACKED_SETTINGS_SECTIONS` in `crates/scratchpad-app/tests/e2e/coverage_manifest.rs` and add `"sync"` to `SettingsSection::from_slug` so `UpdateHandoffReceipt` and `coverage_guard_settings_sections_and_update_states` stay green.
+6. **Strict `ui-guard` & 28-theme parity:** Use semantic `cx.theme()` tokens exclusively (no hardcoded hex/RGB values) for the conflict banner and footer sync pill; verify WCAG AA + APCA contrast across all 28 themes and `accesskit` roles/labels.
+7. **Phase 2 code slot only:** Reserve `Option<Arc<dyn HostedSyncUiController>>` in `SettingsView` with zero visible "Coming soon" or marketing text in Phase 1.
 
-### Phase 3: Event-Driven Watcher & Live App Integration
-- [x] Task 5: Implement `notify`-backed debounced `VaultWatcher` and background `SyncService` worker
-- [x] Task 6: Wire live tab/settings/theme reload, focus reconciliation, and active-tab dirty guard into `scratchpad-app`
+## Phases & Verification Gates
 
-### Checkpoint: Complete (`sync-engine`)
-- [x] Full workspace test, lint, E2E, guards, cross-OS audit, and `--bench-latency` (verifying `0.00 ms` idle CPU) pass
-- [x] Ready for human review before `sync-ui` planning
-
-## Risks and Mitigations
-| Risk | Impact | Mitigation |
-|---|---|---|
-| Self-write watcher echoes trigger spurious tab reloads or caret jumps | High | `SyncLedger` records written SHA-256 before releasing write guard; watcher scan sees `disk_sha256 == ledger_sha256` → `NoOp` |
-| Mid-typing external edit clobbers user keystrokes | High | Active dirty tab guard saves incoming disk bytes as `<stem>.conflict-external-<ts>.md` and leaves live editor buffer untouched |
-| Dropbox/OneDrive multi-file sync burst triggers rapid repeated scans | Med | `300ms` sliding debounce (`1000ms` max wait) + `(mtime, size)` stat fast-path skips SHA-256 on unchanged files |
-| `notify` backend behaves differently across Windows (`ReadDirectoryChangesW`) and macOS (`FSEvents`) | Med | Event-driven watcher paired with lightweight `(mtime, size)` reconciliation on startup, popup focus (rate-limited `2s`), and wake |
-| Concurrent `tabs.json` edits on two machines drop a tab | High | Deterministic set-union merge keyed by immutable `id` + untracked `*.md` disk adoption guarantees zero lost tabs |
-
-## Open Questions
-None — all open questions were resolved in [spec/SPEC-sync-engine.md](../spec/SPEC-sync-engine.md).
+- **Task 1 — Platform & Storage Primitives:** `reveal_path_in_file_manager` (`scratchpad-platform`) + `VaultSwitchMode::MergeIntoExisting`, `target_folder_has_existing_content`, `delete_tab_with_backup` (`scratchpad-storage`).
+  - Verify: `cargo test -p scratchpad-platform -p scratchpad-storage --locked`
+- **Task 2 — `SyncUiController` Seam & `LiveSyncUiController`:** Types (`SyncUiSnapshot`, `ConflictSummary`, `SyncUiController`, `HostedSyncUiController`), conflict/timestamp tracking in `SyncService`, and `LiveSyncUiController` in `crates/scratchpad-app/src/sync_service.rs`.
+  - Verify: `cargo test -p scratchpad-app --lib --locked`
+- **Task 3 — Settings `Sync` Section (`SettingsView`):** `SettingsSection::Sync`, Workspace Folder & Sync Status groups, non-empty folder inline confirmation, reset choice, conflict alert with Open button, `FolderUnavailable` alert, `HostedSyncUiController` slot, live settings refresh method, and `TRACKED_SETTINGS_SECTIONS` update.
+  - Verify: `cargo test -p scratchpad-app --lib --locked`
+- **Task 4 — Popup Conflict Banner, Micro-Footer Sync Badge & `main.rs` Wiring:** Contextual conflict banner (`Open Original`, `Delete Conflict Copy`, `Dismiss`), clickable micro-footer status pill (hidden in `LocalOnly`), live `settings_window` refresh on `SyncEvent::SettingsReloaded`/`ThemesReloaded`/vault switch, open-tab focus bridge, and `prompt_for_paths` integration.
+  - Verify: `cargo test -p scratchpad-app --tests --locked`
+- **Task 5 — Tier 1 Headless E2E, Contrast/A11y, Tier 2 Live Driver & Full Quality Gates:** Add `crates/scratchpad-app/tests/e2e/sync_ui.rs` covering all flows, verify 28-theme contrast + `ui-guard` + `check-network-isolation.ps1` + `check-schema-changelog.ps1` + `cargo fmt --check` + Clippy (default & `driver`, `-D warnings`) + Tier 2 `e2e_driver` + cross-OS `#[cfg]` audit + release `--bench-latency`.

@@ -238,6 +238,21 @@ pub fn open_url_safe(url: &str) -> bool {
     }
 }
 
+pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open").arg(path).spawn().is_ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct PortableStartupRegistrar;
 

@@ -3,9 +3,11 @@
 use parking_lot::Mutex;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use scratchpad_app::settings_view::{
-    SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
+    OpenTabFn, SettingsSection, SettingsView, SystemIntegrationController, bind_settings_keys,
 };
-use scratchpad_app::sync_service::SyncService;
+use scratchpad_app::sync_service::{
+    LiveSyncUiController, SyncRuntimeState, SyncService, SyncUiController,
+};
 use scratchpad_app::theme::Theme;
 use scratchpad_app::update_service::{
     DEFAULT_RELEASES_PAGE_URL, LiveUpdateController, PostUpdateHandoff, ReconcileOutcome,
@@ -523,6 +525,28 @@ async fn open_or_focus_settings_window(
     let initial_hk_err = hotkey_error_slot.lock().clone();
     let initial_update_state = update_state_slot.lock().clone();
     let initial_update_offer = update_offer_slot.lock().clone();
+    let sync_controller: Arc<dyn SyncUiController> = Arc::new(LiveSyncUiController::new(
+        shared.storage.clone(),
+        shared.sync_handle.lock().clone(),
+        shared.sync_runtime_state.clone(),
+    ));
+    let popup_for_open_tab = popup_slot.clone();
+    let shared_for_open_tab = shared.clone();
+    let on_open_tab: OpenTabFn = Arc::new(move |tab_id: String, cx: &mut App| {
+        if let Some((popup_handle, popup_view)) = popup_for_open_tab.lock().clone() {
+            let _ = popup_handle.update(cx, |_, window, cx| {
+                popup_view.update(cx, |view, cx| {
+                    view.focus_tab_by_id(&tab_id, window, cx);
+                });
+                let hwnd = shared_for_open_tab.raw_hwnd.load(Ordering::Acquire);
+                if hwnd != 0 && !is_driver_mode() {
+                    shared_for_open_tab.controller.show_and_focus(hwnd);
+                }
+                window.activate_window();
+                window.refresh();
+            });
+        }
+    });
     let shared_apply = shared.clone();
     let popup_apply = popup_slot.clone();
     let on_apply = Arc::new(
@@ -620,6 +644,8 @@ async fn open_or_focus_settings_window(
                             update_tx,
                             initial_update_state,
                             initial_update_offer,
+                            sync_controller,
+                            on_open_tab,
                             on_apply,
                             on_close_for_view,
                             window,
@@ -1013,12 +1039,14 @@ fn main() {
         render_count: AtomicUsize::new(0),
         last_render_qpc: AtomicI64::new(0),
         sync_handle: Mutex::new(None),
+        sync_runtime_state: Arc::new(Mutex::new(SyncRuntimeState::default())),
         active_dirty_note: Arc::new(Mutex::new(None)),
     });
     let dirty_for_sync = shared.active_dirty_note.clone();
-    let sync_service = SyncService::start(
+    let sync_service = SyncService::start_with_runtime_state(
         shared.storage.clone(),
         Arc::new(move || dirty_for_sync.lock().clone()),
+        shared.sync_runtime_state.clone(),
     );
     if let Some(ref svc) = sync_service {
         *shared.sync_handle.lock() = Some(svc.handle());
@@ -1525,12 +1553,21 @@ fn main() {
             if let Some(sync_service) = sync_service {
                 let sync_rx = sync_service.event_receiver();
                 let win_sync = win_slot.clone();
+                let set_sync = settings_slot.clone();
                 let shared_sync = shared_main.clone();
                 cx.spawn(async move |cx| {
                     // Keep SyncService owned by this long-lived task so Drop doesn't shut it down after app.run init.
                     let _sync_service = sync_service;
                     while let Ok(ev) = sync_rx.recv().await {
                         let hc = query_accessibility_settings().high_contrast;
+                        let should_refresh_settings = matches!(
+                            ev,
+                            scratchpad_storage::sync::SyncEvent::SettingsReloaded(_)
+                                | scratchpad_storage::sync::SyncEvent::ThemesReloaded
+                                | scratchpad_storage::sync::SyncEvent::TabsReconciled { .. }
+                                | scratchpad_storage::sync::SyncEvent::ConflictCreated { .. }
+                                | scratchpad_storage::sync::SyncEvent::StatusChanged(_)
+                        );
                         if let Some((h, view)) = win_sync.lock().clone() {
                             let _ = cx.update_window(h, |_, window, cx| {
                                 view.update(cx, |v, cx| v.apply_sync_event(ev, hc, cx));
@@ -1562,6 +1599,18 @@ fn main() {
                                 }
                                 _ => {}
                             }
+                        }
+                        if should_refresh_settings
+                            && let Some((sh, sview)) = set_sync.lock().clone()
+                        {
+                            let latest_settings = shared_sync.settings.lock().clone().sanitized();
+                            let _ = cx.update_window(sh, |_, window, cx| {
+                                sview.update(cx, |v, cx| {
+                                    v.sync_external_settings(latest_settings, cx);
+                                    v.refresh_sync_snapshot(cx);
+                                });
+                                window.refresh();
+                            });
                         }
                     }
                 })
