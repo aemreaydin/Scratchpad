@@ -8,6 +8,9 @@ on:
       - 'site/**'
       - 'docs/**'
       - 'design/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/pages.yml'
+      - '.github/workflows/release.yml'
   workflow_dispatch:
     inputs:
       dry_run:

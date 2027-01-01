@@ -4,13 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <meta name="description" content="A quiet place for instant Markdown. Local-first, open-source desktop scratchpad for Windows and macOS." />
-  <meta property="og:title" content="Scratchpad — A quiet place for instant Markdown" />
-  <meta property="og:description" content="Press one shortcut to capture a snippet, checklist, table, or equation — then close it and keep your focus. Local-first and open source." />
+  <meta name="description" content="A free, open-source floating Markdown scratchpad for Windows and macOS. Open it with one shortcut, take formatted notes, and keep working without switching windows." />
+  <meta property="og:title" content="Scratchpad: Quick Markdown notes without losing your place" />
+  <meta property="og:description" content="Press one shortcut to open a floating Markdown scratchpad over whatever you're working on. Free, offline by default, and open source for Windows and macOS." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://aemreaydin.github.io/Scratchpad/" />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1024 1024'%3E%3Cdefs%3E%3ClinearGradient id='p' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0%25' stop-color='%23FCFBF8'/%3E%3Cstop offset='100%25' stop-color='%23E6E2D9'/%3E%3C/linearGradient%3E%3ClinearGradient id='b' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%237094FF'/%3E%3Cstop offset='50%25' stop-color='%234A6CF6'/%3E%3Cstop offset='100%25' stop-color='%233453D8'/%3E%3C/linearGradient%3E%3CclipPath id='t'%3E%3Cpolygon points='0,0 1024,0 1024,404 464,404 344,564 0,564'/%3E%3C/clipPath%3E%3CclipPath id='m'%3E%3Cpolygon points='485,420 659,444 539,604 365,580'/%3E%3C/clipPath%3E%3CclipPath id='k'%3E%3Cpolygon points='680,460 1024,460 1024,1024 0,1024 0,620 560,620'/%3E%3C/clipPath%3E%3C/defs%3E%3Crect x='64' y='64' width='896' height='896' rx='220' fill='url(%23p)' stroke='rgba(0,0,0,0.12)' stroke-width='18'/%3E%3Cpath d='M 340 382 C 340 314 390 272 466 272 L 648 272 C 671 272 684 291 672 311 L 636 372 C 626 388 610 396 590 396 L 458 396 C 428 396 414 409 414 429 C 414 447 428 458 458 467 L 598 509 C 658 527 684 568 684 642 C 684 710 634 752 558 752 L 376 752 C 353 752 340 733 352 713 L 388 652 C 398 636 414 628 434 628 L 566 628 C 596 628 610 615 610 595 C 610 577 596 566 566 557 L 426 515 C 366 497 340 456 340 382 Z' fill='%231E202B' clip-path='url(%23t)'/%3E%3Cpath d='M 340 382 C 340 314 390 272 466 272 L 648 272 C 671 272 684 291 672 311 L 636 372 C 626 388 610 396 590 396 L 458 396 C 428 396 414 409 414 429 C 414 447 428 458 458 467 L 598 509 C 658 527 684 568 684 642 C 684 710 634 752 558 752 L 376 752 C 353 752 340 733 352 713 L 388 652 C 398 636 414 628 434 628 L 566 628 C 596 628 610 615 610 595 C 610 577 596 566 566 557 L 426 515 C 366 497 340 456 340 382 Z' fill='url(%23b)' clip-path='url(%23m)'/%3E%3Cpath d='M 340 382 C 340 314 390 272 466 272 L 648 272 C 671 272 684 291 672 311 L 636 372 C 626 388 610 396 590 396 L 458 396 C 428 396 414 409 414 429 C 414 447 428 458 458 467 L 598 509 C 658 527 684 568 684 642 C 684 710 634 752 558 752 L 376 752 C 353 752 340 733 352 713 L 388 652 C 398 636 414 628 434 628 L 566 628 C 596 628 610 615 610 595 C 610 577 596 566 566 557 L 426 515 C 366 497 340 456 340 382 Z' fill='%23191B24' clip-path='url(%23k)'/%3E%3C/svg%3E" />
-  <title>Scratchpad — A quiet place for instant Markdown</title>
+  <title>Scratchpad: Quick Markdown notes without losing your place</title>
   <script>
     (function () {
       try {
@@ -721,14 +721,10 @@
     .strip-item h3 { margin: 0 0 8px; font-size: 18px; font-weight: 600; color: var(--ink-display); }
     .strip-item p { margin: 0; font-size: 14.5px; color: var(--ink-muted); }
 
-    .tracks { display: grid; grid-template-columns: repeat(2, 1fr); gap: 22px; }
-    .track { padding: 30px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); }
-    .track-label { font-size: 12px; font-weight: 600; color: var(--accent-text); margin-bottom: 8px; display: block; }
-    .track h3 { margin: 0 0 8px; font-size: 20px; font-weight: 700; letter-spacing: -0.022em; color: var(--ink-display); }
-    .track > p { margin: 0 0 18px; font-size: 14.5px; color: var(--ink-muted); }
-    .track ul { margin: 0; padding: 0; list-style: none; }
-    .track li { padding: 10px 0; border-top: 1px solid var(--border); font-size: 14px; display: flex; justify-content: space-between; }
-    .track code { font-family: var(--font-mono); font-size: 12px; color: var(--ink-faint); }
+    .feature-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; }
+    .feature-card { padding: 26px 28px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-elevated); }
+    .feature-card h3 { margin: 0 0 8px; font-size: 17.5px; font-weight: 600; letter-spacing: -0.018em; color: var(--ink-display); }
+    .feature-card p { margin: 0; font-size: 14.5px; color: var(--ink-muted); }
 
     .trust-list { display: grid; grid-template-columns: repeat(2, 1fr); gap: 26px 44px; }
     .trust-row { padding-top: 18px; border-top: 1px solid var(--border); }
@@ -750,7 +746,7 @@
       .sp-win { right: 20px; top: 56px; width: min(520px, calc(100% - 28px)); height: 400px; }
     }
     @media (max-width: 860px) {
-      .strip, .tracks, .trust-list { grid-template-columns: 1fr; }
+      .strip, .feature-grid, .trust-list { grid-template-columns: 1fr; }
       .strip-item { border-right: none; border-bottom: 1px solid var(--border); padding: 22px 0 !important; }
       .strip-item:last-child { border-bottom: none; }
     }
@@ -786,9 +782,9 @@
         Scratchpad
       </a>
       <nav class="nav-links" aria-label="Primary">
-        <a href="#workflow">Workflow</a>
-        <a href="#use-cases">Use cases</a>
-        <a href="#local-first">Local-first</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#features">Features</a>
+        <a href="#privacy">Privacy</a>
       </nav>
       <div class="nav-actions">
         <button type="button" class="theme-toggle-btn" id="theme-toggle" aria-label="Toggle dark mode" aria-pressed="false" title="Switch light / dark theme">
@@ -796,7 +792,7 @@
           <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
         </button>
         <a class="btn btn-ghost" href="https://github.com/aemreaydin/Scratchpad" target="_blank" rel="noreferrer">GitHub</a>
-        <a class="btn btn-primary" href="https://github.com/aemreaydin/Scratchpad/releases/latest" target="_blank" rel="noreferrer">Download</a>
+        <a class="btn btn-primary" href="https://github.com/aemreaydin/Scratchpad/releases/download/v0.9.1/Scratchpad-0.9.1-windows-x86_64-setup.exe" id="nav-dl" download>Download</a>
       </div>
     </div>
   </header>
@@ -805,20 +801,20 @@
     <section class="hero">
       <div class="container">
         <div class="hero-head">
-          <h1>A quiet place for<br /><em>instant</em> Markdown.</h1>
+          <h1>Quick Markdown notes<br />without losing your <em>place</em>.</h1>
           <p class="hero-sub">
-            Press one shortcut to capture a snippet, checklist, table, or equation — then close it and keep your focus. Local-first and open source.
+            Press one shortcut to open a floating scratchpad over whatever you're working on. Write checklists, tables, code, or equations, then close it and keep going.
           </p>
           <div class="hero-ctas">
-            <a class="btn btn-primary btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/latest" target="_blank" rel="noreferrer" id="dl-label">Download for Windows</a>
+            <a class="btn btn-primary btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/download/v0.9.1/Scratchpad-0.9.1-windows-x86_64-setup.exe" id="dl-label" download>Download for Windows</a>
             <a class="btn btn-outline btn-lg" href="https://github.com/aemreaydin/Scratchpad" target="_blank" rel="noreferrer">View on GitHub</a>
           </div>
           <div class="hero-meta">
-            <span>v0.9.1</span>
+            <span data-version>v0.9.1</span>
             <span>·</span>
-            <span>Free &amp; open source (MIT / Apache-2.0)</span>
+            <span>Free and open source (MIT / Apache-2.0)</span>
             <span>·</span>
-            <a href="https://github.com/aemreaydin/Scratchpad/releases/latest" target="_blank" rel="noreferrer" id="dl-alt">macOS Apple Silicon</a>
+            <a href="https://github.com/aemreaydin/Scratchpad/releases/download/v0.9.1/Scratchpad-0.9.1-macos-arm64.dmg" id="dl-alt" download>macOS Apple Silicon</a>
           </div>
         </div>
       </div>
@@ -836,28 +832,29 @@
               </div>
               <div class="browser-url">
                 <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>
-                <span>github.com/aemreaydin/Scratchpad/pull/142</span>
+                <span>docs.northstar.dev/api/webhooks</span>
               </div>
             </div>
 
             <div class="browser-content">
-              <div class="pr-crumb">aemreaydin / Scratchpad / Pull Requests / #142</div>
-              <h3 class="pr-title">Full CommonMark, GFM tables &amp; native LaTeX math parity</h3>
+              <div class="pr-crumb">Docs / API Reference / Webhooks</div>
+              <h3 class="pr-title">Handling webhook retries and timeouts</h3>
               <div class="pr-meta-row">
-                <span class="pr-badge">Open</span>
-                <span>v0.9.0 · 4 crates verified · 0 network deps</span>
+                <span class="pr-badge">API v2.4</span>
+                <span>Updated 3 days ago · 4 min read</span>
               </div>
 
               <div class="pr-body-col">
-                <p>Adds native column-aligned GFM tables, inline &amp; display LaTeX math layout, callout alerts, and linear-time inline scanning while preserving sub-150 ms cold start.</p>
-                <p>Checkpoints continue rotating three local backups before truncating the WAL so edits survive crashes without cloud sync.</p>
+                <p>Endpoints must return a 2xx response within 5 seconds. Failed deliveries retry with backoff for up to 24 hours before moving to the dead-letter log.</p>
+                <p>Verify the X-Signature header against the raw request body before parsing JSON, and deduplicate handlers by event ID.</p>
 
                 <div class="pr-diff">
-                  <div class="pr-diff-head">crates/scratchpad-storage/src/store.rs</div>
-                  <div class="pr-diff-line">&nbsp;&nbsp;let tmp = self.write_temp_snapshot()?;</div>
-                  <div class="pr-diff-line add">+ self.rotate_backups(3)?;</div>
-                  <div class="pr-diff-line add">+ fs_ops::atomic_replace(&amp;tmp, &amp;self.primary)?;</div>
-                  <div class="pr-diff-line">&nbsp;&nbsp;self.wal.truncate_after_commit()?;</div>
+                  <div class="pr-diff-head">POST /hooks/billing</div>
+                  <div class="pr-diff-line">{</div>
+                  <div class="pr-diff-line add">&nbsp;&nbsp;"id": "evt_01J9K4M2P7",</div>
+                  <div class="pr-diff-line add">&nbsp;&nbsp;"type": "invoice.paid",</div>
+                  <div class="pr-diff-line">&nbsp;&nbsp;"retry_count": 1</div>
+                  <div class="pr-diff-line">}</div>
                 </div>
               </div>
             </div>
@@ -878,12 +875,12 @@
             </svg>
             <div class="sp-top">
               <div class="sp-tabs" id="tab-strip">
-                <button type="button" class="sp-tab active" data-tab="0">Release v0.9</button>
-                <button type="button" class="sp-tab" data-tab="1">Latency notes</button>
-                <button type="button" class="sp-tab" data-tab="2">Meeting</button>
+                <button type="button" class="sp-tab active" data-tab="0">Webhook notes</button>
+                <button type="button" class="sp-tab" data-tab="1">Design review</button>
+                <button type="button" class="sp-tab" data-tab="2">Queueing notes</button>
                 <button type="button" class="sp-plus" id="new-tab" title="Blank scratchpad tab">+</button>
               </div>
-              <span class="live-pill"><span class="live-dot"></span>Live pad</span>
+              <span class="live-pill"><span class="live-dot"></span>Live preview</span>
             </div>
 
             <div class="sp-body" id="editor"></div>
@@ -896,7 +893,7 @@
                 <span class="sp-dot"></span>
               </div>
               <div class="sp-status">
-                <span><span class="saved-dot" id="saved-dot"></span>WAL</span>
+                <span><span class="saved-dot" id="saved-dot"></span>Saved</span>
                 <span id="counts">0w · 0c</span>
               </div>
             </div>
@@ -928,7 +925,7 @@
             </div>
 
             <div class="os-bar-right">
-              <span class="tray-toast" id="tray-toast">Saved locally · 0.4 ms WAL</span>
+              <span class="tray-toast" id="tray-toast">Saved locally</span>
               <button type="button" class="tray-btn" id="tray-btn" title="Click to toggle Scratchpad">
                 <svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.5h7l-1.5 2.8H6.5c-.9 0-1.3.4-1.3 1s.4.9 1.3 1.2l3.4 1c1.8.5 2.6 1.7 2.6 3.5 0 2-1.4 3.5-3.8 3.5H4.5L6 12.7h3.5c.9 0 1.3-.4 1.3-1s-.4-.9-1.3-1.2l-3.4-1C4.3 9 3.5 7.8 3.5 6c0-2 1.4-3.5 3.8-3.5Z"/></svg>
                 Scratchpad
@@ -945,88 +942,82 @@
             <button type="button" class="chip-btn" data-insert="check">- [ ] Task</button>
             <button type="button" class="chip-btn" data-insert="table">| Table |</button>
             <button type="button" class="chip-btn" data-insert="callout">&gt; Note</button>
-            <button type="button" class="chip-btn" data-insert="math">$E[T]$</button>
+            <button type="button" class="chip-btn" data-insert="math">$L = λW$</button>
           </div>
           <div class="shortcut-group">
-            <button type="button" class="shortcut-toggle" id="shortcut-btn" title="Toggle preview window (or press Esc to dismiss)">
+            <button type="button" class="shortcut-toggle" id="shortcut-btn" title="Toggle preview window (or press Esc to hide)">
               <span class="kbd" id="k-mod">Ctrl</span>
               <span class="kbd">K</span>
-              <span id="toggle-text">Dismiss</span>
+              <span id="toggle-text">Hide</span>
             </button>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section" id="workflow">
+    <section class="section" id="how-it-works">
       <div class="container">
         <div class="section-head">
-          <h2>Three moves. Zero friction.</h2>
-          <p class="section-lead">Designed around quick capture rather than folder maintenance.</p>
+          <h2>How it works</h2>
+          <p class="section-lead">Built for the notes you take while doing something else.</p>
         </div>
         <div class="strip">
-          <div class="strip-item"><div class="kicker">01 · SUMMON</div><h3>One shortcut from any window</h3><p>Opens over your browser, editor, or call with a single customizable keystroke. Snap to a corner or pin in place when referencing notes.</p></div>
-          <div class="strip-item"><div class="kicker">02 · FORMAT</div><h3>Markdown without chrome</h3><p>No formatting bars taking up space. Headings, checklists, tables, callouts, and equations render live as you type.</p></div>
-          <div class="strip-item"><div class="kicker">03 · KEEP</div><h3>Tabs that name themselves</h3><p>Every tab derives its title from your heading and saves immediately to a crash-safe local log.</p></div>
+          <div class="strip-item"><div class="kicker">01</div><h3>Open over any window</h3><p>Press one customizable shortcut from your browser, editor, or call. Press Esc to hide it again, or pin it on top while you read.</p></div>
+          <div class="strip-item"><div class="kicker">02</div><h3>Format as you type</h3><p>No formatting bar taking up space. Headings, checklists, tables, callouts, and LaTeX math render as you type, and pasting a URL onto selected text turns it into a link.</p></div>
+          <div class="strip-item"><div class="kicker">03</div><h3>Skip naming files</h3><p>Each tab takes its title from your first heading and saves on every keystroke. No Save dialog, and no folders to organize.</p></div>
         </div>
       </div>
     </section>
 
-    <section class="section section-paper" id="use-cases">
+    <section class="section section-paper" id="features">
       <div class="container">
         <div class="section-head">
-          <h2>Built for how you actually think.</h2>
-          <p class="section-lead">Fast enough for deep technical work, calm enough for everyday notes.</p>
+          <h2>What's built in</h2>
+          <p class="section-lead">More capable than Notepad, without the setup of a full note app.</p>
         </div>
-        <div class="tracks">
-          <div class="track">
-            <span class="track-label">Developers &amp; technical builders</span>
-            <h3>Transient engineering work, kept tidy.</h3>
-            <p>Keep release steps, debug clues, and snippets close without cluttering repos or desktops.</p>
-            <ul>
-              <li><span>PR &amp; release checklists</span><code>- [ ]</code></li>
-              <li><span>Command &amp; trace scratch</span><code>```sh</code></li>
-              <li><span>Benchmark &amp; API tables</span><code>| a | b |</code></li>
-              <li><span>Pinned side-by-side notes</span><code>Pin</code></li>
-            </ul>
+        <div class="feature-grid">
+          <div class="feature-card">
+            <h3>Pin and snap</h3>
+            <p>Keep a note floating above other windows, snap it to a screen corner, or resize it to sit beside what you're reading.</p>
           </div>
-          <div class="track">
-            <span class="track-label">Researchers, writers &amp; everyday makers</span>
-            <h3>Capture ideas before they fade.</h3>
-            <p>A quiet paper surface for meetings, study notes, and quick drafts — always one keystroke away.</p>
-            <ul>
-              <li><span>Meeting notes &amp; action items</span><code># Heading</code></li>
-              <li><span>Math &amp; technical study notes</span><code>$...$</code></li>
-              <li><span>Highlights &amp; callouts</span><code>==mark==</code></li>
-              <li><span>Drafts with jumpable footnotes</span><code>[^1]</code></li>
-            </ul>
+          <div class="feature-card">
+            <h3>28 themes and system fonts</h3>
+            <p>Choose from Light, Dark, Paper, and High Contrast themes, and adjust your font family, text size, and line width.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Keyboard-first editing</h3>
+            <p>Switch tabs, search inside a note, add links, and jump to footnotes and back without reaching for the mouse.</p>
+          </div>
+          <div class="feature-card">
+            <h3>Native desktop app</h3>
+            <p>Built natively for Windows and macOS Apple Silicon rather than wrapping a browser. It opens fast and stays in your tray or menu bar when you aren't using it.</p>
           </div>
         </div>
       </div>
     </section>
 
-    <section class="section" id="local-first">
+    <section class="section" id="privacy">
       <div class="container">
         <div class="section-head">
-          <h2>Local-first, down to the storage layer.</h2>
-          <p class="section-lead">Nothing leaves your machine unless you explicitly opt into signed update checks.</p>
+          <h2>Local and verifiable</h2>
+          <p class="section-lead">Your notes stay on your computer, and the source code is public.</p>
         </div>
         <div class="trust-list">
-          <div class="trust-row"><h3>Zero telemetry, zero accounts</h3><p>No sign-up wall, no analytics, and no install IDs. Core editor and storage crates carry zero network dependencies.</p></div>
-          <div class="trust-row"><h3>Crash-safe WAL &amp; rotating backups</h3><p>Every edit writes to a local write-ahead log and checkpoints atomically with three rotating local backups.</p></div>
-          <div class="trust-row"><h3>Native Rust &amp; GPUI performance</h3><p>Sub-150 ms cold start, zero idle CPU in the background, and full keyboard and screen-reader accessibility.</p></div>
-          <div class="trust-row"><h3>Cryptographically signed opt-in updates</h3><p>Auto-checks default to off. When enabled, releases verify ECDSA P-256 signatures over native OS HTTPS.</p></div>
+          <div class="trust-row"><h3>Offline by default</h3><p>Scratchpad requires no account, collects no analytics or install IDs, and makes zero network requests unless you turn on update checks.</p></div>
+          <div class="trust-row"><h3>Crash-safe local saves</h3><p>Edits save straight to disk with automatic local backups, so a crash or reboot won't wipe an open tab.</p></div>
+          <div class="trust-row"><h3>Open source and public builds</h3><p>Dual-licensed under MIT and Apache-2.0. Releases are compiled in GitHub Actions with SHA-256 checksums and build provenance attestations.</p></div>
+          <div class="trust-row"><h3>Opt-in updates</h3><p>Automatic update checks stay off until you enable them in Settings. When enabled, Scratchpad verifies release signatures before downloading anything.</p></div>
         </div>
       </div>
     </section>
 
     <section class="final-cta" id="download">
       <div class="container">
-        <h2>Start writing in one keystroke.</h2>
-        <p>Download Scratchpad v0.9.1 free and open source for Windows or macOS Apple Silicon.</p>
+        <h2>Download Scratchpad</h2>
+        <p>Free and open source for Windows and macOS Apple Silicon. Latest release: <span data-version>v0.9.1</span>.</p>
         <div class="hero-ctas">
-          <a class="btn btn-primary btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/latest" target="_blank" rel="noreferrer">Download for Windows</a>
-          <a class="btn btn-outline btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/latest" target="_blank" rel="noreferrer">Download for macOS</a>
+          <a class="btn btn-primary btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/download/v0.9.1/Scratchpad-0.9.1-windows-x86_64-setup.exe" data-dl="win" download>Download for Windows</a>
+          <a class="btn btn-outline btn-lg" href="https://github.com/aemreaydin/Scratchpad/releases/download/v0.9.1/Scratchpad-0.9.1-macos-arm64.dmg" data-dl="mac" download>Download for macOS</a>
           <a class="btn btn-ghost btn-lg" href="https://github.com/aemreaydin/Scratchpad" target="_blank" rel="noreferrer">GitHub &rarr;</a>
         </div>
       </div>
@@ -1035,7 +1026,7 @@
 
   <footer>
     <div class="container footer-inner">
-      <span>Scratchpad v0.9.1 · MIT OR Apache-2.0</span>
+      <span>Scratchpad <span data-version>v0.9.1</span> · MIT / Apache-2.0</span>
       <div class="footer-links">
         <a href="https://github.com/aemreaydin/Scratchpad" target="_blank" rel="noreferrer">GitHub</a>
         <a href="https://github.com/aemreaydin/Scratchpad/releases" target="_blank" rel="noreferrer">Releases</a>
@@ -1048,12 +1039,45 @@
     (function () {
       const stage = document.getElementById('stage');
       const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+      const navDl = document.getElementById('nav-dl');
+      const heroDl = document.getElementById('dl-label');
+      const altDl = document.getElementById('dl-alt');
+      const DL_PREFIX = 'https://github.com/aemreaydin/Scratchpad/releases/download/';
+      let winUrl = DL_PREFIX + 'v0.9.1/Scratchpad-0.9.1-windows-x86_64-setup.exe';
+      let macUrl = DL_PREFIX + 'v0.9.1/Scratchpad-0.9.1-macos-arm64.dmg';
+
+      function applyDownloadLinks() {
+        navDl.href = isMac ? macUrl : winUrl;
+        heroDl.href = isMac ? macUrl : winUrl;
+        altDl.href = isMac ? winUrl : macUrl;
+        document.querySelectorAll('[data-dl="win"]').forEach((el) => { el.href = winUrl; });
+        document.querySelectorAll('[data-dl="mac"]').forEach((el) => { el.href = macUrl; });
+      }
+
       if (isMac) {
         stage.classList.add('is-mac');
-        document.getElementById('dl-label').textContent = 'Download for macOS';
-        document.getElementById('dl-alt').textContent = 'Windows (x64)';
+        heroDl.textContent = 'Download for macOS';
+        altDl.textContent = 'Windows (x64)';
         document.getElementById('k-mod').textContent = '⌘';
       }
+      applyDownloadLinks();
+
+      fetch('https://api.github.com/repos/aemreaydin/Scratchpad/releases/latest', {
+        headers: { Accept: 'application/vnd.github+json' }
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((rel) => {
+          if (!rel || !Array.isArray(rel.assets)) return;
+          const exe = rel.assets.find((a) => /windows-x86_64-setup\.exe$/i.test(a.name) && String(a.browser_download_url || '').startsWith(DL_PREFIX));
+          const dmg = rel.assets.find((a) => /macos-arm64\.dmg$/i.test(a.name) && String(a.browser_download_url || '').startsWith(DL_PREFIX));
+          if (exe) winUrl = exe.browser_download_url;
+          if (dmg) macUrl = dmg.browser_download_url;
+          applyDownloadLinks();
+          if (typeof rel.tag_name === 'string' && /^v\d+\.\d+\.\d+/.test(rel.tag_name)) {
+            document.querySelectorAll('[data-version]').forEach((el) => { el.textContent = rel.tag_name; });
+          }
+        })
+        .catch(() => {});
 
       // Unified Light / Dark mode toggle with OS sync
       const themeToggle = document.getElementById('theme-toggle');
@@ -1096,23 +1120,24 @@
 
       const tabContents = [
         () => [
-          makeBlock('h1', 'Release v0.9 notes'),
-          makeRichP(['Run ', { cls: 'sp-code', text: 'cargo test' }, ' and verify ', { cls: 'sp-math', text: 'T_cold < 150 ms' }, '.']),
-          makeBlock('check', 'Rotate 3 WAL backups before truncate', { checked: true }),
-          makeBlock('check', 'Sign Windows & macOS artifacts'),
-          makeTable(['Metric', 'Budget', 'Actual'], [['Cold start', '< 150 ms', '118 ms'], ['WAL flush', 'Atomic', '0.4 ms']]),
+          makeBlock('h1', 'Webhook notes'),
+          makeRichP(['Return ', { cls: 'sp-code', text: '200 OK' }, ' within 5s and verify ', { cls: 'sp-code', text: 'X-Signature' }, ' on the raw body.']),
+          makeBlock('check', 'Store processed event IDs for idempotency', { checked: true }),
+          makeBlock('check', 'Add dead-letter alert after 5 retries'),
+          makeTable(['Attempt', 'Delay', 'Total'], [['1st retry', '30s', '30s'], ['2nd retry', '5m', '5m 30s']]),
           makeBlock('p', '', { placeholder: 'Type #, - [ ], **bold**, `code`, or $math$…' })
         ],
         () => [
-          makeBlock('h1', 'Latency notes'),
-          makeBlock('callout', 'Inline scanners stay strictly O(n) with bounded footnote lookups.', { label: 'NOTE' }),
-          makeRichP(['Expected cost: ', { cls: 'sp-math', text: 'E[T] = ∑ pₖ · tₖ' }, ' with ', { cls: 'sp-highlight', text: 'zero idle CPU' }, '.']),
+          makeBlock('h1', 'Design review'),
+          makeBlock('callout', 'Keep the signup form to two fields until we test conversion.', { label: 'NOTE' }),
+          makeBlock('bullet', 'Send updated pricing table to Sam by Thursday'),
+          makeBlock('check', 'Check mobile nav spacing on Safari', { checked: false }),
           makeBlock('p', '', { placeholder: 'Add a note or press + for a blank tab…' })
         ],
         () => [
-          makeBlock('h1', 'Meeting'),
-          makeBlock('bullet', 'Keep the desktop stage calm and realistic'),
-          makeBlock('check', 'Share final v0.9 release notes', { checked: false }),
+          makeBlock('h1', 'Queueing notes'),
+          makeRichP(["Little's law: ", { cls: 'sp-math', text: 'L = λ · W' }, ' holds while arrival rate stays ', { cls: 'sp-highlight', text: 'steady' }, '.']),
+          makeBlock('bullet', 'Check tail latency under 2× peak load'),
           makeBlock('p', '', { placeholder: 'Keep typing…' })
         ],
         () => [
@@ -1417,7 +1442,7 @@
 
       function setOpen(nextOpen, flashKey = false) {
         stage.classList.toggle('is-open', nextOpen);
-        toggleText.textContent = nextOpen ? 'Dismiss' : 'Summon';
+        toggleText.textContent = nextOpen ? 'Hide' : 'Open';
         taskbarSp.classList.toggle('active-app', nextOpen);
         taskbarBrowser.classList.toggle('active-app', !nextOpen);
         if (flashKey) {
@@ -1451,20 +1476,20 @@
             editor.appendChild(node);
             focusEnd(getEd(node));
           } else if (kind === 'check') {
-            node = makeBlock('check', 'Verify release checksum');
+            node = makeBlock('check', 'Follow up with team');
             editor.appendChild(node);
             focusEnd(getEd(node));
           } else if (kind === 'table') {
-            node = makeTable(['Item', 'Owner', 'Status'], [['Icons', 'Design', 'Ready'], ['Installer', 'CI', 'Signed']]);
+            node = makeTable(['Item', 'Owner', 'Status'], [['API docs', 'Alex', 'Done'], ['Billing hook', 'Sam', 'In review']]);
             editor.appendChild(node);
             editor.appendChild(makeBlock('p', ''));
             focusEnd(node.querySelector('tbody td'));
           } else if (kind === 'callout') {
-            node = makeBlock('callout', 'Saved atomically to local WAL.', { label: 'TIP' });
+            node = makeBlock('callout', 'Saved automatically as you type.', { label: 'NOTE' });
             editor.appendChild(node);
             focusEnd(getEd(node));
           } else {
-            node = makeRichP(['Latency bound: ', { cls: 'sp-math', text: 'E[T] = ∑ pₖ · tₖ ≤ 150 ms' }]);
+            node = makeRichP(['Queue size: ', { cls: 'sp-math', text: 'L = λ · W' }]);
             editor.appendChild(node);
             focusEnd(getEd(node));
           }
