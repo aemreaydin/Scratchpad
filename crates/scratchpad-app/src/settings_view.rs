@@ -17,6 +17,7 @@ use gpui_kit::component::setting::{
     SettingsState,
 };
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, h_flex, v_flex,
 };
@@ -217,6 +218,7 @@ pub struct SettingsView {
     pub focus_handle: FocusHandle,
     pub section: SettingsSection,
     settings_state: Entity<SettingsState>,
+    font_families: Vec<String>,
     font_family_select: Entity<SelectState<SearchableVec<String>>>,
     font_size_select: Entity<SelectState<SearchableVec<String>>>,
     font_weight_select: Entity<SelectState<SearchableVec<String>>>,
@@ -283,10 +285,8 @@ impl SettingsView {
             .iter()
             .map(|f| display_font_name(f).to_owned())
             .collect();
-        let initial_family_ix = font_families
-            .iter()
-            .position(|f| f.eq_ignore_ascii_case(&settings.font_family))
-            .unwrap_or(0);
+        let (initial_family_ix, initial_size_ix, initial_weight_ix, initial_width_ix) =
+            typography_select_indices(&settings, &font_families);
         let font_family_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(font_display_labels),
@@ -301,10 +301,6 @@ impl SettingsView {
             .iter()
             .map(|s| format!("{} px", s.round() as i32))
             .collect();
-        let initial_size_ix = FONT_SIZE_OPTIONS
-            .iter()
-            .position(|&s| (s - settings.font_size).abs() < 0.1)
-            .unwrap_or(3);
         let font_size_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(size_labels),
@@ -318,10 +314,6 @@ impl SettingsView {
             .iter()
             .map(|&(_, l)| l.to_owned())
             .collect();
-        let initial_weight_ix = FONT_WEIGHT_OPTIONS
-            .iter()
-            .position(|&(w, _)| w == settings.font_weight)
-            .unwrap_or(1);
         let font_weight_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(weight_labels),
@@ -335,10 +327,6 @@ impl SettingsView {
             .iter()
             .map(|&(_, l)| l.to_owned())
             .collect();
-        let initial_width_ix = CONTENT_WIDTH_OPTIONS
-            .iter()
-            .position(|&(w, _)| (w - settings.content_max_width).abs() < 1.0)
-            .unwrap_or(4);
         let content_width_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(width_labels),
@@ -363,7 +351,7 @@ impl SettingsView {
         let integration_report = integration_controller.query_report(settings.launch_at_login);
 
         let mut subs = Vec::new();
-        let families_for_sub = font_families;
+        let families_for_sub = font_families.clone();
         subs.push(cx.subscribe(
             &font_family_select,
             move |this, state, event: &SelectEvent<SearchableVec<String>>, cx| {
@@ -446,6 +434,7 @@ impl SettingsView {
             focus_handle: cx.focus_handle().tab_stop(true),
             section: initial_section,
             settings_state,
+            font_families,
             font_family_select,
             font_size_select,
             font_weight_select,
@@ -478,26 +467,72 @@ impl SettingsView {
     }
 
     pub fn sync_external_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
+        self.sync_external_settings_inner(settings, None, cx);
+    }
+
+    pub fn sync_external_settings_in_window(
+        &mut self,
+        settings: AppSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_external_settings_inner(settings, Some(window), cx);
+    }
+
+    fn sync_external_settings_inner(
+        &mut self,
+        settings: AppSettings,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let clean = settings.sanitized();
         if self.settings != clean {
             let theme_changed = self.settings.theme_id != clean.theme_id;
-            self.settings = clean;
+            self.settings = clean.clone();
+            if let Some(win) = window {
+                let (family_ix, size_ix, weight_ix, width_ix) =
+                    typography_select_indices(&clean, &self.font_families);
+                self.font_family_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::default().row(family_ix)), win, cx);
+                });
+                self.font_size_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::default().row(size_ix)), win, cx);
+                });
+                self.font_weight_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::default().row(weight_ix)), win, cx);
+                });
+                self.content_width_select.update(cx, |s, cx| {
+                    s.set_selected_index(Some(IndexPath::default().row(width_ix)), win, cx);
+                });
+            }
             if theme_changed {
-                let eff = Theme::effective(&self.settings.theme_id, self.os_high_contrast);
-                let a11y = scratchpad_platform::current::query_accessibility_settings();
-                eff.sync_component_theme(
-                    self.os_high_contrast || eff.id.is_high_contrast(),
-                    a11y.reduced_motion,
-                    cx,
-                );
+                self.apply_themes_reloaded(cx);
+                return;
             }
             cx.notify();
         }
     }
 
+    pub fn apply_themes_reloaded(&mut self, cx: &mut Context<Self>) {
+        let eff = Theme::effective(&self.settings.theme_id, self.os_high_contrast);
+        let a11y = scratchpad_platform::current::query_accessibility_settings();
+        eff.sync_component_theme(
+            self.os_high_contrast || eff.id.is_high_contrast(),
+            a11y.reduced_motion,
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn refresh_sync_snapshot(&mut self, cx: &mut Context<Self>) {
         let next = self.sync_controller.snapshot();
         if self.sync_snapshot != next {
+            if matches!(
+                next.status,
+                SyncStatus::FolderUnavailable { .. } | SyncStatus::Error(_)
+            ) {
+                self.sync_feedback = None;
+            }
             self.sync_snapshot = next;
             cx.notify();
         }
@@ -521,6 +556,8 @@ impl SettingsView {
         self.sync_feedback = None;
 
         if self.sync_controller.uses_native_async_picker() {
+            self.sync_busy = true;
+            cx.notify();
             let prompt_label: SharedString = match mode {
                 VaultSwitchMode::MoveExisting => "Choose Folder for Scratchpad Notes".into(),
                 VaultSwitchMode::OpenExisting => "Open Existing Scratchpad Folder".into(),
@@ -533,13 +570,20 @@ impl SettingsView {
                 prompt: Some(prompt_label),
             });
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Some(paths))) = rx.await
-                    && let Some(target) = paths.into_iter().next()
-                {
-                    let _ = this.update(cx, |view, cx| {
+                let picked = rx
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .flatten()
+                    .and_then(|paths| paths.into_iter().next());
+                let _ = this.update(cx, |view, cx| {
+                    view.sync_busy = false;
+                    if let Some(target) = picked {
                         view.handle_picked_folder(target, mode, cx);
-                    });
-                }
+                    } else {
+                        cx.notify();
+                    }
+                });
             })
             .detach();
         } else if let Some(target) = self.sync_controller.pick_folder() {
@@ -553,11 +597,40 @@ impl SettingsView {
         mode: VaultSwitchMode,
         cx: &mut Context<Self>,
     ) {
-        if mode == VaultSwitchMode::MoveExisting
-            && self.sync_controller.target_has_existing_content(&target)
-        {
-            self.pending_folder_conflict = Some(target);
+        if self.sync_busy {
+            return;
+        }
+        if paths_match_case_os(&target, &self.sync_snapshot.vault_dir) {
+            self.sync_feedback = Some((
+                "That folder is already your active workspace.".to_owned(),
+                false,
+            ));
             cx.notify();
+            return;
+        }
+        if mode == VaultSwitchMode::MoveExisting {
+            // Check non-empty target folder off the UI thread so slow cloud/network mounts never stall GPUI.
+            self.sync_busy = true;
+            self.sync_feedback = None;
+            cx.notify();
+            let ctrl = self.sync_controller.clone();
+            let check_target = target.clone();
+            cx.spawn(async move |this, cx| {
+                let has_content = cx
+                    .background_executor()
+                    .spawn(async move { ctrl.target_has_existing_content(&check_target) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.sync_busy = false;
+                    if has_content {
+                        view.pending_folder_conflict = Some(target);
+                        cx.notify();
+                    } else {
+                        view.run_vault_switch(Some(target), mode, cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         self.run_vault_switch(Some(target), mode, cx);
@@ -568,6 +641,9 @@ impl SettingsView {
         mode: Option<VaultSwitchMode>,
         cx: &mut Context<Self>,
     ) {
+        if self.sync_busy {
+            return;
+        }
         let Some(target) = self.pending_folder_conflict.take() else {
             return;
         };
@@ -593,6 +669,9 @@ impl SettingsView {
         copy_notes_back: Option<bool>,
         cx: &mut Context<Self>,
     ) {
+        if self.sync_busy {
+            return;
+        }
         self.confirm_reset_default = false;
         let Some(copy_back) = copy_notes_back else {
             cx.notify();
@@ -612,6 +691,9 @@ impl SettingsView {
         mode: VaultSwitchMode,
         cx: &mut Context<Self>,
     ) {
+        if self.sync_busy {
+            return;
+        }
         self.sync_busy = true;
         self.pending_folder_conflict = None;
         self.confirm_reset_default = false;
@@ -911,8 +993,14 @@ impl SettingsView {
         &mut self,
         _: &CloseSettings,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        // Escape cancels inline Sync confirmations before closing the Settings window.
+        if self.pending_folder_conflict.take().is_some() || self.confirm_reset_default {
+            self.confirm_reset_default = false;
+            cx.notify();
+            return;
+        }
         (self.on_close)();
         window.remove_window();
     }
@@ -1549,13 +1637,24 @@ impl Render for SettingsView {
                         .accessibility_label("Reveal vault folder in file manager")
                         .on_click(move |_, _, cx| {
                             er.update(cx, |v, cx| {
-                                if !v.sync_controller.reveal_vault_folder() {
-                                    v.sync_feedback = Some((
-                                        "Couldn't open the folder in your file manager.".to_owned(),
-                                        true,
-                                    ));
-                                    cx.notify();
-                                }
+                                let ctrl = v.sync_controller.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let ok = cx
+                                        .background_executor()
+                                        .spawn(async move { ctrl.reveal_vault_folder() })
+                                        .await;
+                                    if !ok {
+                                        let _ = this.update(cx, |view, cx| {
+                                            view.sync_feedback = Some((
+                                                "Couldn't open the folder in your file manager."
+                                                    .to_owned(),
+                                                true,
+                                            ));
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
                             });
                         }),
                 );
@@ -1574,6 +1673,7 @@ impl Render for SettingsView {
                 );
             }
 
+            let tooltip_path = vault_path_display.clone();
             v_flex()
                 .id("sync-vault-path-card")
                 .test_support()
@@ -1597,6 +1697,9 @@ impl Render for SettingsView {
                                 .test_support()
                                 .role(accesskit::Role::Label)
                                 .aria_label(format!("Workspace folder: {vault_path_display}"))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip_path.clone()).build(window, cx)
+                                })
                                 .min_w_0()
                                 .flex_1()
                                 .truncate()
@@ -1615,14 +1718,20 @@ impl Render for SettingsView {
                                 .px_2()
                                 .py(px(2.0))
                                 .rounded(cx.theme().radius)
+                                .border(if is_hc { px(2.0) } else { px(1.0) })
+                                .border_color(if is_custom_vault {
+                                    cx.theme().primary
+                                } else {
+                                    cx.theme().border
+                                })
                                 .bg(if is_custom_vault {
-                                    cx.theme().accent
+                                    cx.theme().primary
                                 } else {
                                     cx.theme().secondary
                                 })
                                 .text_xs()
                                 .text_color(if is_custom_vault {
-                                    cx.theme().accent_foreground
+                                    cx.theme().primary_foreground
                                 } else {
                                     cx.theme().secondary_foreground
                                 })
@@ -1653,10 +1762,16 @@ impl Render for SettingsView {
                 let eo = ent_c_open.clone();
                 let em = ent_c_merge.clone();
                 let ec = ent_c_cancel.clone();
+                let conflict_msg = format!(
+                    "{conflict_dir_str} already has Markdown files or Scratchpad data. Existing files will never be overwritten."
+                );
                 v_flex()
                     .id("sync-folder-conflict-confirm")
                     .test_support()
                     .role(accesskit::Role::Alert)
+                    .aria_label(format!(
+                        "Selected folder already contains notes. {conflict_msg}"
+                    ))
                     .w_full()
                     .min_w_0()
                     .gap_2()
@@ -1677,9 +1792,7 @@ impl Render for SettingsView {
                             .min_w_0()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "{conflict_dir_str} already has Markdown files or Scratchpad data. Existing files will never be overwritten."
-                            )),
+                            .child(conflict_msg),
                     )
                     .child(
                         h_flex()
@@ -1741,6 +1854,7 @@ impl Render for SettingsView {
                     .id("sync-reset-default-confirm")
                     .test_support()
                     .role(accesskit::Role::Alert)
+                    .aria_label("Reset to default local folder? Choose whether to copy notes back or leave folder in place.")
                     .w_full()
                     .min_w_0()
                     .gap_2()
@@ -1808,13 +1922,11 @@ impl Render for SettingsView {
 
         if let Some((msg, is_err)) = sync_feedback {
             folder_group = folder_group.item(SettingItem::render(move |_, _, _| {
-                Alert::new("sync-feedback-alert", msg.clone())
-                    .with_variant(if is_err {
-                        AlertVariant::Error
-                    } else {
-                        AlertVariant::Success
-                    })
-                    .w_full()
+                if is_err {
+                    Alert::error("sync-feedback-alert", msg.clone()).w_full()
+                } else {
+                    Alert::success("sync-feedback-alert", msg.clone()).w_full()
+                }
             }));
         }
 
@@ -1885,9 +1997,8 @@ impl Render for SettingsView {
                         .label("Sync Now")
                         .accessibility_label("Sync vault now")
                         .on_click(move |_, _, cx| {
-                            en.update(cx, |v, cx| {
+                            en.update(cx, |v, _| {
                                 v.sync_controller.trigger_reconcile();
-                                v.refresh_sync_snapshot(cx);
                             });
                         }),
                 )
@@ -1905,12 +2016,9 @@ impl Render for SettingsView {
                 div()
                     .id("sync-folder-unavailable-alert")
                     .test_support()
-                    .role(accesskit::Role::Alert)
                     .w_full()
                     .child(
-                        Alert::new("sync-folder-unavailable-alert-inner", msg.clone())
-                            .with_variant(AlertVariant::Error)
-                            .w_full(),
+                        Alert::error("sync-folder-unavailable-alert-inner", msg.clone()).w_full(),
                     )
             }));
         }
@@ -1935,16 +2043,14 @@ impl Render for SettingsView {
                         div()
                             .id("sync-conflicts-alert")
                             .test_support()
-                            .role(accesskit::Role::Alert)
                             .w_full()
                             .child(
-                                Alert::new(
+                                Alert::warning(
                                     "sync-conflicts-alert-inner",
                                     format!(
                                         "{heading}. Open a conflict copy to compare changes and delete it once merged."
                                     ),
                                 )
-                                .with_variant(AlertVariant::Warning)
                                 .w_full(),
                             ),
                     );
@@ -2506,6 +2612,42 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn typography_select_indices(
+    settings: &AppSettings,
+    font_families: &[String],
+) -> (usize, usize, usize, usize) {
+    let family_ix = font_families
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(&settings.font_family))
+        .unwrap_or(0);
+    let size_ix = FONT_SIZE_OPTIONS
+        .iter()
+        .position(|&s| (s - settings.font_size).abs() < 0.1)
+        .unwrap_or(3);
+    let weight_ix = FONT_WEIGHT_OPTIONS
+        .iter()
+        .position(|&(w, _)| w == settings.font_weight)
+        .unwrap_or(1);
+    let width_ix = CONTENT_WIDTH_OPTIONS
+        .iter()
+        .position(|&(w, _)| (w - settings.content_max_width).abs() < 1.0)
+        .unwrap_or(4);
+    (family_ix, size_ix, weight_ix, width_ix)
+}
+
+fn paths_match_case_os(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let norm = |p: &std::path::Path| -> String {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let t = s.trim_end_matches('/');
+        if cfg!(any(windows, target_os = "macos")) {
+            t.to_ascii_lowercase()
+        } else {
+            t.to_owned()
+        }
+    };
+    !a.as_os_str().is_empty() && norm(a) == norm(b)
 }
 
 fn format_relative_time(ts_unix: i64) -> String {

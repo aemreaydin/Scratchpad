@@ -10,7 +10,6 @@ use crate::settings_view::SettingsSection;
 use crate::sync_service::{ConflictSummary, SyncRuntimeState, SyncServiceHandle};
 use crate::syntax::HighlightCache;
 use crate::theme::{ScratchpadSpacing, Theme};
-use crate::theme_catalog;
 use async_channel::Sender;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -663,6 +662,27 @@ impl ScratchpadView {
 
     /// Applies an asynchronous `SyncEvent` on the GPUI foreground thread without stealing OS focus.
     pub fn apply_sync_event(&mut self, event: SyncEvent, os_hc: bool, cx: &mut Context<Self>) {
+        self.apply_sync_event_inner(event, os_hc, None, cx);
+    }
+
+    /// Window-aware variant that also notifies OS IME and cancels active pointer gestures on reload.
+    pub fn apply_sync_event_in_window(
+        &mut self,
+        event: SyncEvent,
+        os_hc: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_sync_event_inner(event, os_hc, Some(window), cx);
+    }
+
+    fn apply_sync_event_inner(
+        &mut self,
+        event: SyncEvent,
+        os_hc: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             SyncEvent::StatusChanged(status) => {
                 self.sync_status = status;
@@ -675,10 +695,26 @@ impl ScratchpadView {
                 title,
                 ..
             } => {
-                if self
-                    .workspace
-                    .reload_tab_markdown(&TabId(tab_id), &markdown, title)
+                // Guard against TOCTOU overwrite if the user typed unsaved edits on this tab.
+                let is_live_dirty = self
+                    .shared
+                    .active_dirty_note
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|d| d.tab_id == tab_id);
+                if !is_live_dirty
+                    && self
+                        .workspace
+                        .reload_tab_markdown(&TabId(tab_id), &markdown, title)
                 {
+                    self.cancel_pointer_gesture(CancelReason::DocMutated);
+                    if self.popover == PopoverMode::Find {
+                        let query = self.popover_input_state.read(cx).value().to_string();
+                        self.recompute_find_matches(&query);
+                    }
+                    if let Some(win) = window {
+                        win.notify_text_input_changed(&self.focus_handle);
+                    }
                     *self.highlight_cache.lock() = HighlightCache::default();
                     cx.notify();
                 }
@@ -686,16 +722,40 @@ impl ScratchpadView {
             SyncEvent::TabsReconciled {
                 tabs,
                 active_tab_id,
+                vault_switched,
             } => {
+                // On vault switches, drop any old-vault dirty state so stale edits from the
+                // previous vault never overwrite the newly opened vault's tabs.
+                let live_dirty = if vault_switched {
+                    *self.shared.active_dirty_note.lock() = None;
+                    self.dismissed_conflict_tabs.clear();
+                    None
+                } else {
+                    self.shared.active_dirty_note.lock().clone()
+                };
                 let incoming = tabs
                     .into_iter()
-                    .map(|(rec, md)| (TabId(rec.id), rec.title, md))
+                    .map(|(rec, md)| {
+                        let body = match &live_dirty {
+                            Some(d) if d.tab_id == rec.id => d.markdown.clone(),
+                            _ => md,
+                        };
+                        (TabId(rec.id), rec.title, body)
+                    })
                     .collect();
                 let changed = self
                     .workspace
                     .reconcile_tabs(incoming, &TabId(active_tab_id));
                 self.refresh_sync_metadata();
                 if changed {
+                    self.cancel_pointer_gesture(CancelReason::DocMutated);
+                    if self.popover == PopoverMode::Find {
+                        let query = self.popover_input_state.read(cx).value().to_string();
+                        self.recompute_find_matches(&query);
+                    }
+                    if let Some(win) = window {
+                        win.notify_text_input_changed(&self.focus_handle);
+                    }
                     *self.shared.active_tab_id.lock() =
                         self.workspace.active_tab_id().as_str().to_owned();
                     *self.highlight_cache.lock() = HighlightCache::default();
@@ -707,6 +767,10 @@ impl ScratchpadView {
                 let removed = self.workspace.remove_tab_externally(&TabId(tab_id));
                 self.refresh_sync_metadata();
                 if removed {
+                    self.cancel_pointer_gesture(CancelReason::DocMutated);
+                    if let Some(win) = window {
+                        win.notify_text_input_changed(&self.focus_handle);
+                    }
                     *self.shared.active_tab_id.lock() =
                         self.workspace.active_tab_id().as_str().to_owned();
                     *self.highlight_cache.lock() = HighlightCache::default();
@@ -746,13 +810,7 @@ impl ScratchpadView {
                 self.apply_settings(updated, os_hc, cx);
             }
             SyncEvent::ThemesReloaded => {
-                let themes_dir = {
-                    let guard = self.shared.storage.lock();
-                    guard.as_vault().map(|v| v.themes_dir())
-                };
-                if let Some(dir) = themes_dir {
-                    theme_catalog::reload_custom_themes(&dir);
-                }
+                // Custom themes are reloaded on the background sync worker; re-apply active theme.
                 let s = self.shared.settings.lock().clone();
                 self.apply_settings(s, os_hc, cx);
             }
@@ -763,32 +821,60 @@ impl ScratchpadView {
     }
 
     pub fn refresh_sync_metadata(&mut self) {
-        let guard = self.shared.storage.lock();
-        if let Some(vault) = guard.as_vault() {
-            self.sync_provider_kind = if vault.is_custom_vault() {
-                SyncProviderKind::FolderByo
-            } else {
-                SyncProviderKind::LocalOnly
+        // Non-blocking try_lock keeps UI responsive while sync worker holds storage.lock().
+        let rt = if let Some(guard) = self.shared.storage.try_lock() {
+            let Some(vault) = guard.as_vault() else {
+                return;
             };
-            self.unresolved_conflicts = vault
-                .list_conflict_tabs()
-                .into_iter()
-                .map(
-                    |(conflict_tab_id, original_tab_id, conflict_file)| ConflictSummary {
-                        conflict_tab_id,
-                        original_tab_id,
-                        conflict_file,
-                    },
-                )
-                .collect();
-            if self.unresolved_conflicts.is_empty()
-                && matches!(self.sync_status, SyncStatus::ConflictCount(_))
-            {
-                self.sync_status = SyncStatus::Idle;
-            } else if !self.unresolved_conflicts.is_empty()
-                && matches!(self.sync_status, SyncStatus::Idle)
-            {
-                self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
+            let mut rt = self.shared.sync_runtime_state.lock();
+            rt.refresh_from_vault(vault);
+            rt.clone()
+        } else {
+            let rt = self.shared.sync_runtime_state.lock().clone();
+            if rt.vault_dir.as_os_str().is_empty() {
+                return;
+            }
+            rt
+        };
+        self.sync_provider_kind = if rt.is_custom_vault {
+            SyncProviderKind::FolderByo
+        } else {
+            SyncProviderKind::LocalOnly
+        };
+        self.unresolved_conflicts = rt.unresolved_conflicts;
+        if self.unresolved_conflicts.is_empty()
+            && matches!(self.sync_status, SyncStatus::ConflictCount(_))
+        {
+            self.sync_status = SyncStatus::Idle;
+        } else if !self.unresolved_conflicts.is_empty()
+            && matches!(
+                self.sync_status,
+                SyncStatus::Idle | SyncStatus::ConflictCount(_)
+            )
+        {
+            self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
+        }
+    }
+
+    pub(super) fn clear_conflict_for_closed_tab(&mut self, closed_id: &str) {
+        self.dismissed_conflict_tabs.remove(closed_id);
+        let before = self.unresolved_conflicts.len();
+        self.unresolved_conflicts
+            .retain(|c| c.conflict_tab_id != closed_id);
+        if self.unresolved_conflicts.len() != before {
+            let next_status = if self.unresolved_conflicts.is_empty() {
+                SyncStatus::Idle
+            } else {
+                SyncStatus::ConflictCount(self.unresolved_conflicts.len())
+            };
+            if matches!(self.sync_status, SyncStatus::ConflictCount(_)) {
+                self.sync_status = next_status.clone();
+            }
+            let mut rt = self.shared.sync_runtime_state.lock();
+            rt.unresolved_conflicts
+                .retain(|c| c.conflict_tab_id != closed_id);
+            if matches!(rt.status, SyncStatus::ConflictCount(_)) {
+                rt.status = next_status;
             }
         }
     }
@@ -813,15 +899,22 @@ impl ScratchpadView {
         {
             return custom.clone();
         }
-        conflict
-            .conflict_file
-            .split(".conflict-")
-            .next()
-            .unwrap_or("original note")
-            .to_owned()
+        let lower = conflict.conflict_file.to_ascii_lowercase();
+        let stem = lower
+            .find(".conflict-")
+            .map(|pos| &conflict.conflict_file[..pos])
+            .unwrap_or("")
+            .trim();
+        if stem.is_empty() {
+            "original note".to_owned()
+        } else {
+            stem.to_owned()
+        }
     }
 
     pub fn focus_tab_by_id(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // Explicit jump to a conflict tab restores a previously dismissed conflict banner.
+        self.dismissed_conflict_tabs.remove(tab_id);
         self.switch_to_tab_by_id(&TabId(tab_id.to_owned()), window, cx);
     }
 
@@ -845,42 +938,99 @@ impl ScratchpadView {
         };
         let conflict_tab_id = conflict.conflict_tab_id.clone();
         let original_tab_id = conflict.original_tab_id.clone();
-        self.dismissed_conflict_tabs.remove(&conflict_tab_id);
-        self.unresolved_conflicts
-            .retain(|c| c.conflict_tab_id != conflict_tab_id);
-        if self.unresolved_conflicts.is_empty()
-            && matches!(self.sync_status, SyncStatus::ConflictCount(_))
-        {
-            self.sync_status = SyncStatus::Idle;
-        } else if !self.unresolved_conflicts.is_empty() {
-            self.sync_status = SyncStatus::ConflictCount(self.unresolved_conflicts.len());
-        }
-
-        let _ = self
-            .workspace
-            .remove_tab_externally(&TabId(conflict_tab_id.clone()));
-        if let Some(ref orig_id) = original_tab_id {
-            self.switch_to_tab_by_id(&TabId(orig_id.clone()), window, cx);
-        } else {
-            *self.shared.active_tab_id.lock() = self.workspace.active_tab_id().as_str().to_owned();
-        }
-        *self.highlight_cache.lock() = HighlightCache::default();
-
         let shared = self.shared.clone();
-        cx.background_executor()
-            .spawn(async move {
-                let mut guard = shared.storage.lock();
-                if let Some(vault) = guard.as_vault_mut() {
-                    let _ = vault.delete_tab_with_backup(&conflict_tab_id);
-                } else {
-                    let _ = guard.close_tab(&conflict_tab_id, true);
-                }
-                drop(guard);
-                shared.notify_sync_local_write();
-            })
-            .detach();
-        self.set_status("Conflict copy deleted (backup saved)", cx);
-        cx.notify();
+        let window_handle = window.window_handle();
+
+        // Cancel any pending debounced save for the conflict tab before deleting on background thread.
+        self.pending_save_generation = self.pending_save_generation.wrapping_add(1);
+        let _ = self.shared.next_tab_save_gen(&conflict_tab_id);
+        {
+            let mut dirty = self.shared.active_dirty_note.lock();
+            if dirty.as_ref().is_some_and(|d| d.tab_id == conflict_tab_id) {
+                *dirty = None;
+            }
+        }
+
+        cx.spawn(async move |this, cx| {
+            let cid = conflict_tab_id.clone();
+            let shared_bg = shared.clone();
+            let bg_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut guard = shared_bg.storage.lock();
+                    let del_res = if let Some(vault) = guard.as_vault_mut() {
+                        vault
+                            .delete_tab_with_backup(&cid)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        guard
+                            .close_tab(&cid, true)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    };
+                    del_res?;
+                    let tabs = guard.load_tabs();
+                    let active_id = guard.active_tab_id().to_owned();
+                    let remaining_conflicts = if let Some(vault) = guard.as_vault() {
+                        let mut rt = shared_bg.sync_runtime_state.lock();
+                        rt.refresh_from_vault(vault);
+                        rt.unresolved_conflicts.len()
+                    } else {
+                        0
+                    };
+                    drop(guard);
+
+                    let next_status = if remaining_conflicts == 0 {
+                        SyncStatus::Idle
+                    } else {
+                        SyncStatus::ConflictCount(remaining_conflicts)
+                    };
+                    {
+                        let mut rt = shared_bg.sync_runtime_state.lock();
+                        if matches!(rt.status, SyncStatus::ConflictCount(_)) {
+                            rt.status = next_status;
+                        }
+                    }
+                    shared_bg.notify_sync_local_write();
+                    if let Some(h) = shared_bg.sync_handle.lock().as_ref() {
+                        h.reconcile_now();
+                    }
+                    Ok::<_, String>((tabs, active_id))
+                })
+                .await;
+
+            let _ = window_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |view, cx| match bg_res {
+                    Ok((tabs, fallback_active)) => {
+                        view.dismissed_conflict_tabs.remove(&conflict_tab_id);
+                        let live_dirty = view.shared.active_dirty_note.lock().clone();
+                        let preferred = original_tab_id.unwrap_or(fallback_active);
+                        let incoming = tabs
+                            .into_iter()
+                            .map(|(rec, md)| {
+                                let body = match &live_dirty {
+                                    Some(d) if d.tab_id == rec.id => d.markdown.clone(),
+                                    _ => md,
+                                };
+                                (TabId(rec.id), rec.title, body)
+                            })
+                            .collect();
+                        view.workspace.reconcile_tabs(incoming, &TabId(preferred));
+                        view.refresh_sync_metadata();
+                        *view.shared.active_tab_id.lock() =
+                            view.workspace.active_tab_id().as_str().to_owned();
+                        *view.highlight_cache.lock() = HighlightCache::default();
+                        window.notify_text_input_changed(&view.focus_handle);
+                        view.set_status("Conflict copy deleted (backup saved)", cx);
+                    }
+                    Err(err) => {
+                        view.set_status(format!("Couldn't delete conflict copy: {err}"), cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     /// Returns `(label, aria_label, is_warning)` for the micro-footer sync badge,

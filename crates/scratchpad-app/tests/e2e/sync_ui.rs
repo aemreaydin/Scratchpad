@@ -238,10 +238,14 @@ async fn settings_sync_section_move_open_merge_conflict_confirm_and_reset(cx: &m
 
     // MoveExisting into a populated folder MUST show inline confirmation instead of overwriting.
     mock_sync.set_next_pick(Some(populated_target.clone()));
-    cx.update_window(handle, |_, window, cx| {
+    cx.update_window(handle, |_, _, cx| {
         view.update(cx, |v, cx| {
             v.trigger_pick_folder(VaultSwitchMode::MoveExisting, cx);
         });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
             view.read(cx).pending_folder_conflict.as_ref(),
@@ -430,6 +434,7 @@ async fn popup_conflict_banner_footer_sync_badge_and_conflict_resolution(cx: &mu
                 SyncEvent::TabsReconciled {
                     tabs: tabs_snapshot,
                     active_tab_id: "tab-1".to_owned(),
+                    vault_switched: false,
                 },
                 false,
                 cx,
@@ -479,6 +484,11 @@ async fn popup_conflict_banner_footer_sync_badge_and_conflict_resolution(cx: &mu
             v.dismissed_conflict_tabs.clear();
             v.delete_active_conflict_copy(window, cx);
         });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(view.read(cx).workspace.active_tab_id().as_str(), "tab-1");
         assert_eq!(view.read(cx).workspace.tab_count(), 1);
@@ -488,7 +498,6 @@ async fn popup_conflict_banner_footer_sync_badge_and_conflict_resolution(cx: &mu
         );
     })
     .unwrap();
-    cx.run_until_parked();
 
     assert!(
         !custom_dir

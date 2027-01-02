@@ -1,5 +1,5 @@
 use crate::error::win_codes;
-use crate::fs_ops::{FsOps, LockGuard, WalHandle, is_cloud_filter_reparse_tag};
+use crate::fs_ops::{FileStat, FsOps, LockGuard, WalHandle, is_cloud_filter_reparse_tag};
 use std::io;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE};
@@ -9,11 +9,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_END,
     FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_RENAME_INFO,
     FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx,
-    FindClose, FindFirstFileW, FlushFileBuffers, GetFileAttributesW, GetFileSizeEx,
-    INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING,
-    ReadFile, SetEndOfFile, SetFileAttributesW, SetFileInformationByHandle, SetFilePointerEx,
-    WIN32_FIND_DATAW, WriteFile,
+    FindClose, FindFirstFileW, FlushFileBuffers, GetFileAttributesExW, GetFileAttributesW,
+    GetFileExInfoStandard, GetFileSizeEx, INVALID_FILE_ATTRIBUTES, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, OPEN_ALWAYS, OPEN_EXISTING, ReadFile, SetEndOfFile, SetFileAttributesW,
+    SetFileInformationByHandle, SetFilePointerEx, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
+    WriteFile,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 use windows::core::PCWSTR;
@@ -197,25 +198,22 @@ fn rename_open_handle_posix(handle: HANDLE, target_path: &Path) -> io::Result<()
     let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let total_size = header_size + name_bytes_len + 2; // null terminator
 
-    let mut buffer = vec![0u8; total_size];
+    // Allocate an 8-byte aligned buffer so casting to *mut FILE_RENAME_INFO satisfies alignment.
+    let mut words = vec![0u64; total_size.div_ceil(std::mem::size_of::<u64>())];
+    let buf_ptr = words.as_mut_ptr().cast::<u8>();
     unsafe {
-        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        let info = buf_ptr.cast::<FILE_RENAME_INFO>();
         (*info).Anonymous = FILE_RENAME_INFO_0 {
             Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
         };
         (*info).RootDirectory = HANDLE::default();
         (*info).FileNameLength = name_bytes_len as u32;
-        let dst_name = buffer.as_mut_ptr().add(header_size).cast::<u16>();
+        let dst_name = buf_ptr.add(header_size).cast::<u16>();
         std::ptr::copy_nonoverlapping(name_u16.as_ptr(), dst_name, name_u16.len());
         *dst_name.add(name_u16.len()) = 0;
 
-        SetFileInformationByHandle(
-            handle,
-            FileRenameInfoEx,
-            buffer.as_ptr().cast(),
-            total_size as u32,
-        )
-        .map_err(win_to_io)
+        SetFileInformationByHandle(handle, FileRenameInfoEx, buf_ptr.cast(), total_size as u32)
+            .map_err(win_to_io)
     }
 }
 
@@ -409,6 +407,29 @@ impl FsOps for Win32Fs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
+    }
+
+    fn file_stat(&self, path: &Path) -> io::Result<FileStat> {
+        let wide = to_verbatim_wide(path);
+        let mut data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        unsafe {
+            GetFileAttributesExW(
+                PCWSTR(wide.as_ptr()),
+                GetFileExInfoStandard,
+                (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast(),
+            )
+            .map_err(win_to_io)?;
+        }
+        let size_bytes = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+        let ticks = ((data.ftLastWriteTime.dwHighDateTime as u64) << 32)
+            | (data.ftLastWriteTime.dwLowDateTime as u64);
+        // Windows FILETIME epoch is 1601-01-01 (116_444_736_000_000_000 * 100ns before Unix epoch).
+        const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+        let mtime_unix_ms = (ticks.saturating_sub(WINDOWS_EPOCH_DIFF_100NS) / 10_000) as i64;
+        Ok(FileStat {
+            size_bytes,
+            mtime_unix_ms,
+        })
     }
 
     fn acquire_exclusive_lock(

@@ -1842,7 +1842,7 @@ pub fn open_url_safe(url: &str) -> bool {
     NSWorkspace::sharedWorkspace().openURL(&ns_url)
 }
 
-/// Reveals an existing directory in macOS Finder via NSWorkspace without invoking a shell.
+/// Reveals an existing directory in macOS Finder via NSWorkspace without launching `.app` bundles.
 pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
     if !path.is_dir() {
         return false;
@@ -1853,9 +1853,10 @@ pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
     if raw.is_empty() || raw.contains('\0') {
         return false;
     }
-    let ns_str = NSString::from_str(raw);
-    let ns_url = NSURL::fileURLWithPath(&ns_str);
-    NSWorkspace::sharedWorkspace().openURL(&ns_url)
+    objc2::rc::autoreleasepool(|_| {
+        let ns_str = NSString::from_str(raw);
+        NSWorkspace::sharedWorkspace().selectFile_inFileViewerRootedAtPath(None, &ns_str)
+    })
 }
 
 // --- Native SMAppService (macOS 13+) + LaunchAgent Fallback Startup Registrar ---

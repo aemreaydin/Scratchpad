@@ -88,6 +88,9 @@ pub trait HostedSyncUiController: Send + Sync {
 pub struct SyncRuntimeState {
     pub status: SyncStatus,
     pub last_synced_unix: Option<i64>,
+    pub vault_dir: PathBuf,
+    pub is_custom_vault: bool,
+    pub unresolved_conflicts: Vec<ConflictSummary>,
 }
 
 impl Default for SyncRuntimeState {
@@ -95,6 +98,54 @@ impl Default for SyncRuntimeState {
         Self {
             status: SyncStatus::Idle,
             last_synced_unix: None,
+            vault_dir: PathBuf::new(),
+            is_custom_vault: false,
+            unresolved_conflicts: Vec::new(),
+        }
+    }
+}
+
+impl SyncRuntimeState {
+    pub fn refresh_from_vault(&mut self, vault: &scratchpad_storage::VaultStorage) {
+        self.vault_dir = vault.vault_dir().to_path_buf();
+        self.is_custom_vault = vault.is_custom_vault();
+        self.unresolved_conflicts = vault
+            .list_conflict_tabs()
+            .into_iter()
+            .map(
+                |(conflict_tab_id, original_tab_id, conflict_file)| ConflictSummary {
+                    conflict_tab_id,
+                    original_tab_id,
+                    conflict_file,
+                },
+            )
+            .collect();
+    }
+
+    pub fn to_snapshot(&self) -> SyncUiSnapshot {
+        let status = match &self.status {
+            SyncStatus::Idle if !self.unresolved_conflicts.is_empty() => {
+                SyncStatus::ConflictCount(self.unresolved_conflicts.len())
+            }
+            SyncStatus::ConflictCount(_) if self.unresolved_conflicts.is_empty() => {
+                SyncStatus::Idle
+            }
+            SyncStatus::ConflictCount(_) => {
+                SyncStatus::ConflictCount(self.unresolved_conflicts.len())
+            }
+            other => other.clone(),
+        };
+        SyncUiSnapshot {
+            vault_dir: self.vault_dir.clone(),
+            is_custom_vault: self.is_custom_vault,
+            provider_kind: if self.is_custom_vault {
+                SyncProviderKind::FolderByo
+            } else {
+                SyncProviderKind::LocalOnly
+            },
+            status,
+            last_synced_unix: self.last_synced_unix,
+            unresolved_conflicts: self.unresolved_conflicts.clone(),
         }
     }
 }
@@ -106,10 +157,13 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
+pub type PrepareVaultSwitchFn = Arc<dyn Fn(VaultSwitchMode) + Send + Sync>;
+
 pub struct LiveSyncUiController {
     storage: Arc<Mutex<Box<dyn StorageBackend>>>,
     sync_handle: Option<SyncServiceHandle>,
     runtime_state: Arc<Mutex<SyncRuntimeState>>,
+    prepare_switch: Option<PrepareVaultSwitchFn>,
 }
 
 impl LiveSyncUiController {
@@ -122,49 +176,28 @@ impl LiveSyncUiController {
             storage,
             sync_handle,
             runtime_state,
+            prepare_switch: None,
         }
+    }
+
+    pub fn with_prepare_switch(mut self, prepare: PrepareVaultSwitchFn) -> Self {
+        self.prepare_switch = Some(prepare);
+        self
     }
 }
 
 impl SyncUiController for LiveSyncUiController {
     fn snapshot(&self) -> SyncUiSnapshot {
-        let rt = self.runtime_state.lock().clone();
-        let guard = self.storage.lock();
-        if let Some(vault) = guard.as_vault() {
-            let is_custom = vault.is_custom_vault();
-            let conflicts: Vec<ConflictSummary> = vault
-                .list_conflict_tabs()
-                .into_iter()
-                .map(
-                    |(conflict_tab_id, original_tab_id, conflict_file)| ConflictSummary {
-                        conflict_tab_id,
-                        original_tab_id,
-                        conflict_file,
-                    },
-                )
-                .collect();
-            let status = match rt.status {
-                SyncStatus::Idle if !conflicts.is_empty() => {
-                    SyncStatus::ConflictCount(conflicts.len())
-                }
-                SyncStatus::ConflictCount(_) if conflicts.is_empty() => SyncStatus::Idle,
-                other => other,
-            };
-            SyncUiSnapshot {
-                vault_dir: vault.vault_dir().to_path_buf(),
-                is_custom_vault: is_custom,
-                provider_kind: if is_custom {
-                    SyncProviderKind::FolderByo
-                } else {
-                    SyncProviderKind::LocalOnly
-                },
-                status,
-                last_synced_unix: rt.last_synced_unix,
-                unresolved_conflicts: conflicts,
-            }
-        } else {
-            SyncUiSnapshot::local_default(PathBuf::new())
+        // Non-blocking try_lock keeps snapshot fresh when idle without ever stalling the UI
+        // while the sync worker holds storage.lock() during cloud I/O or vault switches.
+        if let Some(guard) = self.storage.try_lock()
+            && let Some(vault) = guard.as_vault()
+        {
+            let mut rt = self.runtime_state.lock();
+            rt.refresh_from_vault(vault);
+            return rt.to_snapshot();
         }
+        self.runtime_state.lock().to_snapshot()
     }
 
     fn uses_native_async_picker(&self) -> bool {
@@ -183,6 +216,9 @@ impl SyncUiController for LiveSyncUiController {
         target: PathBuf,
         mode: VaultSwitchMode,
     ) -> Result<SyncUiSnapshot, String> {
+        if let Some(ref prepare) = self.prepare_switch {
+            prepare(mode);
+        }
         if let Some(ref handle) = self.sync_handle {
             handle.switch_vault(Some(target), mode)?;
             Ok(self.snapshot())
@@ -194,12 +230,16 @@ impl SyncUiController for LiveSyncUiController {
             vault
                 .switch_vault(Some(target), mode)
                 .map_err(|e| e.to_string())?;
+            self.runtime_state.lock().refresh_from_vault(vault);
             drop(guard);
             Ok(self.snapshot())
         }
     }
 
     fn reset_to_default_vault(&self, mode: VaultSwitchMode) -> Result<SyncUiSnapshot, String> {
+        if let Some(ref prepare) = self.prepare_switch {
+            prepare(mode);
+        }
         if let Some(ref handle) = self.sync_handle {
             handle.switch_vault(None, mode)?;
             Ok(self.snapshot())
@@ -209,6 +249,7 @@ impl SyncUiController for LiveSyncUiController {
                 .as_vault_mut()
                 .ok_or_else(|| "vault storage is not active".to_owned())?;
             vault.switch_vault(None, mode).map_err(|e| e.to_string())?;
+            self.runtime_state.lock().refresh_from_vault(vault);
             drop(guard);
             Ok(self.snapshot())
         }
@@ -274,7 +315,7 @@ enum WorkerMessage {
         mode: VaultSwitchMode,
         reply: mpsc::Sender<Result<PathBuf, String>>,
     },
-    Shutdown,
+    Shutdown(Option<mpsc::Sender<()>>),
 }
 
 /// Non-blocking handle used by `ScratchpadView` and `main.rs` to signal the background sync worker.
@@ -327,7 +368,15 @@ impl SyncServiceHandle {
     }
 
     pub fn shutdown(&self) {
-        let _ = self.cmd_tx.send(WorkerMessage::Shutdown);
+        let _ = self.cmd_tx.send(WorkerMessage::Shutdown(None));
+    }
+
+    /// Signals shutdown and waits up to `timeout` for any in-flight `SwitchVault` or reconcile pass to finish.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(WorkerMessage::Shutdown(Some(tx))).is_ok() {
+            let _ = rx.recv_timeout(timeout);
+        }
     }
 }
 
@@ -360,11 +409,14 @@ impl SyncService {
     ) -> Option<Self> {
         let initial_vault_dir = {
             let guard = storage.lock();
-            guard.as_vault().map(|v| v.vault_dir().to_path_buf())
+            guard.as_vault().map(|v| {
+                runtime_state.lock().refresh_from_vault(v);
+                v.vault_dir().to_path_buf()
+            })
         }?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerMessage>();
-        let (event_tx, event_rx) = async_channel::bounded::<SyncEvent>(64);
+        let (event_tx, event_rx) = async_channel::unbounded::<SyncEvent>();
         let rt_worker = runtime_state.clone();
 
         let handle = SyncServiceHandle {
@@ -417,20 +469,6 @@ impl Drop for SyncService {
     }
 }
 
-fn spawn_watcher_bridge(cmd_tx: mpsc::Sender<WorkerMessage>) -> mpsc::Sender<()> {
-    let (wake_tx, wake_rx) = mpsc::channel::<()>();
-    let _ = std::thread::Builder::new()
-        .name("ScratchpadWatcherBridge".to_owned())
-        .spawn(move || {
-            while wake_rx.recv().is_ok() {
-                if cmd_tx.send(WorkerMessage::WatcherDirty).is_err() {
-                    break;
-                }
-            }
-        });
-    wake_tx
-}
-
 fn run_sync_worker(
     storage: Arc<Mutex<Box<dyn StorageBackend>>>,
     initial_vault_dir: PathBuf,
@@ -440,33 +478,31 @@ fn run_sync_worker(
     event_tx: Sender<SyncEvent>,
     runtime_state: Arc<Mutex<SyncRuntimeState>>,
 ) {
-    let mut engine = {
+    let mut engine: Option<SyncEngine> = {
         let guard = storage.lock();
         let Some(vault) = guard.as_vault() else {
             return;
         };
         match SyncEngine::open(vault) {
-            Ok(e) => e,
+            Ok(e) => Some(e),
             Err(err) => {
                 let st = SyncStatus::Error(err.to_string());
                 runtime_state.lock().status = st.clone();
                 let _ = event_tx.try_send(SyncEvent::StatusChanged(st));
-                return;
+                None
             }
         }
     };
 
-    let wake_tx = spawn_watcher_bridge(cmd_tx.clone());
-    let mut watcher = VaultWatcher::start(&initial_vault_dir, wake_tx.clone()).ok();
+    let on_watcher_dirty: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = cmd_tx.send(WorkerMessage::WatcherDirty);
+    });
+    let mut watcher = VaultWatcher::start(&initial_vault_dir, on_watcher_dirty.clone()).ok();
 
     // Run an initial startup reconcile (handles any startup WAL divergences or offline changes).
-    run_reconcile_pass(
-        &storage,
-        &mut engine,
-        &dirty_snapshot,
-        &event_tx,
-        &runtime_state,
-    );
+    if let Some(ref mut eng) = engine {
+        run_reconcile_pass(&storage, eng, &dirty_snapshot, &event_tx, &runtime_state);
+    }
 
     let mut debounce_deadline: Option<Instant> = None;
     let mut debounce_first: Option<Instant> = None;
@@ -475,11 +511,16 @@ fn run_sync_worker(
         let msg = match debounce_deadline {
             Some(deadline) => {
                 let now = Instant::now();
-                let wait = deadline.saturating_duration_since(now);
-                match cmd_rx.recv_timeout(wait) {
-                    Ok(m) => Some(m),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // Honor WATCHER_MAX_WAIT strictly even under continuous queued watcher bursts.
+                if now >= deadline {
+                    None
+                } else {
+                    let wait = deadline.saturating_duration_since(now);
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(m) => Some(m),
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
                 }
             }
             None => match cmd_rx.recv() {
@@ -489,11 +530,18 @@ fn run_sync_worker(
         };
 
         match msg {
-            Some(WorkerMessage::Shutdown) => break,
+            Some(WorkerMessage::Shutdown(reply)) => {
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+                break;
+            }
             Some(WorkerMessage::NotifyLocalWrite) => {
-                let guard = storage.lock();
-                if let Some(vault) = guard.as_vault() {
-                    let _ = engine.record_local_vault_state(vault);
+                if let Some(ref mut eng) = engine {
+                    let guard = storage.lock();
+                    if let Some(vault) = guard.as_vault() {
+                        let _ = eng.record_local_vault_state(vault);
+                    }
                 }
             }
             Some(WorkerMessage::WatcherDirty) => {
@@ -506,13 +554,9 @@ fn run_sync_worker(
             Some(WorkerMessage::ReconcileNow) => {
                 debounce_deadline = None;
                 debounce_first = None;
-                run_reconcile_pass(
-                    &storage,
-                    &mut engine,
-                    &dirty_snapshot,
-                    &event_tx,
-                    &runtime_state,
-                );
+                if let Some(ref mut eng) = engine {
+                    run_reconcile_pass(&storage, eng, &dirty_snapshot, &event_tx, &runtime_state);
+                }
             }
             Some(WorkerMessage::SwitchVault {
                 target,
@@ -522,20 +566,31 @@ fn run_sync_worker(
                 debounce_deadline = None;
                 debounce_first = None;
                 let mut post_events = Vec::new();
+                let mut switched_themes_dir: Option<PathBuf> = None;
                 let res = {
                     let mut guard = storage.lock();
                     if let Some(vault) = guard.as_vault_mut() {
                         match vault.switch_vault(target, mode) {
                             Ok(()) => {
-                                let _ = engine.reset_for_vault(vault);
+                                match engine.as_mut() {
+                                    Some(eng) => {
+                                        let _ = eng.reset_for_vault(vault);
+                                    }
+                                    None => {
+                                        engine = SyncEngine::open(vault).ok();
+                                    }
+                                }
+                                runtime_state.lock().refresh_from_vault(vault);
+                                switched_themes_dir = Some(vault.themes_dir());
+                                post_events.push(SyncEvent::ThemesReloaded);
                                 post_events.push(SyncEvent::TabsReconciled {
                                     tabs: vault.load_tabs(),
                                     active_tab_id: vault.active_tab_id().to_owned(),
+                                    vault_switched: true,
                                 });
                                 post_events.push(SyncEvent::SettingsReloaded(
                                     vault.portable_settings().clone(),
                                 ));
-                                post_events.push(SyncEvent::ThemesReloaded);
                                 Ok(vault.vault_dir().to_path_buf())
                             }
                             Err(e) => Err(e.to_string()),
@@ -544,39 +599,33 @@ fn run_sync_worker(
                         Err("vault storage is not active".to_owned())
                     }
                 };
+                // Reload custom theme catalog outside storage.lock() before emitting ThemesReloaded/SettingsReloaded.
+                if let Some(themes_dir) = switched_themes_dir {
+                    crate::theme_catalog::reload_custom_themes(&themes_dir);
+                }
                 if let Ok(ref new_dir) = res {
-                    match watcher.as_mut() {
-                        Some(w) => {
-                            let _ = w.retarget(new_dir, wake_tx.clone());
-                        }
-                        None => {
-                            watcher = VaultWatcher::start(new_dir, wake_tx.clone()).ok();
-                        }
+                    let retargeted = watcher
+                        .as_mut()
+                        .is_some_and(|w| w.retarget(new_dir, on_watcher_dirty.clone()).is_ok());
+                    if !retargeted {
+                        watcher = VaultWatcher::start(new_dir, on_watcher_dirty.clone()).ok();
                     }
                 }
                 for ev in post_events {
                     let _ = event_tx.try_send(ev);
                 }
-                run_reconcile_pass(
-                    &storage,
-                    &mut engine,
-                    &dirty_snapshot,
-                    &event_tx,
-                    &runtime_state,
-                );
+                if let Some(ref mut eng) = engine {
+                    run_reconcile_pass(&storage, eng, &dirty_snapshot, &event_tx, &runtime_state);
+                }
                 let _ = reply.send(res);
             }
             None => {
                 // Debounce window elapsed: run a single coalesced reconciliation pass.
                 debounce_deadline = None;
                 debounce_first = None;
-                run_reconcile_pass(
-                    &storage,
-                    &mut engine,
-                    &dirty_snapshot,
-                    &event_tx,
-                    &runtime_state,
-                );
+                if let Some(ref mut eng) = engine {
+                    run_reconcile_pass(&storage, eng, &dirty_snapshot, &event_tx, &runtime_state);
+                }
             }
         }
     }
@@ -590,22 +639,39 @@ fn run_reconcile_pass(
     runtime_state: &Arc<Mutex<SyncRuntimeState>>,
 ) {
     let active_dirty = dirty_snapshot();
-    let result = {
+    let is_custom = runtime_state.lock().is_custom_vault;
+    if is_custom {
+        runtime_state.lock().status = SyncStatus::Syncing;
+        let _ = event_tx.try_send(SyncEvent::StatusChanged(SyncStatus::Syncing));
+    }
+
+    let (result, themes_dir) = {
         let mut guard = storage.lock();
         let Some(vault) = guard.as_vault_mut() else {
             return;
         };
+        let themes_dir = vault.themes_dir();
         let provider = FolderSyncProvider::new(
             vault.fs_ops(),
             vault.vault_dir().to_path_buf(),
             vault.is_custom_vault(),
             vault.store_config().clone(),
         );
-        engine.reconcile(vault, &provider, active_dirty.as_ref())
+        let res = engine.reconcile(vault, &provider, active_dirty.as_ref());
+        runtime_state.lock().refresh_from_vault(vault);
+        (res, themes_dir)
     };
 
     match result {
         Ok(events) => {
+            // Reload custom themes on this background worker thread so UI never does disk I/O.
+            if events
+                .iter()
+                .any(|e| matches!(e, SyncEvent::ThemesReloaded))
+                && !themes_dir.as_os_str().is_empty()
+            {
+                crate::theme_catalog::reload_custom_themes(&themes_dir);
+            }
             for ev in events {
                 if let SyncEvent::StatusChanged(ref st) = ev {
                     let mut rt = runtime_state.lock();
@@ -722,5 +788,10 @@ mod tests {
             .expect("reset to default");
         assert!(!reset.is_custom_vault);
         assert_eq!(reset.provider_kind, SyncProviderKind::LocalOnly);
+
+        // snapshot() must remain non-blocking even while storage.lock() is held by another thread.
+        let _held = storage.lock();
+        let non_blocking = ctrl.snapshot();
+        assert_eq!(non_blocking.provider_kind, SyncProviderKind::LocalOnly);
     }
 }

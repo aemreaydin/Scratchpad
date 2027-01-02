@@ -244,7 +244,10 @@ pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        Command::new("xdg-open").arg(path).spawn().is_ok()
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        Command::new("xdg-open").arg(canon).spawn().is_ok()
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -1,5 +1,5 @@
 use crate::editor::SlotDocument;
-use crate::model::{Block, BlockKind};
+use crate::model::{Block, BlockKind, Position, Selection};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -415,8 +415,11 @@ impl WorkspaceState {
             return false;
         }
         if !body_same {
-            tab.doc = SlotDocument::from_markdown(markdown);
-            tab.doc.clear_dirty();
+            let prev_sel = tab.doc.selection();
+            let mut next_doc = SlotDocument::from_markdown(markdown);
+            clamp_doc_selection(&mut next_doc, prev_sel);
+            next_doc.clear_dirty();
+            tab.doc = next_doc;
         }
         tab.custom_title = norm_title;
         true
@@ -450,8 +453,11 @@ impl WorkspaceState {
             let norm_title = normalize_custom_title(title);
             if let Some(mut old) = existing.remove(&id) {
                 if old.doc.to_markdown() != md {
-                    old.doc = SlotDocument::from_markdown(&md);
-                    old.doc.clear_dirty();
+                    let prev_sel = old.doc.selection();
+                    let mut next_doc = SlotDocument::from_markdown(&md);
+                    clamp_doc_selection(&mut next_doc, prev_sel);
+                    next_doc.clear_dirty();
+                    old.doc = next_doc;
                 }
                 old.custom_title = norm_title;
                 rebuilt.push(old);
@@ -526,5 +532,30 @@ impl WorkspaceState {
             );
             tab.doc.assert_invariants();
         }
+    }
+}
+
+fn clamp_pos_to_doc(doc: &SlotDocument, pos: Position) -> Position {
+    let blocks = doc.blocks();
+    if blocks.is_empty() {
+        return Position::new(0, 0);
+    }
+    let block = pos.block.min(blocks.len() - 1);
+    let text = &blocks[block].text;
+    let mut offset = pos.offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    Position::new(block, offset)
+}
+
+fn clamp_doc_selection(doc: &mut SlotDocument, prev: Selection) {
+    let head = clamp_pos_to_doc(doc, prev.head);
+    let anchor = clamp_pos_to_doc(doc, prev.anchor);
+    if anchor == head {
+        doc.set_cursor(head, false);
+    } else {
+        doc.set_cursor(anchor, false);
+        doc.set_cursor(head, true);
     }
 }

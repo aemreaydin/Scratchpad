@@ -235,6 +235,7 @@ impl ScratchpadView {
         match res {
             Ok((_next_active, replacement)) => {
                 self.shared.notify_sync_local_write();
+                self.clear_conflict_for_closed_tab(&closing_id);
                 let repl_id = replacement
                     .as_ref()
                     .map(|r| TabId(r.id.clone()))

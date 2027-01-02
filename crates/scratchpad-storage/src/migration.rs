@@ -138,22 +138,54 @@ pub(crate) fn migrate_v1_to_vault(
 
     let meta_dir = vault_dir.join(VAULT_META_DIR);
     let tmp_dir = meta_dir.join(VAULT_TMP_DIR);
+    let existing_on_disk: HashSet<String> =
+        crate::vault::discover_vault_markdown_files(fs, &vault_dir)
+            .into_iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
     let mut used_filenames: HashSet<String> = HashSet::new();
     let mut vault_tabs = Vec::with_capacity(tab_records.len());
     let mut tmp_seq = 0u64;
 
     for (rec, body) in tab_records.into_iter().zip(tab_bodies) {
-        let file = sanitize_note_filename(
+        let canonical = canonicalize_lf(&body);
+        let preferred_file = sanitize_note_filename(
             rec.title.as_deref(),
             &rec.id,
             used_filenames.iter().map(String::as_str),
         );
+        // Preserve idempotent crash-retry when the same bytes are already on disk,
+        // while refusing to silently overwrite a pre-existing file with different content.
+        let file = if existing_on_disk.contains(&preferred_file.to_ascii_lowercase()) {
+            let candidate_path = vault_dir.join(&preferred_file);
+            let same_content = fs
+                .read_all(&candidate_path)
+                .ok()
+                .is_some_and(|raw| raw == canonical.as_bytes());
+            if same_content {
+                preferred_file
+            } else {
+                let mut combined = used_filenames.clone();
+                combined.extend(existing_on_disk.iter().cloned());
+                sanitize_note_filename(
+                    rec.title.as_deref(),
+                    &rec.id,
+                    combined.iter().map(String::as_str),
+                )
+            }
+        } else {
+            preferred_file
+        };
         used_filenames.insert(file.to_ascii_lowercase());
 
         let target = vault_dir.join(&file);
-        let canonical = canonicalize_lf(&body);
-        tmp_seq += 1;
+        if fs.is_rejected_reparse_point(&target, true).map_err(|e| {
+            StorageError::classify_io("is_rejected_reparse_point", e, Some(target.clone()))
+        })? {
+            return Err(StorageError::ReparsePointRejected { path: target });
+        }
         retry_io("migrate_write_note", cfg, false, || {
+            tmp_seq += 1;
             let tmp = tmp_dir.join(format!(
                 "mig-note-{}-{}-{}.tmp",
                 std::process::id(),
@@ -183,8 +215,22 @@ pub(crate) fn migrate_v1_to_vault(
             detail: format!("migrated manifest serialize failed: {e}"),
         })?;
     let manifest_target = meta_dir.join(TABS_MANIFEST_FILE);
-    tmp_seq += 1;
+    if fs
+        .is_rejected_reparse_point(&manifest_target, true)
+        .map_err(|e| {
+            StorageError::classify_io(
+                "is_rejected_reparse_point",
+                e,
+                Some(manifest_target.clone()),
+            )
+        })?
+    {
+        return Err(StorageError::ReparsePointRejected {
+            path: manifest_target,
+        });
+    }
     retry_io("migrate_write_manifest", cfg, false, || {
+        tmp_seq += 1;
         let tmp = tmp_dir.join(format!(
             "mig-tabs-{}-{}-{}.tmp",
             std::process::id(),
@@ -202,8 +248,22 @@ pub(crate) fn migrate_v1_to_vault(
                 detail: format!("migrated settings serialize failed: {e}"),
             })?;
     let settings_target = meta_dir.join(PORTABLE_SETTINGS_FILE);
-    tmp_seq += 1;
+    if fs
+        .is_rejected_reparse_point(&settings_target, true)
+        .map_err(|e| {
+            StorageError::classify_io(
+                "is_rejected_reparse_point",
+                e,
+                Some(settings_target.clone()),
+            )
+        })?
+    {
+        return Err(StorageError::ReparsePointRejected {
+            path: settings_target,
+        });
+    }
     retry_io("migrate_write_settings", cfg, false, || {
+        tmp_seq += 1;
         let tmp = tmp_dir.join(format!(
             "mig-settings-{}-{}-{}.tmp",
             std::process::id(),
@@ -241,8 +301,14 @@ pub(crate) fn migrate_v1_to_vault(
             detail: format!("migrated local_state serialize failed: {e}"),
         })?;
     let local_target = app_data_dir.join(LOCAL_STATE_FILE);
-    tmp_seq += 1;
+    if fs
+        .is_reparse_point(&local_target)
+        .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(local_target.clone())))?
+    {
+        return Err(StorageError::ReparsePointRejected { path: local_target });
+    }
     retry_io("migrate_write_local_state", cfg, false, || {
+        tmp_seq += 1;
         let tmp = app_data_dir.join(format!(
             "local-state.mig-{}-{}-{}.tmp",
             std::process::id(),
@@ -255,7 +321,9 @@ pub(crate) fn migrate_v1_to_vault(
     // Step 5: Prune v1 root files ONLY after both backup.done and local-state.json exist.
     if fs.exists(&backup_dir.join(BACKUP_DONE_MARKER)) && fs.exists(&local_target) {
         for p in list_v1_root_files(fs, app_data_dir) {
-            let _ = fs.remove_file(&p);
+            if matches!(fs.is_reparse_point(&p), Ok(false)) {
+                let _ = fs.remove_file(&p);
+            }
         }
     }
 
@@ -348,46 +416,22 @@ fn copy_legacy_themes(
     tmp_dir: &Path,
     cfg: &StoreConfig,
 ) {
-    let legacy_themes = app_data_dir.join("themes");
-    if !fs.exists(&legacy_themes)
-        || matches!(fs.is_reparse_point(&legacy_themes), Ok(true) | Err(_))
-    {
-        return;
-    }
-    let Ok(entries) = fs.list_dir(&legacy_themes) else {
-        return;
-    };
-    let mut seq = 0u64;
-    for src in entries {
-        if matches!(fs.is_reparse_point(&src), Ok(true) | Err(_)) {
-            continue;
-        }
-        let Some(name) = src.file_name() else {
-            continue;
-        };
-        let dst = vault_themes_dir.join(name);
-        if fs.exists(&dst) {
-            continue;
-        }
-        if let Ok(bytes) = retry_io("read_legacy_theme", cfg, false, || fs.read_all(&src)) {
-            seq += 1;
-            let _ = retry_io("write_vault_theme", cfg, false, || {
-                let tmp = tmp_dir.join(format!(
-                    "mig-theme-{}-{}-{}.tmp",
-                    std::process::id(),
-                    seq,
-                    now_unix_ms()
-                ));
-                fs.write_vault_file_atomic(&tmp, &dst, &bytes)
-            });
-        }
-    }
+    let seq = std::sync::atomic::AtomicU64::new(1);
+    let _ = crate::vault::copy_custom_themes_dir(
+        fs,
+        &app_data_dir.join("themes"),
+        vault_themes_dir,
+        tmp_dir,
+        cfg,
+        &seq,
+        false,
+    );
 }
 
 /// Read-only replay of a v1 `DurableDocStore` stem (`<stem>.md` + `.bak.1..3` + `<stem>.wal`).
 fn read_v1_stem_body(fs: &dyn FsOps, dir: &Path, stem: &str, cfg: &StoreConfig) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
-    let mut external_fallback: Option<String> = None;
+    let mut external_primary: Option<String> = None;
 
     let primary = dir.join(format!("{stem}.md"));
     if fs.exists(&primary)
@@ -396,21 +440,24 @@ fn read_v1_stem_body(fs: &dyn FsOps, dir: &Path, stem: &str, cfg: &StoreConfig) 
     {
         match parse_snapshot(&bytes) {
             ParsedSnapshot::Valid { seq, body, .. } => best = Some((seq, body)),
-            ParsedSnapshot::ExternalMarkdown { body } => external_fallback = Some(body),
+            ParsedSnapshot::ExternalMarkdown { body } => external_primary = Some(body),
             ParsedSnapshot::Corrupt { .. } => {}
         }
     }
 
-    for g in 1..=BACKUP_GENERATIONS {
-        let bak = dir.join(format!("{stem}.md.bak.{g}"));
-        if !fs.exists(&bak) || matches!(fs.is_reparse_point(&bak), Ok(true) | Err(_)) {
-            continue;
-        }
-        if let Ok(bytes) = fs.read_all(&bak)
-            && let ParsedSnapshot::Valid { seq, body, .. } = parse_snapshot(&bytes)
-            && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
-        {
-            best = Some((seq, body));
+    // Only fall back to `.bak.1..3` when primary is not an explicit external markdown edit.
+    if external_primary.is_none() {
+        for g in 1..=BACKUP_GENERATIONS {
+            let bak = dir.join(format!("{stem}.md.bak.{g}"));
+            if !fs.exists(&bak) || matches!(fs.is_reparse_point(&bak), Ok(true) | Err(_)) {
+                continue;
+            }
+            if let Ok(bytes) = fs.read_all(&bak)
+                && let ParsedSnapshot::Valid { seq, body, .. } = parse_snapshot(&bytes)
+                && best.as_ref().is_none_or(|(b_seq, _)| seq > *b_seq)
+            {
+                best = Some((seq, body));
+            }
         }
     }
 
@@ -428,7 +475,7 @@ fn read_v1_stem_body(fs: &dyn FsOps, dir: &Path, stem: &str, cfg: &StoreConfig) 
         }
     }
 
-    best.map(|(_, body)| body).or(external_fallback)
+    best.map(|(_, body)| body).or(external_primary)
 }
 
 fn extract_v1_tabs_and_bodies(

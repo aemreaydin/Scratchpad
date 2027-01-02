@@ -70,20 +70,25 @@ impl FolderSyncProvider {
         }
         let mut found = BTreeSet::new();
 
-        // 1. Top-level *.md files
-        if let Ok(entries) = self.fs.list_dir(&self.vault_dir) {
-            for p in entries {
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if is_ignored_vault_entry(name) || name == VAULT_META_DIR {
-                    continue;
-                }
-                if let Some(rel) = VaultRelPath::note(name)
-                    && matches!(self.fs.is_rejected_reparse_point(&p, true), Ok(false))
-                {
-                    found.insert(rel);
-                }
+        // 1. Top-level *.md files (propagate list_dir errors instead of returning empty set and mass-deleting tabs).
+        let entries =
+            self.fs
+                .list_dir(&self.vault_dir)
+                .map_err(|e| SyncError::FolderUnavailable {
+                    path: self.vault_dir.clone(),
+                    detail: format!("failed to list vault directory: {e}"),
+                })?;
+        for p in entries {
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if is_ignored_vault_entry(name) || name == VAULT_META_DIR {
+                continue;
+            }
+            if let Some(rel) = VaultRelPath::note(name)
+                && matches!(self.fs.is_rejected_reparse_point(&p, true), Ok(false))
+            {
+                found.insert(rel);
             }
         }
 
@@ -107,19 +112,28 @@ impl FolderSyncProvider {
                 self.fs.is_rejected_reparse_point(&themes_dir, true),
                 Ok(false)
             )
-            && let Ok(entries) = self.fs.list_dir(&themes_dir)
         {
-            for p in entries {
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if is_ignored_vault_entry(name) {
-                    continue;
+            match self.fs.list_dir(&themes_dir) {
+                Ok(entries) => {
+                    for p in entries {
+                        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                            continue;
+                        };
+                        if is_ignored_vault_entry(name) {
+                            continue;
+                        }
+                        if let Some(rel) = VaultRelPath::custom_theme(name)
+                            && matches!(self.fs.is_rejected_reparse_point(&p, true), Ok(false))
+                        {
+                            found.insert(rel);
+                        }
+                    }
                 }
-                if let Some(rel) = VaultRelPath::custom_theme(name)
-                    && matches!(self.fs.is_rejected_reparse_point(&p, true), Ok(false))
-                {
-                    found.insert(rel);
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(SyncError::Transient {
+                        detail: format!("failed to list themes directory: {e}"),
+                    });
                 }
             }
         }
@@ -138,6 +152,15 @@ impl FolderSyncProvider {
         let stat = self.fs.file_stat(&full).map_err(|e| SyncError::Transient {
             detail: format!("stat failed for {}: {e}", rel.as_str()),
         })?;
+        if stat.size_bytes as usize > MAX_DOC_BYTES {
+            return Err(SyncError::InvalidRemoteData {
+                detail: format!(
+                    "{} exceeds MAX_DOC_BYTES ({})",
+                    rel.as_str(),
+                    stat.size_bytes
+                ),
+            });
+        }
         let raw = retry_io("sync_read_vault_file", &self.store_cfg, false, || {
             self.fs.read_all(&full)
         })?;
@@ -149,11 +172,8 @@ impl FolderSyncProvider {
         let bytes = match rel.kind() {
             VaultFileKind::Note => match std::str::from_utf8(&raw) {
                 Ok(text) => canonicalize_lf(text).into_bytes(),
-                Err(_) => {
-                    return Err(SyncError::InvalidRemoteData {
-                        detail: format!("{} is not valid UTF-8", rel.as_str()),
-                    });
-                }
+                // Preserve raw bytes so SyncEngine quarantines non-UTF-8 notes and emits SyncWarning.
+                Err(_) => raw,
             },
             _ => raw,
         };
@@ -184,6 +204,7 @@ impl SyncProvider for FolderSyncProvider {
         let disk_paths = self.enumerate_portable_paths()?;
         let seen: BTreeSet<VaultRelPath> = disk_paths.iter().cloned().collect();
         let mut changes = Vec::new();
+        let mut warnings = Vec::new();
 
         for rel in disk_paths {
             let full = rel.to_fs_path(&self.vault_dir);
@@ -191,17 +212,23 @@ impl SyncProvider for FolderSyncProvider {
                 continue;
             };
             // Fast path: skip reading & hashing when stat metadata matches the ledger entry.
-            if let Some(entry) = ledger.entries.get(&rel)
+            if let Some(entry) = ledger.entry_os(&rel)
                 && !entry.deleted
                 && entry.size_bytes == stat.size_bytes
                 && entry.mtime_unix_ms == stat.mtime_unix_ms
             {
                 continue;
             }
-            let Ok(Some(file)) = self.read_canonical_file(&rel) else {
-                continue;
+            let file = match self.read_canonical_file(&rel) {
+                Ok(Some(f)) => f,
+                Ok(None) => continue,
+                Err(SyncError::InvalidRemoteData { detail }) => {
+                    warnings.push(format!("Skipped invalid external file: {detail}"));
+                    continue;
+                }
+                Err(_) => continue,
             };
-            if ledger.base_hash(&rel) == Some(file.sha256.as_str()) {
+            if ledger.base_hash_os(&rel) == Some(file.sha256.as_str()) {
                 continue;
             }
             changes.push(RemoteChange {
@@ -216,9 +243,19 @@ impl SyncProvider for FolderSyncProvider {
             });
         }
 
-        // Emit Delete for any previously synced file that disappeared from disk.
+        // Emit Delete for any previously synced file that disappeared from disk,
+        // suppressing false deletes for case-only renames on case-insensitive OSes.
+        let seen_lower: BTreeSet<String> = seen
+            .iter()
+            .map(|r| r.as_str().to_ascii_lowercase())
+            .collect();
         for (rel, entry) in &ledger.entries {
             if !entry.deleted && !seen.contains(rel) {
+                if cfg!(any(windows, target_os = "macos"))
+                    && seen_lower.contains(&rel.as_str().to_ascii_lowercase())
+                {
+                    continue;
+                }
                 changes.push(RemoteChange {
                     path: rel.clone(),
                     kind: RemoteChangeKind::Delete { remote_rev: None },
@@ -230,6 +267,7 @@ impl SyncProvider for FolderSyncProvider {
             changes,
             next_cursor: None,
             has_more: false,
+            warnings,
         })
     }
 
@@ -246,9 +284,25 @@ impl SyncProvider for FolderSyncProvider {
         }
         let mut outcomes = Vec::with_capacity(changes.len());
         let tmp_dir = self.vault_dir.join(VAULT_META_DIR).join(VAULT_TMP_DIR);
-        let _ = self.fs.ensure_dir(&tmp_dir);
+        let _ = self.fs.ensure_vault_dir(&tmp_dir);
 
         for change in changes {
+            let target = change.path.to_fs_path(&self.vault_dir);
+            if self
+                .fs
+                .is_rejected_reparse_point(&target, true)
+                .map_err(|e| {
+                    SyncError::Storage(crate::error::StorageError::classify_io(
+                        "is_rejected_reparse_point",
+                        e,
+                        Some(target.clone()),
+                    ))
+                })?
+            {
+                return Err(SyncError::Storage(
+                    crate::error::StorageError::ReparsePointRejected { path: target },
+                ));
+            }
             // Optimistic CAS check: if disk diverged from expected base_sha256, return Conflict.
             let disk_state = self.read_canonical_file(&change.path)?;
             let disk_hash = disk_state.as_ref().map(|f| f.sha256.as_str());
@@ -277,7 +331,6 @@ impl SyncProvider for FolderSyncProvider {
                 continue;
             }
 
-            let target = change.path.to_fs_path(&self.vault_dir);
             match &change.kind {
                 LocalChangeKind::Upsert { bytes, sha256 } => {
                     if let Some(parent) = target.parent() {

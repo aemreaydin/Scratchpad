@@ -116,7 +116,7 @@ pub fn is_ignored_vault_entry(name: &str) -> bool {
         || lower == "thumbs.db"
         || lower == "desktop.ini"
         || lower.starts_with(".dropbox")
-        || lower.starts_with('~')
+        || lower.starts_with("~$")
         || lower.ends_with(".tmp")
         || lower.ends_with(".part")
         || lower.ends_with(".crdownload")
@@ -136,10 +136,23 @@ pub fn is_safe_theme_filename(name: &str) -> bool {
     {
         return false;
     }
-    if name
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
-    {
+    if name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+                    | '<'
+                    | '>'
+                    | ':'
+                    | '"'
+                    | '|'
+                    | '?'
+                    | '*'
+            )
+    }) {
         return false;
     }
     let Some((stem, ext)) = name.rsplit_once('.') else {
@@ -148,7 +161,7 @@ pub fn is_safe_theme_filename(name: &str) -> bool {
     if stem.is_empty() || stem.ends_with('.') || stem.ends_with(' ') {
         return false;
     }
-    let first = stem.split('.').next().unwrap_or("");
+    let first = stem.split('.').next().unwrap_or("").trim_end();
     if matches!(
         first.to_ascii_uppercase().as_str(),
         "CON"
@@ -307,6 +320,46 @@ impl SyncLedger {
             .get(path)
             .filter(|e| !e.deleted)
             .map(|e| e.sha256.as_str())
+    }
+
+    pub fn entry_os(&self, path: &VaultRelPath) -> Option<&LedgerEntry> {
+        if let Some(e) = self.entries.get(path) {
+            return Some(e);
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            return self
+                .entries
+                .iter()
+                .find(|(k, _)| k.as_str().eq_ignore_ascii_case(path.as_str()))
+                .map(|(_, v)| v);
+        }
+        None
+    }
+
+    pub fn base_hash_os(&self, path: &VaultRelPath) -> Option<&str> {
+        self.entry_os(path)
+            .filter(|e| !e.deleted)
+            .map(|e| e.sha256.as_str())
+    }
+
+    /// On case-insensitive OSes, migrates an existing case-variant ledger key to `canonical`
+    /// so case-only renames preserve `base_hash` without leaking stale duplicate entries.
+    pub fn rekey_case_variant(&mut self, canonical: &VaultRelPath) -> bool {
+        if !cfg!(any(windows, target_os = "macos")) || self.entries.contains_key(canonical) {
+            return false;
+        }
+        let old_key = self
+            .entries
+            .keys()
+            .find(|k| k.as_str().eq_ignore_ascii_case(canonical.as_str()))
+            .cloned();
+        if let Some(old) = old_key
+            && let Some(entry) = self.entries.remove(&old)
+        {
+            self.entries.insert(canonical.clone(), entry);
+            return true;
+        }
+        false
     }
 
     pub fn base_remote_rev(&self, path: &VaultRelPath) -> Option<u64> {

@@ -101,6 +101,7 @@ pub struct PullBatch {
     pub changes: Vec<RemoteChange>,
     pub next_cursor: Option<String>,
     pub has_more: bool,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

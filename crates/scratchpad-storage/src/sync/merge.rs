@@ -53,6 +53,48 @@ fn sanitize_origin_tag(raw: &str) -> String {
     }
 }
 
+fn unique_conflict_filename<I, S, F>(
+    stem: &str,
+    fallback_stem: &str,
+    origin_tag: &str,
+    unix_ms: u64,
+    ext: &str,
+    existing_filenames: I,
+    is_safe: F,
+) -> String
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+    F: Fn(&str) -> bool,
+{
+    let existing: HashSet<String> = existing_filenames
+        .into_iter()
+        .map(|s| s.as_ref().to_ascii_lowercase())
+        .collect();
+    let tag = sanitize_origin_tag(origin_tag);
+    let ts = format_conflict_timestamp(unix_ms);
+
+    let make = |suffix: &str| -> String {
+        let tail = format!(".conflict-{tag}-{ts}{suffix}.{ext}");
+        let max_stem = MAX_NOTE_FILENAME_BYTES.saturating_sub(tail.len());
+        let cut = truncate_utf8(stem, max_stem).trim_matches(|c: char| c == '.' || c == ' ');
+        let base = if cut.is_empty() { fallback_stem } else { cut };
+        format!("{base}{tail}")
+    };
+
+    let first = make("");
+    if is_safe(&first) && !existing.contains(&first.to_ascii_lowercase()) {
+        return first;
+    }
+    for n in 2u64.. {
+        let cand = make(&format!("-{n}"));
+        if is_safe(&cand) && !existing.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+    }
+    unreachable!("u64 collision space cannot be exhausted")
+}
+
 /// Generates a collision-free conflict filename: `<stem>.conflict-<origin>-<YYYYMMDD-HHMMSS>.md`.
 pub fn conflict_note_filename<I, S>(
     original_file: &str,
@@ -64,39 +106,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let existing: HashSet<String> = existing_filenames
-        .into_iter()
-        .map(|s| s.as_ref().to_ascii_lowercase())
-        .collect();
-
-    let raw_stem = original_file
-        .strip_suffix(".md")
-        .or_else(|| original_file.strip_suffix(".MD"))
-        .unwrap_or(original_file);
+    let raw_stem = if original_file.len() >= 3
+        && original_file[original_file.len() - 3..].eq_ignore_ascii_case(".md")
+    {
+        &original_file[..original_file.len() - 3]
+    } else {
+        original_file
+    };
     let safe_base = sanitize_note_filename(Some(raw_stem), "note", std::iter::empty::<&str>());
     let stem = safe_base.strip_suffix(".md").unwrap_or("note");
-    let tag = sanitize_origin_tag(origin_tag);
-    let ts = format_conflict_timestamp(unix_ms);
-
-    let make = |suffix: &str| -> String {
-        let tail = format!(".conflict-{tag}-{ts}{suffix}.md");
-        let max_stem = MAX_NOTE_FILENAME_BYTES.saturating_sub(tail.len());
-        let cut = truncate_utf8(stem, max_stem).trim_matches(|c: char| c == '.' || c == ' ');
-        let base = if cut.is_empty() { "note" } else { cut };
-        format!("{base}{tail}")
-    };
-
-    let first = make("");
-    if is_safe_note_filename(&first) && !existing.contains(&first.to_ascii_lowercase()) {
-        return first;
-    }
-    for n in 2u64.. {
-        let cand = make(&format!("-{n}"));
-        if is_safe_note_filename(&cand) && !existing.contains(&cand.to_ascii_lowercase()) {
-            return cand;
-        }
-    }
-    unreachable!("u64 collision space cannot be exhausted")
+    unique_conflict_filename(
+        stem,
+        "note",
+        origin_tag,
+        unix_ms,
+        "md",
+        existing_filenames,
+        is_safe_note_filename,
+    )
 }
 
 /// Generates a collision-free conflict filename for a custom theme: `<slug>.conflict-<device>-<ts>.<ext>`.
@@ -110,37 +137,27 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let existing: HashSet<String> = existing_filenames
-        .into_iter()
-        .map(|s| s.as_ref().to_ascii_lowercase())
-        .collect();
-
-    let (stem, ext) = original_file
+    let (raw_stem, raw_ext) = original_file
         .rsplit_once('.')
         .unwrap_or((original_file, "ghostty"));
-    let ext_lower = ext.to_ascii_lowercase();
-    let tag = sanitize_origin_tag(device_id);
-    let ts = format_conflict_timestamp(unix_ms);
-
-    let make = |suffix: &str| -> String {
-        let tail = format!(".conflict-{tag}-{ts}{suffix}.{ext_lower}");
-        let max_stem = MAX_NOTE_FILENAME_BYTES.saturating_sub(tail.len());
-        let cut = truncate_utf8(stem, max_stem).trim_matches(|c: char| c == '.' || c == ' ');
-        let base = if cut.is_empty() { "theme" } else { cut };
-        format!("{base}{tail}")
+    let ext_lower = match raw_ext.to_ascii_lowercase().as_str() {
+        "ghostty" => "ghostty",
+        "theme" => "theme",
+        "json" => "json",
+        "jsonc" => "jsonc",
+        _ => "ghostty",
     };
-
-    let first = make("");
-    if is_safe_theme_filename(&first) && !existing.contains(&first.to_ascii_lowercase()) {
-        return first;
-    }
-    for n in 2u64.. {
-        let cand = make(&format!("-{n}"));
-        if is_safe_theme_filename(&cand) && !existing.contains(&cand.to_ascii_lowercase()) {
-            return cand;
-        }
-    }
-    unreachable!("u64 collision space cannot be exhausted")
+    let safe_base = sanitize_note_filename(Some(raw_stem), "theme", std::iter::empty::<&str>());
+    let stem = safe_base.strip_suffix(".md").unwrap_or("theme");
+    unique_conflict_filename(
+        stem,
+        "theme",
+        device_id,
+        unix_ms,
+        ext_lower,
+        existing_filenames,
+        is_safe_theme_filename,
+    )
 }
 
 /// Returns true if `filename` is a Scratchpad conflict copy (`*.conflict-*.md`).
@@ -176,14 +193,19 @@ pub fn merge_vault_manifests(
     let mut seen_files = HashSet::new();
 
     for inc in &incoming.tabs {
+        if !crate::workspace_store::is_safe_tab_id(&inc.id) {
+            continue;
+        }
         let file_key = inc.file.to_ascii_lowercase();
         let Some(disk_file) = disk_map.get(&file_key) else {
             continue;
         };
         let id_key = inc.id.to_ascii_lowercase();
-        if !seen_ids.insert(id_key.clone()) || !seen_files.insert(file_key) {
+        if seen_ids.contains(&id_key) || seen_files.contains(&file_key) {
             continue;
         }
+        seen_ids.insert(id_key.clone());
+        seen_files.insert(file_key);
         let local_pinned = local_by_id.get(&id_key).is_some_and(|l| l.pinned);
         merged.push(VaultTabEntry {
             id: inc.id.clone(),
@@ -226,7 +248,13 @@ pub fn merge_vault_manifests(
             continue;
         }
         let id = out.allocate_id();
-        let stem = disk_file.strip_suffix(".md").unwrap_or(disk_file);
+        let stem = if disk_file.len() >= 3
+            && disk_file[disk_file.len() - 3..].eq_ignore_ascii_case(".md")
+        {
+            &disk_file[..disk_file.len() - 3]
+        } else {
+            disk_file.as_str()
+        };
         let title = if stem.eq_ignore_ascii_case(&id) {
             None
         } else {

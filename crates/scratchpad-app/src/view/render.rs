@@ -840,6 +840,9 @@ impl Render for ScratchpadView {
             .when_some(self.active_conflict(), |this, conflict| {
                 let orig_label = self.conflict_original_label(&conflict);
                 let has_orig = conflict.original_tab_id.is_some();
+                let banner_msg = format!(
+                    "Conflict copy from offline edit — review and merge into {orig_label}."
+                );
                 let ent_open = cx.entity().clone();
                 let ent_del = ent_open.clone();
                 let ent_dismiss = ent_open.clone();
@@ -848,7 +851,9 @@ impl Render for ScratchpadView {
                         .id("conflict-copy-banner")
                         .test_support()
                         .role(accesskit::Role::Alert)
+                        .aria_label(banner_msg.clone())
                         .w_full()
+                        .flex_wrap()
                         .px_3()
                         .py(px(6.0))
                         .bg(cx.theme().popover)
@@ -860,13 +865,11 @@ impl Render for ScratchpadView {
                         .text_xs()
                         .child(
                             div()
-                                .min_w_0()
+                                .min_w(px(140.0))
                                 .flex_1()
                                 .truncate()
                                 .text_color(cx.theme().foreground)
-                                .child(format!(
-                                    "Conflict copy from offline edit — review and merge into {orig_label}."
-                                )),
+                                .child(banner_msg),
                         )
                         .child(
                             h_flex()

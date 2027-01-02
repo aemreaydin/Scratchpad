@@ -528,6 +528,12 @@ pub(crate) fn ensure_safe_dir_and_lock(
         return Ok(None);
     }
     let lock_path = dir.join("instance.lock");
+    if fs
+        .is_reparse_point(&lock_path)
+        .map_err(|e| StorageError::classify_io("is_reparse_point", e, Some(lock_path.clone())))?
+    {
+        return Err(StorageError::ReparsePointRejected { path: lock_path });
+    }
     let payload = format!(
         "{{\"pid\":{},\"started_ms\":{}}}",
         std::process::id(),

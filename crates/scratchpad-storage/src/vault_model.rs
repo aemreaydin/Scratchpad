@@ -173,6 +173,7 @@ pub fn is_safe_note_filename(name: &str) -> bool {
         || name.contains('\\')
         || name.contains("..")
         || name.starts_with('.')
+        || name.starts_with("~$")
         || name.starts_with(' ')
         || name.ends_with('.')
         || name.ends_with(' ')
@@ -195,7 +196,7 @@ pub fn is_safe_note_filename(name: &str) -> bool {
     {
         return false;
     }
-    let first_seg = stem_lower.split('.').next().unwrap_or("");
+    let first_seg = stem_lower.split('.').next().unwrap_or("").trim_end();
     !(first_seg.is_empty() || is_windows_reserved_device_stem(first_seg))
 }
 
@@ -240,7 +241,7 @@ fn clean_note_stem(raw: &str) -> String {
     if stem.is_empty() || stem.eq_ignore_ascii_case(VAULT_META_DIR) {
         return String::new();
     }
-    let first_seg = stem.split('.').next().unwrap_or("");
+    let first_seg = stem.split('.').next().unwrap_or("").trim_end();
     if first_seg.is_empty() || is_windows_reserved_device_stem(first_seg) {
         return String::new();
     }
@@ -393,17 +394,33 @@ impl VaultManifest {
     }
 
     pub fn allocate_id(&mut self) -> String {
-        loop {
-            let candidate = format!("tab-{}", self.next_tab_seq.max(1));
-            self.next_tab_seq = self.next_tab_seq.max(1).saturating_add(1);
+        let mut seq = self.next_tab_seq.max(1);
+        for _ in 0..=MAX_TABS.saturating_add(8) {
+            let candidate = format!("tab-{seq}");
+            let next = if seq == u64::MAX { 1 } else { seq + 1 };
             if !self
                 .tabs
                 .iter()
                 .any(|t| t.id.eq_ignore_ascii_case(&candidate))
             {
+                self.next_tab_seq = next;
+                return candidate;
+            }
+            seq = next;
+        }
+        // Fallback: find the lowest unused numeric slot starting from 1.
+        for n in 1u64.. {
+            let candidate = format!("tab-{n}");
+            if !self
+                .tabs
+                .iter()
+                .any(|t| t.id.eq_ignore_ascii_case(&candidate))
+            {
+                self.next_tab_seq = n.saturating_add(1);
                 return candidate;
             }
         }
+        unreachable!("tab ID space cannot be exhausted")
     }
 
     pub fn to_pretty_json(&self) -> Result<String, serde_json::Error> {

@@ -392,6 +392,7 @@ impl SyncProvider for MockHostedSyncProvider {
             changes,
             next_cursor: Some(last_cursor.to_string()),
             has_more,
+            warnings: Vec::new(),
         })
     }
 
@@ -530,4 +531,266 @@ fn mock_hosted_sync_provider_pagination_and_409_conflict_convergence() {
     assert!(bodies_a.contains(&"edit from B offline".to_owned()));
     assert!(bodies_b.contains(&"edit from A offline".to_owned()));
     assert!(bodies_b.contains(&"edit from B offline".to_owned()));
+}
+
+fn open_vault_at(app_dir: &std::path::Path, shared_dir: &std::path::Path) -> VaultStorage {
+    let mut v = VaultStorage::open(app_dir).unwrap();
+    v.switch_vault(
+        Some(shared_dir.to_path_buf()),
+        VaultSwitchMode::OpenExisting,
+    )
+    .unwrap();
+    v
+}
+
+#[test]
+fn local_save_on_tab_a_never_masks_concurrent_external_edit_on_tab_b() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.commit_tab("tab-1", "tab 1 v1").unwrap();
+    let t2 = a
+        .create_tab(Some("Second".to_owned()), "tab 2 v1", false)
+        .unwrap();
+
+    let mut eng = SyncEngine::open(&a).unwrap();
+    let prov = make_folder_provider(&a);
+    eng.reconcile(&mut a, &prov, None).unwrap();
+
+    // External edit lands on tab 2 ("Second.md") BEFORE debounce fires, while user saves tab 1.
+    std::fs::write(shared.path().join("Second.md"), "external edit on tab 2").unwrap();
+    a.commit_tab("tab-1", "local edit on tab 1").unwrap();
+    eng.record_local_vault_state(&a).unwrap();
+
+    // Reconcile MUST still see the external edit on Second.md!
+    let evs = eng.reconcile(&mut a, &prov, None).unwrap();
+    assert!(
+        evs.iter().any(|e| matches!(
+            e,
+            SyncEvent::TabReloaded { tab_id, markdown, .. }
+                if tab_id == &t2.id && markdown == "external edit on tab 2"
+        )),
+        "concurrent external edit on Tab B must not be masked by saving Tab A: {evs:?}"
+    );
+}
+
+#[test]
+fn external_tab_rename_reconciles_without_spurious_delete_or_phantom_tab() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+    let app_b = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.commit_tab("tab-1", "renamed note body").unwrap();
+    let mut eng_a = SyncEngine::open(&a).unwrap();
+    let prov_a = make_folder_provider(&a);
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+
+    let mut b = open_vault_at(app_b.path(), shared.path());
+    let mut eng_b = SyncEngine::open(&b).unwrap();
+    let prov_b = make_folder_provider(&b);
+    eng_b.reconcile(&mut b, &prov_b, None).unwrap();
+
+    // Machine B renames the sole tab (tab-1 -> Project.md).
+    b.rename_tab("tab-1", Some("Project".to_owned())).unwrap();
+    eng_b.record_local_vault_state(&b).unwrap();
+
+    // Machine A reconciles: must NOT emit TabRemovedExternally or create a phantom tab-2.
+    let evs = eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SyncEvent::TabRemovedExternally { .. })),
+        "rename must not emit TabRemovedExternally: {evs:?}"
+    );
+    let tabs_a = a.load_tabs();
+    assert_eq!(tabs_a.len(), 1);
+    assert_eq!(tabs_a[0].0.id, "tab-1");
+    assert_eq!(tabs_a[0].0.title.as_deref(), Some("Project"));
+    assert_eq!(tabs_a[0].1, "renamed note body");
+}
+
+#[test]
+fn tilde_prefixed_note_and_unsafe_theme_conflict_do_not_loop() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    std::fs::write(shared.path().join("~todo.md"), "tilde note").unwrap();
+    let mut eng = SyncEngine::open(&a).unwrap();
+    let prov = make_folder_provider(&a);
+    eng.reconcile(&mut a, &prov, None).unwrap();
+
+    // Second reconcile must be a clean NoOp (zero spurious TabRemovedExternally).
+    let evs2 = eng.reconcile(&mut a, &prov, None).unwrap();
+    assert!(
+        !evs2
+            .iter()
+            .any(|e| matches!(e, SyncEvent::TabRemovedExternally { .. })),
+        "~todo.md must not enter delete/re-adopt loop: {evs2:?}"
+    );
+
+    // Unsafe theme stem/extension must sanitize cleanly without hanging.
+    let cf = scratchpad_storage::sync::conflict_theme_filename(
+        "CON..bad.exe",
+        "dev1",
+        1_767_225_600_000,
+        std::iter::empty::<&str>(),
+    );
+    assert!(scratchpad_storage::sync::is_safe_theme_filename(&cf));
+}
+
+#[test]
+fn last_tab_close_on_device_b_does_not_create_phantom_tab_on_device_a() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+    let app_b = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.commit_tab("tab-1", "sole note").unwrap();
+    let mut eng_a = SyncEngine::open(&a).unwrap();
+    let prov_a = make_folder_provider(&a);
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+
+    let mut b = open_vault_at(app_b.path(), shared.path());
+    let mut eng_b = SyncEngine::open(&b).unwrap();
+    let prov_b = make_folder_provider(&b);
+    eng_b.reconcile(&mut b, &prov_b, None).unwrap();
+
+    // Device B closes its only tab (creates tab-2.md and deletes tab-1.md).
+    let (new_active, replacement) = b.close_tab("tab-1", true).unwrap();
+    let replacement_id = replacement.expect("replacement tab").id;
+    assert_eq!(new_active, replacement_id);
+    b.commit_tab(&replacement_id, "fresh note on B").unwrap();
+    eng_b.record_local_vault_state(&b).unwrap();
+
+    // Device A reconciles: must converge cleanly to [tab-2] with ZERO phantom tab-3!
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+    let tabs_a = a.load_tabs();
+    assert_eq!(tabs_a.len(), 1, "phantom tab created: {tabs_a:?}");
+    assert_eq!(tabs_a[0].0.id, replacement_id);
+    assert_eq!(tabs_a[0].1, "fresh note on B");
+}
+
+#[test]
+fn partial_rename_without_target_backs_up_old_and_rename_vs_edit_preserves_conflict() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+    let app_b = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.commit_tab("tab-1", "shared baseline").unwrap();
+    let mut eng_a = SyncEngine::open(&a).unwrap();
+    let prov_a = make_folder_provider(&a);
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+
+    let mut b = open_vault_at(app_b.path(), shared.path());
+    let mut eng_b = SyncEngine::open(&b).unwrap();
+    let prov_b = make_folder_provider(&b);
+    eng_b.reconcile(&mut b, &prov_b, None).unwrap();
+
+    // Case 1: Rename + concurrent active-dirty edit on A must create a conflict copy.
+    b.rename_tab("tab-1", Some("Renamed".to_owned())).unwrap();
+    b.commit_tab("tab-1", "renamed and edited on B").unwrap();
+    eng_b.record_local_vault_state(&b).unwrap();
+
+    let active_dirty = ActiveDirtyNote {
+        tab_id: "tab-1".to_owned(),
+        markdown: "unsaved typing on A".to_owned(),
+    };
+    let evs = eng_a
+        .reconcile(&mut a, &prov_a, Some(&active_dirty))
+        .unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SyncEvent::ConflictCreated { .. })),
+        "rename + concurrent local edit must preserve conflict copy: {evs:?}"
+    );
+
+    // Case 2: Partial sync (tabs.json + Delete(old) arrives before New.md exists) must save backup.
+    let shared2 = TempDir::new().unwrap();
+    let app_c = TempDir::new().unwrap();
+    let mut c = open_vault_at(app_c.path(), shared2.path());
+    c.commit_tab("tab-1", "precious content").unwrap();
+    let mut eng_c = SyncEngine::open(&c).unwrap();
+    let prov_c = make_folder_provider(&c);
+    eng_c.reconcile(&mut c, &prov_c, None).unwrap();
+
+    std::fs::remove_file(shared2.path().join("tab-1.md")).unwrap();
+    let mut partial_manifest = c.vault_manifest().clone();
+    partial_manifest.tabs[0].file = "MissingNew.md".to_owned();
+    std::fs::write(
+        shared2.path().join(".scratchpad").join("tabs.json"),
+        partial_manifest.to_pretty_json().unwrap(),
+    )
+    .unwrap();
+
+    eng_c.reconcile(&mut c, &prov_c, None).unwrap();
+    let deleted_dir = app_c.path().join("backups").join("deleted");
+    let backups: Vec<_> = std::fs::read_dir(&deleted_dir).unwrap().flatten().collect();
+    assert!(
+        !backups.is_empty(),
+        "partial sync missing rename target must back up old note in backups/deleted"
+    );
+    let saved = std::fs::read_to_string(backups[0].path()).unwrap();
+    assert_eq!(saved, "precious content");
+}
+
+#[test]
+fn folder_byo_non_utf8_note_quarantines_and_emits_warning() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.commit_tab("tab-1", "clean text").unwrap();
+    let mut eng_a = SyncEngine::open(&a).unwrap();
+    let prov_a = make_folder_provider(&a);
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+
+    // Write invalid UTF-8 bytes externally into the vault note.
+    std::fs::write(shared.path().join("tab-1.md"), [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+    let evs = eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, SyncEvent::SyncWarning(msg) if msg.contains("non-UTF-8"))),
+        "FolderByo must quarantine non-UTF-8 note and emit SyncWarning: {evs:?}"
+    );
+    let backups_dir = app_a.path().join("backups");
+    let has_quarantine = std::fs::read_dir(&backups_dir)
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+    assert!(
+        has_quarantine,
+        "expected quarantined .corrupt. file in backups/"
+    );
+}
+
+#[test]
+fn case_only_rename_with_edit_does_not_conflict_or_leak_ledger_entry() {
+    let shared = TempDir::new().unwrap();
+    let app_a = TempDir::new().unwrap();
+
+    let mut a = open_vault_at(app_a.path(), shared.path());
+    a.rename_tab("tab-1", Some("notes".to_owned())).unwrap();
+    a.commit_tab("tab-1", "v1").unwrap();
+    let mut eng_a = SyncEngine::open(&a).unwrap();
+    let prov_a = make_folder_provider(&a);
+    eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+
+    // Simulate external case-only rename (`notes.md` -> `Notes.md`) + content edit (`v2`).
+    let old_path = shared.path().join("notes.md");
+    let tmp_path = shared.path().join("notes-tmp-case.md");
+    let new_path = shared.path().join("Notes.md");
+    std::fs::rename(&old_path, &tmp_path).unwrap();
+    std::fs::write(&tmp_path, "v2 from other device").unwrap();
+    std::fs::rename(&tmp_path, &new_path).unwrap();
+
+    let evs = eng_a.reconcile(&mut a, &prov_a, None).unwrap();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, SyncEvent::ConflictCreated { .. })),
+        "case-only rename + edit must not create a spurious conflict: {evs:?}"
+    );
+    assert_eq!(a.note_content("tab-1"), Some("v2 from other device"));
 }

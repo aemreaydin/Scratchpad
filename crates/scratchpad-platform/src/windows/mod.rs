@@ -1610,16 +1610,40 @@ pub fn open_url_safe(url: &str) -> bool {
 
 /// Reveals an existing directory in Windows Explorer without shell interpolation.
 pub fn reveal_path_in_file_manager(path: &std::path::Path) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
     if !path.is_dir() {
         return false;
     }
-    let Some(raw) = path.to_str() else {
-        return false;
-    };
-    if raw.is_empty() || raw.contains('\0') {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
         return false;
     }
-    let wide: Vec<u16> = raw.encode_utf16().chain(std::iter::once(0)).collect();
+    // ShellExecuteW rejects `\\?\` verbatim prefixes; normalize `\\?\UNC\...` -> `\\...` and `\\?\C:\...` -> `C:\...`.
+    const VERBATIM_UNC: [u16; 8] = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'?' as u16,
+        b'\\' as u16,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        b'\\' as u16,
+    ];
+    const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if wide.len() > VERBATIM_UNC.len()
+        && wide[..VERBATIM_UNC.len()]
+            .iter()
+            .zip(VERBATIM_UNC.iter())
+            .all(|(a, b)| (*a as u8).eq_ignore_ascii_case(&(*b as u8)) && *a < 128)
+    {
+        wide.splice(..VERBATIM_UNC.len(), [b'\\' as u16, b'\\' as u16]);
+    } else if wide.starts_with(&VERBATIM) {
+        wide.drain(..4);
+    }
+    if wide.is_empty() {
+        return false;
+    }
+    wide.push(0);
     let res = unsafe {
         ShellExecuteW(
             None,

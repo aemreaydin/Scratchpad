@@ -87,7 +87,7 @@ fn is_safe_storage_id(raw: &str, extra_reserved: &[&str]) -> bool {
     !is_windows_reserved_device_name(&upper)
 }
 
-const MAX_TABS: usize = 256;
+pub(crate) const MAX_TABS: usize = 256;
 const MAX_TAB_TITLE_CHARS: usize = 128;
 
 fn normalize_tab_title(title: Option<String>) -> Option<String> {

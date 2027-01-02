@@ -497,6 +497,7 @@ async fn open_or_focus_settings_window(
                 view.update(cx, |v, cx| {
                     v.os_high_contrast = a11y.high_contrast;
                     v.hotkey_error = hotkey_error_slot.lock().clone();
+                    v.refresh_sync_snapshot(cx);
                     if let Some(sec) = target_section {
                         v.select_section(sec, cx);
                     } else {
@@ -525,24 +526,49 @@ async fn open_or_focus_settings_window(
     let initial_hk_err = hotkey_error_slot.lock().clone();
     let initial_update_state = update_state_slot.lock().clone();
     let initial_update_offer = update_offer_slot.lock().clone();
-    let sync_controller: Arc<dyn SyncUiController> = Arc::new(LiveSyncUiController::new(
-        shared.storage.clone(),
-        shared.sync_handle.lock().clone(),
-        shared.sync_runtime_state.clone(),
-    ));
+    let shared_for_prepare = shared.clone();
+    let sync_controller: Arc<dyn SyncUiController> = Arc::new(
+        LiveSyncUiController::new(
+            shared.storage.clone(),
+            shared.sync_handle.lock().clone(),
+            shared.sync_runtime_state.clone(),
+        )
+        .with_prepare_switch(Arc::new(move |mode| {
+            // Bump all pending save generations and flush or discard active unsaved edits
+            // BEFORE switching vaults so an in-flight debounce timer never overwrites another vault.
+            shared_for_prepare.bump_all_save_gens();
+            let dirty = shared_for_prepare.active_dirty_note.lock().take();
+            if let Some(d) = dirty
+                && matches!(
+                    mode,
+                    scratchpad_storage::VaultSwitchMode::MoveExisting
+                        | scratchpad_storage::VaultSwitchMode::MergeIntoExisting
+                )
+            {
+                let mut guard = shared_for_prepare.storage.lock();
+                let _ = guard.commit_tab(&d.tab_id, &d.markdown);
+            }
+        })),
+    );
     let popup_for_open_tab = popup_slot.clone();
     let shared_for_open_tab = shared.clone();
     let on_open_tab: OpenTabFn = Arc::new(move |tab_id: String, cx: &mut App| {
+        *shared_for_open_tab.active_tab_id.lock() = tab_id.clone();
+        *shared_for_open_tab.last_dismiss_instant.lock() = None;
         if let Some((popup_handle, popup_view)) = popup_for_open_tab.lock().clone() {
             let _ = popup_handle.update(cx, |_, window, cx| {
-                popup_view.update(cx, |view, cx| {
+                let focus_handle = popup_view.update(cx, |view, cx| {
                     view.focus_tab_by_id(&tab_id, window, cx);
+                    view.focus_handle.clone()
                 });
                 let hwnd = shared_for_open_tab.raw_hwnd.load(Ordering::Acquire);
                 if hwnd != 0 && !is_driver_mode() {
+                    *shared_for_open_tab.suppress_blur_until.lock() =
+                        Some(Instant::now() + Duration::from_millis(600));
                     shared_for_open_tab.controller.show_and_focus(hwnd);
                 }
                 window.activate_window();
+                window.focus(&focus_handle, cx);
                 window.refresh();
             });
         }
@@ -1222,7 +1248,7 @@ fn main() {
                 svc.remove_tray_icon();
             }
             if let Some(h) = quit_shared.sync_handle.lock().as_ref() {
-                h.shutdown();
+                h.shutdown_and_wait(Duration::from_secs(2));
             }
             async {}
         })
@@ -1560,6 +1586,8 @@ fn main() {
                     let _sync_service = sync_service;
                     while let Ok(ev) = sync_rx.recv().await {
                         let hc = query_accessibility_settings().high_contrast;
+                        let is_themes_reloaded =
+                            matches!(ev, scratchpad_storage::sync::SyncEvent::ThemesReloaded);
                         let should_refresh_settings = matches!(
                             ev,
                             scratchpad_storage::sync::SyncEvent::SettingsReloaded(_)
@@ -1568,13 +1596,20 @@ fn main() {
                                 | scratchpad_storage::sync::SyncEvent::ConflictCreated { .. }
                                 | scratchpad_storage::sync::SyncEvent::StatusChanged(_)
                         );
+                        let mut applied_to_popup = false;
                         if let Some((h, view)) = win_sync.lock().clone() {
-                            let _ = cx.update_window(h, |_, window, cx| {
-                                view.update(cx, |v, cx| v.apply_sync_event(ev, hc, cx));
-                                window.refresh();
-                            });
-                        } else {
-                            // Keep shared state warm even while running headless.
+                            let ev_for_win = ev.clone();
+                            applied_to_popup = cx
+                                .update_window(h, |_, window, cx| {
+                                    view.update(cx, |v, cx| {
+                                        v.apply_sync_event_in_window(ev_for_win, hc, window, cx);
+                                    });
+                                    window.refresh();
+                                })
+                                .is_ok();
+                        }
+                        if !applied_to_popup {
+                            // Keep shared state warm even while running headless or during deep-idle teardown.
                             match ev {
                                 scratchpad_storage::sync::SyncEvent::SettingsReloaded(portable) => {
                                     let mut s = shared_sync.settings.lock();
@@ -1587,15 +1622,11 @@ fn main() {
                                     s.theme_id = portable.theme_id;
                                     *s = s.clone().sanitized();
                                 }
-                                scratchpad_storage::sync::SyncEvent::ThemesReloaded => {
-                                    let themes_dir = shared_sync
-                                        .storage
-                                        .lock()
-                                        .as_vault()
-                                        .map(|v| v.themes_dir());
-                                    if let Some(dir) = themes_dir {
-                                        scratchpad_app::theme_catalog::reload_custom_themes(&dir);
-                                    }
+                                scratchpad_storage::sync::SyncEvent::TabsReconciled {
+                                    active_tab_id,
+                                    ..
+                                } => {
+                                    *shared_sync.active_tab_id.lock() = active_tab_id;
                                 }
                                 _ => {}
                             }
@@ -1606,7 +1637,10 @@ fn main() {
                             let latest_settings = shared_sync.settings.lock().clone().sanitized();
                             let _ = cx.update_window(sh, |_, window, cx| {
                                 sview.update(cx, |v, cx| {
-                                    v.sync_external_settings(latest_settings, cx);
+                                    v.sync_external_settings_in_window(latest_settings, window, cx);
+                                    if is_themes_reloaded {
+                                        v.apply_themes_reloaded(cx);
+                                    }
                                     v.refresh_sync_snapshot(cx);
                                 });
                                 window.refresh();

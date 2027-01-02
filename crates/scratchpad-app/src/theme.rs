@@ -91,8 +91,63 @@ pub struct Theme {
 
 impl Theme {
     pub fn is_dark(&self) -> bool {
-        let lum = 0.2126 * self.bg.r + 0.7152 * self.bg.g + 0.0722 * self.bg.b;
-        lum < 0.25
+        // Use WCAG linearized relative luminance (threshold matches standard sRGB midpoint).
+        crate::theme_color::relative_luminance(self.bg) < 0.179
+    }
+
+    /// Computes contrast-verified `(warning, success, button_warning_bg, button_warning_fg)`
+    /// meeting WCAG AA (>= 4.5:1; >= 7.0:1 for High Contrast) across all 28 themes.
+    pub fn sync_ui_semantic_colors(&self, is_hc: bool) -> (Rgba, Rgba, Rgba, Rgba) {
+        let dark = self.is_dark();
+        let min_ratio = if is_hc || self.id.is_high_contrast() {
+            7.0
+        } else {
+            4.5
+        };
+        let mut log = Vec::new();
+        let bgs = [self.bg, self.surface_elevated];
+        let warning_seed = self.find_active_bg;
+        let warning_fg = crate::theme_color::ensure_contrast_against(
+            warning_seed,
+            &bgs,
+            min_ratio,
+            dark,
+            "warning",
+            &mut log,
+        );
+        let success_seed = if dark {
+            Rgba {
+                r: 0.29,
+                g: 0.87,
+                b: 0.50,
+                a: 1.0,
+            }
+        } else {
+            Rgba {
+                r: 0.08,
+                g: 0.50,
+                b: 0.24,
+                a: 1.0,
+            }
+        };
+        let success_fg = crate::theme_color::ensure_contrast_against(
+            success_seed,
+            &bgs,
+            min_ratio,
+            dark,
+            "success",
+            &mut log,
+        );
+        let btn_warn_bg = warning_fg;
+        let btn_warn_fg = crate::theme_color::ensure_contrast_against(
+            self.bg,
+            &[btn_warn_bg],
+            min_ratio,
+            !dark,
+            "button_warning_foreground",
+            &mut log,
+        );
+        (warning_fg, success_fg, btn_warn_bg, btn_warn_fg)
     }
 
     /// Synchronizes Scratchpad's active semantic palette into `gpui_kit::component::Theme`
@@ -119,6 +174,12 @@ impl Theme {
         let selection = as_hsla(self.selection_bg);
         let link = as_hsla(self.link_color);
         let caret = as_hsla(self.caret);
+        let (warn_rgba, succ_rgba, btn_warn_bg_rgba, btn_warn_fg_rgba) =
+            self.sync_ui_semantic_colors(is_hc);
+        let warning = as_hsla(warn_rgba);
+        let success = as_hsla(succ_rgba);
+        let btn_warn_bg = as_hsla(btn_warn_bg_rgba);
+        let btn_warn_fg = as_hsla(btn_warn_fg_rgba);
         let mode = if self.is_dark() {
             ThemeMode::Dark
         } else {
@@ -172,8 +233,10 @@ impl Theme {
             t.colors.danger_active = danger;
             t.colors.info = link;
             t.colors.info_foreground = bg;
-            t.colors.warning = as_hsla(self.find_active_bg);
-            t.colors.warning_foreground = as_hsla(self.find_active_text);
+            t.colors.warning = warning;
+            t.colors.warning_foreground = btn_warn_fg;
+            t.colors.success = success;
+            t.colors.success_foreground = bg;
             t.colors.border = border;
             t.colors.input = input;
             t.colors.ring = ring;
@@ -211,6 +274,10 @@ impl Theme {
             t.colors.button_primary_foreground = accent_fg;
             t.colors.button_primary_hover = accent;
             t.colors.button_primary_active = accent;
+            t.colors.button_warning = btn_warn_bg;
+            t.colors.button_warning_foreground = btn_warn_fg;
+            t.colors.button_warning_hover = btn_warn_bg;
+            t.colors.button_warning_active = btn_warn_bg;
             t.colors.scrollbar = bg;
             t.colors.scrollbar_thumb = muted_fg;
             t.colors.scrollbar_thumb_hover = fg;
@@ -961,6 +1028,36 @@ mod tests {
                 contrast_ratio(t.highlight_text, comp_sel_hl) >= 4.5,
                 "highlight_text vs selection_bg@highlight_bg {} < 4.5",
                 contrast_ratio(t.highlight_text, comp_sel_hl)
+            );
+        }
+    }
+
+    #[test]
+    fn sync_ui_semantic_tokens_meet_wcag_contrast_across_all_28_themes() {
+        for entry in crate::theme_catalog::bundled_catalog() {
+            let t = &entry.theme;
+            let is_hc = t.id.is_high_contrast();
+            let min = if is_hc { 7.0 } else { 4.5 };
+            let (warning, success, btn_bg, btn_fg) = t.sync_ui_semantic_colors(is_hc);
+            for surf in [t.bg, t.surface_elevated] {
+                assert!(
+                    contrast_ratio(warning, surf) >= min,
+                    "theme {} warning contrast {:.2} < {min}",
+                    t.id.as_str(),
+                    contrast_ratio(warning, surf)
+                );
+                assert!(
+                    contrast_ratio(success, surf) >= min,
+                    "theme {} success contrast {:.2} < {min}",
+                    t.id.as_str(),
+                    contrast_ratio(success, surf)
+                );
+            }
+            assert!(
+                contrast_ratio(btn_fg, btn_bg) >= min,
+                "theme {} button_warning contrast {:.2} < {min}",
+                t.id.as_str(),
+                contrast_ratio(btn_fg, btn_bg)
             );
         }
     }

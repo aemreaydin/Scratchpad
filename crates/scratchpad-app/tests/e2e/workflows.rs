@@ -1362,6 +1362,7 @@ async fn sync_events_reload_tabs_settings_and_conflicts_without_stealing_focus(
                         ),
                     ],
                     active_tab_id: active_id,
+                    vault_switched: false,
                 },
                 false,
                 cx,

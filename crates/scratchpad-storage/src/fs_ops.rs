@@ -183,7 +183,8 @@ pub mod posix_fs {
             }
         }
         fn exists(&self, path: &Path) -> bool {
-            path.exists()
+            // Use symlink_metadata so dangling symlinks are detected instead of skipped.
+            std::fs::symlink_metadata(path).is_ok()
         }
         fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
             let max_bytes = (crate::format::MAX_DOC_BYTES as u64).saturating_mul(2);
@@ -253,17 +254,15 @@ pub mod posix_fs {
             target: &Path,
             data: &[u8],
         ) -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut f = opts.open(tmp)?;
-            f.write_all(data)?;
-            sync_file_durable(&f)?;
-            drop(f);
-            std::fs::rename(tmp, target)?;
-            sync_parent_dir(target);
-            Ok(())
+            write_posix_atomic_with_mode(tmp, target, data, 0o600)
+        }
+        fn write_vault_file_atomic(
+            &self,
+            tmp: &Path,
+            target: &Path,
+            data: &[u8],
+        ) -> io::Result<()> {
+            write_posix_atomic_with_mode(tmp, target, data, 0o644)
         }
         fn snapshot_backup(&self, src: &Path, tmp_link: &Path, dst: &Path) -> io::Result<()> {
             if std::fs::hard_link(src, tmp_link).is_ok() {
@@ -279,6 +278,31 @@ pub mod posix_fs {
             sync_parent_dir(dst);
             Ok(())
         }
+    }
+
+    fn write_posix_atomic_with_mode(
+        tmp: &Path,
+        target: &Path,
+        data: &[u8],
+        #[allow(unused_variables)] mode: u32,
+    ) -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode);
+        let mut f = opts.open(tmp)?;
+        let write_res = f.write_all(data).and_then(|()| sync_file_durable(&f));
+        drop(f);
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(tmp, target) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err);
+        }
+        sync_parent_dir(target);
+        Ok(())
     }
 }
 
